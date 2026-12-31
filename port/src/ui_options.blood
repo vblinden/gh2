@@ -1,0 +1,2109 @@
+namespace gh.ui_options
+
+// Options screens (options.dtb, plan section 10): the original
+// `options_screen` reached from the main menu OPTIONS button, with the
+// sub-screens below replacing the old "not implemented" notice.
+//
+//   options_panel (options.milo, focus op_audio.btn)
+//     op_audio.btn      -> audio_settings_screen   (game_settings.milo)
+//     video_settings.btn-> video_settings_screen   (video_settings.milo)
+//     op_data.btn       -> Manage Band (band slots, local progress)
+//     memory_card.btn   -> mem_card_screen         (mem_card.milo)
+//     op_bonus.btn      -> bonus_material_screen   (bonus_material.milo)
+//     op_credit.btn     -> credits_screen          (credits.milo, credits.lst)
+//   video_settings_panel additionally routes calibrate_lag.btn to
+//   lag_screen (lag.milo: countdown.lbl / instructions.lbl / setting.lbl,
+//   autocalibrate.btn / reset_to_zero.btn) and a progressive-scan toggle
+//   ON through pscan_warning_screen / pscan_switch_screen (pscan_warning
+//   "Progressive Mode may not work on all televisions...", pscan_switching
+//   "You are now in Progressive Mode.  Do you want to keep this display
+//   mode?"; the warning screen's focus is pscan_yes.btn).
+//
+// Labels are the locale strings verbatim (docs/ui_visual_data.json
+// locale_relevant): op_game_settings="Audio Settings",
+// op_video_settings="Video Settings", op_data_settings="Manage Band",
+// op_memcard="Data Settings", op_bonus_material="Bonus Videos",
+// op_credits="Credits"; sliders gs_band/gs_guitar/gs_sfx
+// (BAND/GUITAR/SOUND FX) with SLIDER_LEVELS=12 wired to the existing
+// gh.orig.OptionsState ladder via options_set_volume_index, stereo.chk
+// via options_set_stereo; video lefty1/2.chk (LEFTY FLIP - PLAYER 1/2),
+// widescreen.chk (WIDESCREEN DISPLAY), p_scan.chk (PROGRESSIVE SCAN)
+// via options_set_slot / options_set_widescreen / options_set_pscan.
+// The lag offset is stored in OptionsState.sync_offset (copied into the
+// performer at song start) and mirrored in Game.opt_lag_ms.
+//
+// Controls (keyboard + mouse, arrows kept): UP/DOWN or strum moves the
+// focused row, LEFT/RIGHT adjust the focused slider / toggle the focused
+// checkbox / adjust the lag offset by 10 ms on the lag screen, ENTER /
+// green fret A = CONTINUE (toggle slider +1, toggle checkbox, activate
+// button), ESC / red fret S / BACKSPACE = BACK, clicks focus buttons and
+// sliders (the slider track and its - / + boxes set the 12-step index).
+// Audio changes apply immediately through the volume ladder, exactly as
+// the original slider_changed handler writes the three indices, so the
+// band/guitar/FX gains the hosts read (gh_band_gain etc.) follow live.
+//
+// Safety notes for this build: the store.dtb bonus videos (video3 =
+// hmx.pss $3000, video2 = wg.pss $2000) have no .pss movie files in
+// the extracted disc tree, so purchased entries show OWNED with an
+// explanation instead of playing; unpurchased entries stay locked to
+// the Store's VIDEOS tab. Manage
+// Band edits the 8 persisted profile slots (create/select/rename/delete
+// with free-text entry + onscreen keyboard). Data Settings SAVE/LOAD
+// write/read the real host save (web localStorage, native gh2_save.bin)
+// through the gh.game save-request channel (gh_stat 136/137, ack via
+// gh_save_ack); autosave requests fire after career results, purchases
+// and profile edits, and only when the autosave toggle is ON (the
+// toggle itself persists in save v2). The CAREER LOCKOUT row toggles
+// the hard career gating (playtest opt-out), also persisted.
+
+pub const SUB_ROOT: u8 = 0u8
+pub const SUB_AUDIO: u8 = 1u8
+pub const SUB_VIDEO: u8 = 2u8
+pub const SUB_DATA: u8 = 3u8
+pub const SUB_MEMCARD: u8 = 4u8
+pub const SUB_BONUS: u8 = 5u8
+pub const SUB_CREDITS: u8 = 6u8
+pub const SUB_LAG: u8 = 7u8
+pub const SUB_PSCAN: u8 = 8u8
+pub const SUB_MANAGE: u8 = 9u8 // manage_band_screen (rename / delete)
+
+// lag_panel states (options.dtb LagPanel "state": init / calibrating /
+// success / failure), with countdown as the calibrating warm-up.
+pub const LAG_INIT: u8 = 0u8
+pub const LAG_COUNTDOWN: u8 = 1u8
+pub const LAG_MEASURING: u8 = 2u8
+pub const LAG_SUCCESS: u8 = 3u8
+pub const LAG_FAILURE: u8 = 4u8
+
+pub const SLIDER_LEVELS: u32 = 12u32
+pub const LAG_MIN_HITS: u32 = 7u32
+pub const LAG_MIN_AVG_MS: i32 = -100i32
+pub const LAG_MAX_AVG_MS: i32 = 250i32
+pub const LAG_STEP_MS: i32 = 10i32
+// lag_panel exact timings (options.dtb start_countdown): the hat
+// plays at 3/2/1/GO with 0.133+0.600 sleeps between queues, then 10
+// beats each played as [animate, sleep 0.6, sync_click, sleep 0.133].
+// So the countdown step and the beat period are both 733 ms, the
+// first click lands 733 ms after GO (0.133 + 0.600), and
+// calculate_lag(window=50, min_hits=7, hits, seconds) runs after the
+// tenth beat cycle. Panel exit writes sync_offset = -lag.
+pub const LAG_BEAT_MS: u32 = 733u32
+pub const LAG_COUNTDOWN_MS: u32 = 2199u32
+pub const LAG_FIRST_BEAT_MS: u32 = 733u32
+pub const LAG_BEATS: u32 = 10u32
+pub const LAG_WINDOW_MS: i32 = 50i32
+pub const CREDITS_VISIBLE: u32 = 12u32
+
+pub const ACT_TOGGLED: u32 = 0u32
+pub const ACT_ENTER_PSCAN: u32 = 1u32
+pub const ACT_ENTER_LAG: u32 = 2u32
+
+pub const PSCAN_WARNING: str = "Progressive Mode may not work on all televisions.  If it doesn't work on yours, please wait 15 seconds and we'll automatically switch back."
+pub const PSCAN_SWITCHING: str = "You are now in Progressive Mode.  Do you want to keep this display mode?"
+
+// ---- localized word-art language (goal2-artpack) -----------------------------
+// The original selects its locale at build/system level, not in a
+// menu: gh2.dtb (NTSC) force-locks `eng`, gh2_pal.dtb (PAL) leaves
+// the PS2 system language in charge, and macros.dtb carries
+// LANGUAGES = eng fre ita deu esl. The per-language word/logo art
+// lives in ui/image/og/<lang>/gen/*.milo_ps2 (+ hud/textures/og/
+// <lang>/gen/you_rock.milo_ps2) and is packed as xloczz_<lang>_*
+// (eng canonical ids stay xloc_*/xlocz_*). This port extension adds
+// the selector the original lacks: it swaps ONLY that word art;
+// all UI text stays English (the locale.dtb strings are not
+// ported). Order below follows macros.dtb LANGUAGES.
+pub const LANG_ENG: u32 = 0u32
+pub const LANG_FRE: u32 = 1u32
+pub const LANG_ITA: u32 = 2u32
+pub const LANG_DEU: u32 = 3u32
+pub const LANG_ESL: u32 = 4u32
+pub const LANG_COUNT: u32 = 5u32
+
+// Word-art kinds for lang_word_art_id.
+pub const LANG_ART_LOADING_WORD: u32 = 0u32 // loading_word_gw (cream frame)
+pub const LANG_ART_LOADING_WORD2: u32 = 1u32 // loading_word2_gw (gold frame)
+pub const LANG_ART_NEWSPAPER_LOGO: u32 = 2u32 // newspaper masthead
+pub const LANG_ART_SETLIST_TOP: u32 = 3u32 // setlist header sheet
+pub const LANG_ART_SOLD_STICKER: u32 = 4u32 // soldtag sticker crop
+pub const LANG_ART_SOLD_TAG: u32 = 5u32 // full soldtag sheet
+pub const LANG_ART_SD_POSTER: u32 = 6u32 // sel_difficulty poster
+pub const LANG_ART_YOU_ROCK: u32 = 7u32 // hud you_rock word
+
+pub fn lang_clamp(lang: u32) -> u32 {
+    if lang >= LANG_COUNT { LANG_ENG } else { lang }
+}
+
+/// macros.dtb LANGUAGES code for a language index.
+pub fn lang_code(lang: u32) -> str {
+    let l = lang_clamp(lang)
+    if l == LANG_FRE { return "fre" }
+    if l == LANG_ITA { return "ita" }
+    if l == LANG_DEU { return "deu" }
+    if l == LANG_ESL { return "esl" }
+    "eng"
+}
+
+/// Selector display name (ASCII, the port's font has no accents).
+pub fn lang_name(lang: u32) -> str {
+    let l = lang_clamp(lang)
+    if l == LANG_FRE { return "FRANCAIS" }
+    if l == LANG_ITA { return "ITALIANO" }
+    if l == LANG_DEU { return "DEUTSCH" }
+    if l == LANG_ESL { return "ESPANOL" }
+    "ENGLISH"
+}
+
+/// Cycle the language by `delta` (wrapping over LANGUAGES).
+pub fn lang_cycle(lang: u32, delta: i32) -> u32 {
+    let n = LANG_COUNT.to_i32()
+    let cur = lang_clamp(lang).to_i32()
+    let next = ((cur + delta) % n + n) % n
+    if next < 0i32 { 0u32 } else { next.to_u32() }
+}
+
+/// milo_art id of localized word art `kind` for `lang`. English
+/// returns the pre-existing canonical ids (xloc_*/xlocz_*); the
+/// other languages return their xloczz_<code>_* ids (fre's
+/// newspaper logo is pixel-identical to eng and aliases there).
+pub fn lang_word_art_id(lang: u32, kind: u32) -> str {
+    let l = lang_clamp(lang)
+    if l == LANG_ENG {
+        if kind == LANG_ART_LOADING_WORD { return "xloc_loading_word_loading_word_gw" }
+        if kind == LANG_ART_LOADING_WORD2 { return "xloc_loading_word_loading_word2_gw" }
+        if kind == LANG_ART_NEWSPAPER_LOGO { return "xloc_newspaper_logo_newspaper_logo_gw" }
+        if kind == LANG_ART_SETLIST_TOP { return "xloc_setlist_top_setlist_top" }
+        if kind == LANG_ART_SOLD_STICKER { return "xloc_soldtag_soldsticker_01" }
+        if kind == LANG_ART_SOLD_TAG { return "xlocz_soldtag_soldtag" }
+        if kind == LANG_ART_SD_POSTER { return "xloc_sd_poster_diff2p" }
+        return "xloc_you_rock_yourock"
+    }
+    let c = lang_code(l)
+    if kind == LANG_ART_LOADING_WORD { return "xloczz_${c}_loading_word_loading_word_gw" }
+    if kind == LANG_ART_LOADING_WORD2 { return "xloczz_${c}_loading_word_loading_word2_gw" }
+    if kind == LANG_ART_NEWSPAPER_LOGO { return "xloczz_${c}_newspaper_logo_newspaper_logo_gw" }
+    if kind == LANG_ART_SETLIST_TOP { return "xloczz_${c}_setlist_top_setlist_top" }
+    if kind == LANG_ART_SOLD_STICKER { return "xloczz_${c}_soldtag_soldsticker_01" }
+    if kind == LANG_ART_SOLD_TAG { return "xloczz_${c}_soldtag_soldtag" }
+    if kind == LANG_ART_SD_POSTER { return "xloczz_${c}_sd_poster_diff2p" }
+    "xloczz_${c}_you_rock_yourock"
+}
+
+/// Loading-word frame id for a language (frame1 = gw2 gold step).
+pub fn lang_loading_word_id(lang: u32, frame1: bool) -> str {
+    if frame1 {
+        lang_word_art_id(lang, LANG_ART_LOADING_WORD2)
+    } else {
+        lang_word_art_id(lang, LANG_ART_LOADING_WORD)
+    }
+}
+
+// ---- labels (locale verbatim) ---------------------------------------------
+
+pub fn root_label(i: u32) -> str {
+    if i == 0u32 { return "Audio Settings" }
+    if i == 1u32 { return "Video Settings" }
+    if i == 2u32 { return "Manage Band" }
+    if i == 3u32 { return "Data Settings" }
+    if i == 4u32 { return "Bonus Videos" }
+    "Credits"
+}
+
+pub fn root_sub(i: u32) -> u8 {
+    if i == 0u32 { return SUB_AUDIO }
+    if i == 1u32 { return SUB_VIDEO }
+    if i == 2u32 { return SUB_DATA }
+    if i == 3u32 { return SUB_MEMCARD }
+    if i == 4u32 { return SUB_BONUS }
+    SUB_CREDITS
+}
+
+pub fn root_index_for_sub(sub: u8) -> u32 {
+    if sub == SUB_AUDIO { return 0u32 }
+    if sub == SUB_VIDEO || sub == SUB_LAG || sub == SUB_PSCAN { return 1u32 }
+    if sub == SUB_DATA { return 2u32 }
+    if sub == SUB_MEMCARD { return 3u32 }
+    if sub == SUB_BONUS { return 4u32 }
+    if sub == SUB_CREDITS { return 5u32 }
+    0u32
+}
+
+pub fn root_desc(i: u32) -> str {
+    if i == 0u32 { return "Band, guitar and sound effects volume, plus stereo sound." }
+    if i == 1u32 { return "Lefty flip, widescreen display, progressive scan and HDTV lag calibration." }
+    if i == 2u32 { return "Your band slot and the local career progress kept by this build." }
+    if i == 3u32 { return "Autosave and the local save data for this build." }
+    if i == 4u32 { return "Bonus videos that shipped with Guitar Hero II." }
+    "The people and companies behind Guitar Hero II."
+}
+
+pub fn audio_label(row: u32) -> str {
+    if row == 0u32 { return "BAND" }
+    if row == 1u32 { return "GUITAR" }
+    if row == 2u32 { return "SOUND FX" }
+    "STEREO SOUND"
+}
+
+pub const VIDEO_LANG_ROW: u32 = 5u32
+pub const VIDEO_ROWS: u32 = 6u32
+
+pub fn video_label(row: u32) -> str {
+    if row == 0u32 { return "LEFTY FLIP - PLAYER 1" }
+    if row == 1u32 { return "LEFTY FLIP - PLAYER 2" }
+    if row == 2u32 { return "WIDESCREEN DISPLAY" }
+    if row == 3u32 { return "PROGRESSIVE SCAN" }
+    if row == 4u32 { return "CALIBRATE LAG" }
+    "LANGUAGE"
+}
+
+pub fn bonus_label(row: u32) -> str {
+    if row == 0u32 { return "Guitar Hero II: Making of Songs" }
+    "Guitar Hero II: Behind the Scenes"
+}
+
+// ---- geometry ---------------------------------------------------------------
+
+// Positions are the authored ones of each screen's milo scene, in the 4:3
+// picture (sx = 480 + X * 1.125, sy = 270 - Z * 1.125).
+
+/// options.milo buttons: right-middle aligned on a fan. CREDITS is authored
+/// at y 367, where it prints over BONUS VIDEOS, so it sits one line lower.
+pub const ROOT_X: [i32; 6] = [508, 449, 483, 447, 473, 425]
+pub const ROOT_Y: [i32; 6] = [248, 261, 295, 326, 352, 390]
+pub const ROOT_DEG: [i32; 6] = [18, 12, 3, -6, -13, -13]
+pub const ROOT_SIZE: i32 = 30
+pub const ROOT_H: i32 = 24
+/// game_settings.milo sliders (left end of each track).
+pub const SLIDER_X: i32 = 426
+pub const SLIDER_W: i32 = 250
+/// gs_stereo checkbox centre and label.
+pub const STEREO_X: i32 = 345
+pub const STEREO_Y: i32 = 462
+/// video_settings.milo checkboxes and calibrate button; LANGUAGE is the
+/// host's extra row.
+pub const CHECK_X: i32 = 379
+pub const LAG_BTN_X: i32 = 213
+pub const LAG_BTN_Y: [i32; 2] = [360, 388]
+
+pub fn audio_row_cy(row: u32) -> i32 {
+    if row >= 3u32 { return STEREO_Y }
+    302 + row.to_i32() * 53
+}
+
+pub fn video_row_cy(row: u32) -> i32 {
+    if row == 4u32 { return 292 }
+    if row >= 5u32 { return 340 }
+    144 + row.to_i32() * 34
+}
+
+/// The root button under (mx, my), or -1.
+pub fn root_at(mx: i32, my: i32) -> i32 {
+    let i = 0u32
+    while i < 6u32 {
+        let k = i.to_u64()
+        let w = gh.ui_mesh_text.caps_width(gh.font_art.FACE_HELVETICA_BLACK, root_label(i), ROOT_SIZE)
+        if gh.ui_mesh_text.label_rot_hit(mx, my, ROOT_X[k], ROOT_Y[k], w, ROOT_H, gh.ui_mesh_text.AL_RIGHT, ROOT_DEG[k].to_f32()) { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+pub fn video_row_at(mx: i32, my: i32) -> i32 {
+    let row = 0u32
+    while row < VIDEO_ROWS {
+        let cy = video_row_cy(row)
+        let hit = if row < 4u32 { gh.ui_flow.button_hit(mx, my, 500, cy, 280, 32) } else { gh.ui_flow.button_hit(mx, my, 472, cy, 260, 32) }
+        if hit { return row.to_i32() }
+        row += 1u32
+    }
+    -1i32
+}
+
+pub fn sub_count(sub: u8) -> u32 {
+    if sub == SUB_ROOT { return 6u32 }
+    if sub == SUB_AUDIO { return 4u32 }
+    if sub == SUB_VIDEO { return VIDEO_ROWS }
+    if sub == SUB_MEMCARD { return 4u32 }
+    if sub == SUB_BONUS { return 3u32 }
+    if sub == SUB_MANAGE { return 2u32 }
+    if sub == SUB_LAG { return 2u32 }
+    if sub == SUB_PSCAN { return 2u32 }
+    1u32
+}
+
+// ---- pure option logic (OptionsState level, unit-tested) --------------------
+
+pub fn clamp_volume_idx(v: i32) -> u32 {
+    if v < 0i32 { return 0u32 }
+    if v > 11i32 { return 11u32 }
+    v.to_u32()
+}
+
+/// Linear bus gain of a ladder index as a whole percent (index 11 = 0 dB
+/// = 100%, index 0 = the -96 dB mute step = 0%).
+pub fn volume_pct(idx: u32) -> u32 {
+    (gh.orig.audio_linear_gain(gh.orig.options_volume_from_idx(idx)) * 100.0).to_u32()
+}
+
+pub fn volume_db_int(idx: u32) -> i32 {
+    gh.orig.options_volume_from_idx(idx).to_i32()
+}
+
+/// Right-hand slider readout: "MUTE" on the bottom step, else percent and
+/// dB (e.g. "79% -2DB").
+pub fn volume_value_label(idx: u32) -> str {
+    if idx == 0u32 { return "MUTE" }
+    let pct = volume_pct(idx)
+    let db = volume_db_int(idx)
+    "${pct}% ${db}DB"
+}
+
+/// Adjust one volume ladder index (0 band, 1 guitar, 2 fx/sfx) by `delta`
+/// 12-step positions, clamped, through options_set_volume_index. Unknown
+/// buses leave the state alone and return the clamped input index.
+pub fn adjust_volume_in(mut o: gh.orig.OptionsState, which: u32, delta: i32) -> u32 {
+    let cur = gh.orig.options_get_volume_index(o, which)
+    if cur < 0i32 { return clamp_volume_idx(delta) }
+    let next = clamp_volume_idx(cur + delta)
+    let _ok = gh.orig.options_set_volume_index(mut o, which, next)
+    next
+}
+
+pub fn toggle_stereo_in(mut o: gh.orig.OptionsState) -> bool {
+    let next = !o.stereo
+    let _changed = gh.orig.options_set_stereo(mut o, next)
+    next
+}
+
+/// Toggle one video-settings row on a raw OptionsState. Returns an ACT_*
+/// code: rows 0..2 toggle in place, row 3 (progressive scan) toggles OFF
+/// in place but reports ACT_ENTER_PSCAN when turning ON so the caller can
+/// route through the pscan warning/switching screens first (the original
+/// video_settings_panel handler), row 4 reports ACT_ENTER_LAG.
+pub fn toggle_video_in(mut o: gh.orig.OptionsState, row: u32) -> u32 {
+    if row == 0u32 {
+        let _c = gh.orig.options_set_slot(mut o, 0u32, !o.lefty0)
+        return ACT_TOGGLED
+    }
+    if row == 1u32 {
+        let _c = gh.orig.options_set_slot(mut o, 1u32, !o.lefty1)
+        return ACT_TOGGLED
+    }
+    if row == 2u32 {
+        let _c = gh.orig.options_set_widescreen(mut o, !o.widescreen)
+        return ACT_TOGGLED
+    }
+    if row == 3u32 {
+        if o.pscan {
+            let _c = gh.orig.options_set_pscan(mut o, false)
+            return ACT_TOGGLED
+        }
+        return ACT_ENTER_PSCAN
+    }
+    if row == 4u32 { return ACT_ENTER_LAG }
+    ACT_TOGGLED
+}
+
+/// Clamp a measured lag-panel value to [min_avg, max_avg] (-100..250):
+/// the range the DTB success check windows the calculated lag into.
+pub fn clamp_lag_ms(v: i32) -> i32 {
+    if v < LAG_MIN_AVG_MS { return LAG_MIN_AVG_MS }
+    if v > LAG_MAX_AVG_MS { return LAG_MAX_AVG_MS }
+    v
+}
+
+/// The stored sync offset is the negated lag (panel exit:
+/// set_sync_offset(-lag)), so its range is the mirror [-250, 100].
+pub fn clamp_sync_ms(v: i32) -> i32 {
+    if v < -LAG_MAX_AVG_MS { return -LAG_MAX_AVG_MS }
+    if v > -LAG_MIN_AVG_MS { return -LAG_MIN_AVG_MS }
+    v
+}
+
+pub fn adjusted_lag_ms(current: i32, delta: i32) -> i32 {
+    clamp_sync_ms(current + delta)
+}
+
+/// Absolute anim_ms of beat `k`'s sync click, `go_ms` after GO!.
+pub fn lag_beat_time(go_ms: u32, k: u32) -> u32 {
+    go_ms + LAG_FIRST_BEAT_MS + k * LAG_BEAT_MS
+}
+
+/// calculate_lag(window, min_hits, hits, seconds): for each of the 10
+/// beat seconds, take the nearest unused strum within +/-window
+/// (50 ms); the lag is the mean signed offset (hit - beat) of the
+/// matched beats. Returns (lag_ms, matched_count); no matches = 0.
+pub fn lag_calculate(go_ms: u32, hits: [u32], hit_count: u32) -> (i32, u32) {
+    let used: [u8; 24] = [0u8; 24]
+    let sum = 0i32
+    let matched = 0u32
+    let k = 0u32
+    while k < LAG_BEATS {
+        let beat = lag_beat_time(go_ms, k).to_i32()
+        let best_i = -1i32
+        let best_off = 0i32
+        let h = 0u32
+        while h < hit_count && h < 24u32 {
+            if used[h.to_u64()] == 0u8 {
+                let off = hits[h.to_u64()].to_i32() - beat
+                let aoff = if off < 0i32 { -off } else { off }
+                let abest = if best_off < 0i32 { -best_off } else { best_off }
+                if aoff <= LAG_WINDOW_MS && (best_i < 0i32 || aoff < abest) {
+                    best_i = h.to_i32()
+                    best_off = off
+                }
+            }
+            h += 1u32
+        }
+        if best_i >= 0i32 {
+            used[best_i.to_u64()] = 1u8
+            sum += best_off
+            matched += 1u32
+        }
+        k += 1u32
+    }
+    if matched == 0u32 { return (0i32, 0u32) }
+    (sum / matched.to_i32(), matched)
+}
+
+/// DTB success window: at least min_hits matched beats and
+/// min_avg < lag < max_avg (both strict).
+pub fn lag_success(lag: i32, matched: u32) -> bool {
+    matched >= LAG_MIN_HITS && lag > LAG_MIN_AVG_MS && lag < LAG_MAX_AVG_MS
+}
+
+/// Output sync offset for a calculated lag: the panel zeroes the lag
+/// when lag <= 0 or lag >= max_avg, then exit writes sync = -lag.
+pub fn lag_output_sync(lag: i32) -> i32 {
+    if lag <= 0i32 || lag >= LAG_MAX_AVG_MS { return 0i32 }
+    -lag
+}
+
+/// Countdown shown (3/2/1) for a remaining time at the DTB 733 ms
+/// hat steps, 0 at/after GO!.
+pub fn lag_countdown_secs(remaining_ms: u32) -> u32 {
+    if remaining_ms == 0u32 { return 0u32 }
+    let s = (remaining_ms + LAG_BEAT_MS - 1u32) / LAG_BEAT_MS
+    if s > 3u32 { 3u32 } else { s }
+}
+
+pub fn lag_countdown_label(secs: u32) -> str {
+    if secs >= 3u32 { return "3" }
+    if secs == 2u32 { return "2" }
+    if secs == 1u32 { return "1" }
+    "GO!"
+}
+
+/// Instruction line for a lag stage (lag_info_* / lag_measuring /
+/// lag_success locale tokens, verbatim).
+pub fn lag_instruction(stage: u8) -> str {
+    if stage == LAG_MEASURING || stage == LAG_COUNTDOWN {
+        return "Calibrating..."
+    }
+    if stage == LAG_SUCCESS { return "Calibration Successful" }
+    if stage == LAG_FAILURE {
+        return "We couldn't get a good reading for calibration.  Let's do another take."
+    }
+    "Some HDTV's have an audio/video delay that makes playing difficult.  If you're ready to blame your TV, try calibrating."
+}
+
+pub fn lag_howto(stage: u8) -> str {
+    if stage == LAG_SUCCESS { return "" }
+    "Calibrate by strumming your guitar to the beat of the notes crossing the target."
+}
+
+/// Slider index for a click at `mx` on the track starting at `x` with
+/// width `w` (12 steps spread over the track).
+pub fn slider_idx_at(mx: i32, x: i32, w: i32) -> u32 {
+    if w <= 0 { return 0u32 }
+    if mx <= x { return 0u32 }
+    if mx >= x + w { return SLIDER_LEVELS - 1u32 }
+    let idx = (mx - x) * SLIDER_LEVELS.to_i32() / w
+    if idx > 11i32 { 11u32 } else if idx < 0i32 { 0u32 } else { idx.to_u32() }
+}
+
+/// X of the centre of slider step `idx` on the track.
+pub fn slider_handle_x(idx: u32, x: i32, w: i32) -> i32 {
+    if idx == 0u32 { return x }
+    x + idx.to_i32() * w / 11
+}
+
+// ---- credits list -------------------------------------------------------------
+
+/// Total credits lines: header block, one line per shipped song artist
+/// (songs.ARTISTS, the names the setlist/loading screens use), footer.
+pub fn credits_count() -> u32 {
+    74u32
+}
+
+pub fn credits_is_header(idx: u32) -> bool {
+    idx == 0u32 || idx == 2u32 || idx == 5u32 || idx == 7u32 || idx == 73u32
+}
+
+pub fn credits_max_scroll() -> u32 {
+    credits_count() - CREDITS_VISIBLE
+}
+
+pub fn credits_clamp_scroll(v: i32) -> u32 {
+    if v < 0i32 { return 0u32 }
+    if v.to_u32() > credits_max_scroll() { return credits_max_scroll() }
+    v.to_u32()
+}
+
+/// Credits line `idx`; `artist` is the caller-supplied song artist, only
+/// used inside the artist block (8..71).
+pub fn credits_line(idx: u32, artist: str) -> str {
+    if idx == 0u32 { return "GUITAR HERO II" }
+    if idx == 2u32 { return "HARMONIX MUSIC SYSTEMS, INC." }
+    if idx == 3u32 { return "Game code (C) 2005-2006 Harmonix" }
+    if idx == 5u32 { return "REDOCTANE, INC." }
+    if idx == 6u32 { return "ACTIVISION PUBLISHING, INC." }
+    if idx == 7u32 { return "MUSIC PERFORMANCES BY" }
+    if idx >= 8u32 && idx < 72u32 { return artist.clone() }
+    if idx == 73u32 { return "THANK YOU FOR PLAYING" }
+    ""
+}
+
+// ---- Game wrappers ------------------------------------------------------------
+
+pub fn enter_options(mut g: gh.Game) {
+    g.opt_screen = SUB_ROOT
+    g.opt_focus = 0u8 // options_panel focus: op_audio.btn (options.dtb)
+    g.opt_scroll = 0u8
+}
+
+pub fn enter_sub(mut g: gh.Game, sub: u8) {
+    // An autosave answered earlier does not raise the poster here.
+    if sub == SUB_MEMCARD && g.save_result != 0u8 { g.save_req = 0u8 }
+    g.opt_screen = sub
+    g.opt_focus = 0u8
+    g.opt_scroll = 0u8
+    // Credits panel (options.dtb): meta_music stops on enter (the
+    // phase-1 metamusic sync in game.tick does that) and the credits
+    // stream loops while the panel is up; see back_to_root for stop.
+    if sub == SUB_CREDITS { gh.audio_events.credits_loop_start(mut g) }
+    if sub == SUB_BONUS { g.opt_scroll = 0u8 }
+    if sub == SUB_LAG {
+        g.opt_lag_stage = LAG_INIT
+        g.opt_lag_hits = 0u8
+        g.opt_lag_sum_ms = 0i32
+    }
+}
+
+/// Screen a BACK from `sub` lands on (lag/pscan return to video settings).
+pub fn parent_sub(sub: u8) -> u8 {
+    if sub == SUB_LAG || sub == SUB_PSCAN { return SUB_VIDEO }
+    if sub == SUB_MANAGE { return SUB_DATA }
+    SUB_ROOT
+}
+
+fn back_to_root(mut g: gh.Game) {
+    // Leaving the credits panel stops the credits stream; meta_music
+    // restarts via the phase-1 sync on the next tick (options.dtb
+    // credits_panel exit: meta_music start).
+    if g.opt_screen == SUB_CREDITS { gh.audio_events.credits_loop_stop(mut g) }
+    let root_idx = root_index_for_sub(g.opt_screen)
+    g.opt_screen = SUB_ROOT
+    g.opt_focus = root_idx.to_u8()
+    g.opt_scroll = 0u8
+}
+
+/// Preview one audio bus with its original slider cue
+/// (slider_band / slider_gtr / slider_sfx->slider_crowd1).
+pub fn slider_sfx(mut g: gh.Game, which: u32) {
+    if which == 0u32 {
+        gh.audio_events.trigger(mut g, gh.audio_events.SFX_SLIDER_BAND)
+    } else if which == 1u32 {
+        gh.audio_events.trigger(mut g, gh.audio_events.SFX_SLIDER_GTR)
+    } else if which == 2u32 {
+        gh.audio_events.trigger(mut g, gh.audio_events.SFX_SLIDER_FX)
+    }
+}
+
+pub fn adjust_volume(mut g: gh.Game, which: u32, delta: i32) {
+    let _n = adjust_volume_in(mut g.options, which, delta)
+    slider_sfx(mut g, which)
+}
+
+pub fn set_lag_ms(mut g: gh.Game, value: i32) {
+    let v = clamp_sync_ms(value)
+    g.opt_lag_ms = v
+    let _c = gh.orig.options_set_sync_offset(mut g.options, v.to_f32())
+}
+
+pub fn adjust_lag_ms(mut g: gh.Game, delta: i32) {
+    set_lag_ms(mut g, adjusted_lag_ms(g.opt_lag_ms, delta))
+}
+
+fn cycle_lang_row(mut g: gh.Game, delta: i32) {
+    g.lang = lang_cycle(g.lang.to_u32(), delta).to_u8()
+}
+
+/// options.dtb pause_video_settings_screen: PLAYER 2's lefty flip is disabled
+/// in a one-player song.
+fn video_row_enabled(g: gh.Game, row: u32) -> bool {
+    !(row == 1u32 && g.phase == 3u8 && g.multi_active == 0u8)
+}
+
+fn move_video_focus(mut g: gh.Game, dir: i32) {
+    g.opt_focus = gh.ui_flow.move_focus(g.opt_focus.to_u32(), VIDEO_ROWS, dir).to_u8()
+    if !video_row_enabled(g, g.opt_focus.to_u32()) { g.opt_focus = gh.ui_flow.move_focus(g.opt_focus.to_u32(), VIDEO_ROWS, dir).to_u8() }
+    gh.ui_flow.sfx_move(mut g)
+}
+
+fn toggle_video_row(mut g: gh.Game, row: u32) {
+    if !video_row_enabled(g, row) { return }
+    if row == VIDEO_LANG_ROW {
+        // Language selector (port extension): ENTER/click cycles
+        // forward; LEFT/RIGHT in update_video cycle by direction.
+        cycle_lang_row(mut g, 1i32)
+        return
+    }
+    let action = toggle_video_in(mut g.options, row)
+    if action == ACT_ENTER_PSCAN {
+        // pscan_warning/pscan_switching: do not apply until YES.
+        g.opt_screen = SUB_PSCAN
+        g.opt_focus = 0u8 // pscan_switching_panel focus: pscan_yes.btn
+    } else if action == ACT_ENTER_LAG {
+        enter_sub(mut g, SUB_LAG)
+    }
+}
+
+fn lag_clear_hits(mut g: gh.Game) {
+    g.opt_lag_hits = 0u8
+    g.opt_lag_sum_ms = 0i32
+    let i = 0u64
+    while i < 24u64 {
+        g.opt_lag_hit_ms[i] = 0u32
+        i += 1u64
+    }
+}
+
+fn start_lag_calibration(mut g: gh.Game) {
+    g.opt_lag_stage = LAG_COUNTDOWN
+    g.opt_lag_deadline_ms = g.anim_ms + LAG_COUNTDOWN_MS
+    lag_clear_hits(mut g)
+    g.opt_focus = 0u8
+}
+
+/// Finish after the tenth beat cycle: calculate_lag decides
+/// success/failure; on success the output sync is -lag (zeroed when
+/// lag <= 0), on failure the lag zeroes and exit writes sync 0,
+/// exactly the DTB panel flow.
+fn finish_lag_calibration(mut g: gh.Game) {
+    let (lag, matched) = lag_calculate(g.opt_lag_start_ms, g.opt_lag_hit_ms, g.opt_lag_hits.to_u32())
+    if lag_success(lag, matched) {
+        set_lag_ms(mut g, lag_output_sync(lag))
+        g.opt_lag_stage = LAG_SUCCESS
+        gh.ui_flow.sfx_confirm(mut g)
+    } else {
+        set_lag_ms(mut g, 0i32)
+        g.opt_lag_stage = LAG_FAILURE
+        gh.ui_flow.sfx_error(mut g)
+    }
+    g.opt_focus = 0u8
+}
+
+fn lag_time_step(mut g: gh.Game) {
+    if g.opt_lag_stage == LAG_COUNTDOWN && g.anim_ms >= g.opt_lag_deadline_ms {
+        g.opt_lag_stage = LAG_MEASURING
+        g.opt_lag_start_ms = g.opt_lag_deadline_ms
+        lag_clear_hits(mut g)
+    } else if g.opt_lag_stage == LAG_MEASURING {
+        // 10 beats from the first click, then the final 0.600 sleep
+        // before calculate_lag runs (DTB thread tail).
+        let last = lag_beat_time(g.opt_lag_start_ms, LAG_BEATS - 1u32)
+        if g.anim_ms >= last + LAG_BEAT_MS {
+            finish_lag_calibration(mut g)
+        }
+    }
+}
+
+fn record_lag_hit(mut g: gh.Game) {
+    let n = g.opt_lag_hits.to_u32()
+    if n < 24u32 {
+        g.opt_lag_hit_ms[n.to_u64()] = g.anim_ms
+        g.opt_lag_hits = (n + 1u32).to_u8()
+    }
+}
+
+/// DTB BUTTON_DOWN_MSG while calibrating: only the strum bar counts
+/// (kPad_DDown/kPad_DUp). The port also accepts a mouse click as the
+/// strum for pointer-only players.
+fn lag_hit_input(input: u32) -> bool {
+    (input & gh.ui_flow.IN_STRUM_EDGE) != 0u32 || (input & gh.ui_flow.IN_CLICK) != 0u32
+}
+
+// ---- update -------------------------------------------------------------------
+
+fn update_root(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    if (input & gh.ui_flow.IN_CLICK) != 0u32 {
+        let i = root_at(mx, my)
+        if i >= 0i32 {
+            g.opt_focus = i.to_u8()
+            gh.ui_flow.sfx_confirm(mut g)
+            enter_sub(mut g, root_sub(i.to_u32()))
+        }
+        return
+    }
+    if gh.ui_flow.want_up(input) {
+        g.opt_focus = gh.ui_flow.move_focus(g.opt_focus.to_u32(), 6u32, -1i32).to_u8()
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if gh.ui_flow.want_down(input) {
+        g.opt_focus = gh.ui_flow.move_focus(g.opt_focus.to_u32(), 6u32, 1i32).to_u8()
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if gh.ui_flow.want_back(input) {
+        gh.ui_flow.sfx_back(mut g)
+        // Back to the main menu, keeping focus on OPTIONS (index 4).
+        g.menu_screen = gh.ui_flow.SCREEN_MAIN
+        g.menu_focus = 4u8
+        return
+    }
+    if gh.ui_flow.want_continue(input) {
+        gh.ui_flow.sfx_confirm(mut g)
+        enter_sub(mut g, root_sub(g.opt_focus.to_u32()))
+    }
+}
+
+fn update_audio(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    if (input & gh.ui_flow.IN_CLICK) != 0u32 {
+        let row = 0u32
+        while row < 3u32 {
+            let cy = audio_row_cy(row)
+            if my >= cy - 22 && my <= cy + 22 {
+                if mx >= SLIDER_X - 12 && mx <= SLIDER_X + SLIDER_W + 12 {
+                    g.opt_focus = row.to_u8()
+                    let idx = slider_idx_at(mx, SLIDER_X, SLIDER_W)
+                    let _ok = gh.orig.options_set_volume_index(mut g.options, row, idx)
+                    slider_sfx(mut g, row)
+                    return
+                }
+                if mx >= 240 && mx < SLIDER_X - 12 {
+                    g.opt_focus = row.to_u8()
+                    return
+                }
+            }
+            row += 1u32
+        }
+        if gh.ui_flow.button_hit(mx, my, 440, STEREO_Y, 240, 32) {
+            g.opt_focus = 3u8
+            let _on = toggle_stereo_in(mut g.options)
+            gh.ui_flow.sfx_confirm(mut g)
+        }
+        return
+    }
+    if (input & gh.ui_flow.IN_LEFT) != 0u32 {
+        if g.opt_focus.to_u32() < 3u32 {
+            adjust_volume(mut g, g.opt_focus.to_u32(), -1i32)
+        } else {
+            let _on = toggle_stereo_in(mut g.options)
+            gh.ui_flow.sfx_confirm(mut g)
+        }
+        return
+    }
+    if (input & gh.ui_flow.IN_RIGHT) != 0u32 {
+        if g.opt_focus.to_u32() < 3u32 {
+            adjust_volume(mut g, g.opt_focus.to_u32(), 1i32)
+        } else {
+            let _on = toggle_stereo_in(mut g.options)
+            gh.ui_flow.sfx_confirm(mut g)
+        }
+        return
+    }
+    if gh.ui_flow.want_up(input) {
+        g.opt_focus = gh.ui_flow.move_focus(g.opt_focus.to_u32(), 4u32, -1i32).to_u8()
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if gh.ui_flow.want_down(input) {
+        g.opt_focus = gh.ui_flow.move_focus(g.opt_focus.to_u32(), 4u32, 1i32).to_u8()
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if gh.ui_flow.want_back(input) {
+        gh.ui_flow.sfx_back(mut g)
+        back_to_root(mut g)
+        return
+    }
+    if gh.ui_flow.want_continue(input) {
+        if g.opt_focus.to_u32() < 3u32 {
+            adjust_volume(mut g, g.opt_focus.to_u32(), 1i32)
+        } else {
+            let _on = toggle_stereo_in(mut g.options)
+            gh.ui_flow.sfx_confirm(mut g)
+        }
+    }
+}
+
+fn update_video(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    if (input & gh.ui_flow.IN_CLICK) != 0u32 {
+        let row = video_row_at(mx, my)
+        if row >= 0i32 && video_row_enabled(g, row.to_u32()) {
+            g.opt_focus = row.to_u8()
+            gh.ui_flow.sfx_confirm(mut g)
+            toggle_video_row(mut g, row.to_u32())
+        }
+        return
+    }
+    if gh.ui_flow.want_up(input) {
+        move_video_focus(mut g, -1i32)
+        return
+    }
+    if gh.ui_flow.want_down(input) {
+        move_video_focus(mut g, 1i32)
+        return
+    }
+    if (input & gh.ui_flow.IN_LEFT) != 0u32 || (input & gh.ui_flow.IN_RIGHT) != 0u32 {
+        gh.ui_flow.sfx_confirm(mut g)
+        if g.opt_focus.to_u32() == VIDEO_LANG_ROW {
+            let dir = if (input & gh.ui_flow.IN_RIGHT) != 0u32 { 1i32 } else { -1i32 }
+            cycle_lang_row(mut g, dir)
+        } else {
+            toggle_video_row(mut g, g.opt_focus.to_u32())
+        }
+        return
+    }
+    if gh.ui_flow.want_back(input) {
+        gh.ui_flow.sfx_back(mut g)
+        back_to_root(mut g)
+        return
+    }
+    if gh.ui_flow.want_continue(input) {
+        gh.ui_flow.sfx_confirm(mut g)
+        toggle_video_row(mut g, g.opt_focus.to_u32())
+    }
+}
+
+// Manage Band is the original's chooseprof list (8 slots; an empty one
+// asks for a name) followed by manage_band (rename / delete).
+// opt_scroll doubles as the delete-armed flag on SUB_MANAGE.
+pub const BAND_ROW_Y: [i32; 8] = [137, 181, 226, 271, 320, 364, 413, 456]
+pub const MANAGE_Y: [i32; 2] = [230, 300]
+
+pub fn band_row_at(mx: i32, my: i32) -> i32 {
+    let i = 0u32
+    while i < 8u32 {
+        if gh.ui_flow.button_hit(mx, my, 512, BAND_ROW_Y[i.to_u64()], 250, 40) { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+fn band_pick(mut g: gh.Game, row: u32) {
+    if gh.career_state.text_active(g.career) { return }
+    if gh.career_state.slot_exists(g.career, row) {
+        gh.career_state.profile_select(mut g.career, row)
+        gh.ui_progress.request_autosave(mut g)
+        g.opt_screen = SUB_MANAGE
+        g.opt_focus = 0u8
+        g.opt_scroll = 0u8
+    } else {
+        gh.career_state.text_begin(mut g.career, gh.career_state.TEXT_PROFILE, row)
+    }
+    gh.ui_flow.sfx_confirm(mut g)
+}
+
+fn manage_activate(mut g: gh.Game, row: u32) {
+    if row == 0u32 {
+        gh.career_state.text_begin(mut g.career, gh.career_state.TEXT_PROFILE, g.career.profile_idx.to_u32())
+        g.opt_scroll = 0u8
+        gh.ui_flow.sfx_confirm(mut g)
+    } else if gh.career_state.slot_used_count(g.career) <= 1u32 {
+        gh.ui_flow.sfx_error(mut g)
+    } else if g.opt_scroll == 0u8 {
+        g.opt_scroll = 1u8 // press DELETE again to confirm
+        gh.ui_flow.sfx_confirm(mut g)
+    } else {
+        let gone = g.career.profile_idx.to_u32()
+        gh.career_state.profile_delete(mut g.career, gone)
+        g.opt_screen = SUB_DATA
+        g.opt_focus = g.career.profile_idx
+        g.opt_scroll = 0u8
+        gh.ui_progress.request_autosave(mut g)
+        gh.ui_flow.sfx_back(mut g)
+    }
+}
+
+/// Name-entry keyboard cell at (mx, my), or -1 (cells as drawn).
+pub fn name_cell(mx: i32, my: i32) -> i32 {
+    if mx < NAME_KB_X || my < NAME_KB_Y { return -1i32 }
+    let col = (mx - NAME_KB_X) / NAME_KB_DX
+    let row = (my - NAME_KB_Y) / NAME_KB_DY
+    if col >= gh.career_state.KB_COLS.to_i32() || row >= 4 { return -1i32 }
+    let i = row * gh.career_state.KB_COLS.to_i32() + col
+    if i < gh.career_state.KB_COUNT.to_i32() { i } else { -1i32 }
+}
+
+pub const NAME_KB_X: i32 = 280
+pub const NAME_KB_Y: i32 = 388
+pub const NAME_KB_DX: i32 = 40
+pub const NAME_KB_DY: i32 = 22
+
+fn update_data(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    // Name entry overlay: typed host characters edit directly, arrows
+    // move the onscreen keyboard, CONTINUE presses the focused cell,
+    // BACK cancels. A typed ENTER (code 10) commits.
+    if gh.career_state.text_active(g.career) {
+        let typed = gh.game.consume_text_queue(mut g)
+        if g.career.text_done != 0u8 {
+            let slot = g.career.text_slot.to_u32()
+            gh.career_state.text_commit(mut g.career)
+            gh.career_state.profile_select(mut g.career, slot)
+            gh.ui_progress.request_autosave(mut g)
+            gh.ui_flow.sfx_confirm(mut g)
+            // nameprof next_screen is options_screen.
+            g.opt_screen = SUB_DATA
+            back_to_root(mut g)
+            return
+        }
+        // BACK cancels the entry -- unless this tick's typed code was a
+        // Backspace keypress (code 8 already deleted a character above;
+        // the same key also raises the BACK bit, which must not cancel).
+        if gh.ui_flow.want_back(input) && !typed {
+            gh.career_state.text_cancel(mut g.career)
+            gh.ui_flow.sfx_back(mut g)
+            return
+        }
+        if (input & gh.ui_flow.IN_CLICK) != 0u32 {
+            let cell = name_cell(mx, my)
+            if cell >= 0i32 {
+                g.career.text_focus = cell.to_u8()
+                gh.career_state.text_press_focused(mut g.career)
+                gh.ui_flow.sfx_move(mut g)
+            }
+            return
+        }
+        if gh.ui_flow.want_up(input) || gh.ui_flow.want_down(input) || (input & gh.ui_flow.IN_LEFT) != 0u32 || (input & gh.ui_flow.IN_RIGHT) != 0u32 {
+            let dx = if (input & gh.ui_flow.IN_LEFT) != 0u32 { -1i32 } else if (input & gh.ui_flow.IN_RIGHT) != 0u32 { 1i32 } else { 0i32 }
+            let dy = if gh.ui_flow.want_up(input) { -1i32 } else if gh.ui_flow.want_down(input) { 1i32 } else { 0i32 }
+            g.career.text_focus = gh.career_state.kb_move(g.career.text_focus.to_u32(), dx, dy).to_u8()
+            gh.ui_flow.sfx_move(mut g)
+            return
+        }
+        if gh.ui_flow.want_continue(input) && !typed {
+            gh.career_state.text_press_focused(mut g.career)
+            gh.ui_flow.sfx_move(mut g)
+        }
+        return
+    }
+    if (input & gh.ui_flow.IN_CLICK) != 0u32 {
+        let row = band_row_at(mx, my)
+        if row >= 0i32 {
+            g.opt_focus = row.to_u8()
+            band_pick(mut g, row.to_u32())
+        }
+        return
+    }
+    if gh.ui_flow.want_up(input) {
+        g.opt_focus = gh.ui_flow.move_focus(g.opt_focus.to_u32(), 8u32, -1i32).to_u8()
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if gh.ui_flow.want_down(input) {
+        g.opt_focus = gh.ui_flow.move_focus(g.opt_focus.to_u32(), 8u32, 1i32).to_u8()
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if gh.ui_flow.want_back(input) {
+        gh.ui_flow.sfx_back(mut g)
+        back_to_root(mut g)
+        return
+    }
+    if gh.ui_flow.want_continue(input) {
+        band_pick(mut g, g.opt_focus.to_u32())
+    }
+}
+
+fn update_manage(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    // The name entry opened by RENAME is shared with the list.
+    if gh.career_state.text_active(g.career) {
+        update_data(mut g, input, mx, my)
+        return
+    }
+    if (input & gh.ui_flow.IN_CLICK) != 0u32 {
+        let row = 0u32
+        while row < 2u32 {
+            if gh.ui_flow.button_hit(mx, my, 512, MANAGE_Y[row.to_u64()], 260, 44) {
+                g.opt_focus = row.to_u8()
+                manage_activate(mut g, row)
+                return
+            }
+            row += 1u32
+        }
+        return
+    }
+    if gh.ui_flow.want_up(input) || gh.ui_flow.want_down(input) {
+        g.opt_focus = if g.opt_focus == 0u8 { 1u8 } else { 0u8 }
+        g.opt_scroll = 0u8
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if gh.ui_flow.want_back(input) {
+        gh.ui_flow.sfx_back(mut g)
+        g.opt_screen = SUB_DATA
+        g.opt_focus = g.career.profile_idx
+        g.opt_scroll = 0u8
+        return
+    }
+    if gh.ui_flow.want_continue(input) {
+        manage_activate(mut g, g.opt_focus.to_u32())
+    }
+}
+
+/// mem_card.milo buttons in component order: save, load, autosave, then
+/// the host's career lockout.
+pub const MEMCARD_ROW_Y: [i32; 4] = [96, 157, 209, 258]
+pub const MEMCARD_ROW_X: [i32; 4] = [562, 614, 604, 604]
+
+fn memcard_activate(mut g: gh.Game, row: u32) {
+    if row == 0u32 {
+        gh.game.request_save(mut g, 1u32)
+        gh.ui_flow.sfx_confirm(mut g)
+    } else if row == 1u32 {
+        gh.game.request_save(mut g, 2u32)
+        gh.ui_flow.sfx_confirm(mut g)
+    } else if row == 2u32 {
+        g.opt_autosave_off = if g.opt_autosave_off == 0u8 { 1u8 } else { 0u8 }
+        g.career.autosave_off = g.opt_autosave_off
+        gh.ui_flow.sfx_confirm(mut g)
+        if g.opt_autosave_off == 0u8 {
+            // Turning autosave on saves immediately (original behaviour).
+            gh.game.request_save(mut g, 1u32)
+        }
+    } else if row == 3u32 {
+        g.career.lockout_off = if g.career.lockout_off == 0u8 { 1u8 } else { 0u8 }
+        gh.ui_flow.sfx_confirm(mut g)
+        gh.ui_progress.request_autosave(mut g)
+    }
+}
+
+fn update_memcard(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    // The poster holds the screen until the host has answered and the
+    // player dismisses it.
+    if g.save_req != 0u8 {
+        // BACK also leaves a request the host never answers.
+        let done = g.save_result != 0u8 && ((input & gh.ui_flow.IN_CLICK) != 0u32 || gh.ui_flow.want_continue(input))
+        if done || gh.ui_flow.want_back(input) {
+            g.save_req = 0u8
+            gh.ui_flow.sfx_confirm(mut g)
+        }
+        return
+    }
+    if (input & gh.ui_flow.IN_CLICK) != 0u32 {
+        let row = 0u32
+        while row < 4u32 {
+            let k = row.to_u64()
+            if gh.ui_flow.button_hit(mx, my, MEMCARD_ROW_X[k] + 10, MEMCARD_ROW_Y[k], 200, 40) {
+                g.opt_focus = row.to_u8()
+                memcard_activate(mut g, row)
+                return
+            }
+            row += 1u32
+        }
+        return
+    }
+    if gh.ui_flow.want_up(input) {
+        g.opt_focus = gh.ui_flow.move_focus(g.opt_focus.to_u32(), 4u32, -1i32).to_u8()
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if gh.ui_flow.want_down(input) {
+        g.opt_focus = gh.ui_flow.move_focus(g.opt_focus.to_u32(), 4u32, 1i32).to_u8()
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if gh.ui_flow.want_back(input) {
+        gh.ui_flow.sfx_back(mut g)
+        back_to_root(mut g)
+        return
+    }
+    if gh.ui_flow.want_continue(input) || (input & gh.ui_flow.IN_LEFT) != 0u32 || (input & gh.ui_flow.IN_RIGHT) != 0u32 {
+        memcard_activate(mut g, g.opt_focus.to_u32())
+    }
+}
+
+/// bonus_material.milo videos: 0 the Gibson tour, 1 and 2 bought.
+pub const VIDEO_Y: [i32; 3] = [94, 147, 200]
+
+pub fn bonus_title(i: u32) -> str {
+    if i == 0u32 { return "Gibson USA: A Tour" }
+    bonus_label(i - 1u32)
+}
+
+fn bonus_owned(g: gh.Game, i: u32) -> bool {
+    i == 0u32 || gh.career_state.is_owned(g.career, gh.career_state.CAT_VIDEO, i - 1u32)
+}
+
+fn update_bonus(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    if (input & gh.ui_flow.IN_CLICK) != 0u32 {
+        let row = 0u32
+        while row < 3u32 {
+            if gh.ui_flow.button_hit(mx, my, 602, VIDEO_Y[row.to_u64()], 320, 40) {
+                g.opt_focus = row.to_u8()
+                g.opt_scroll = 0u8
+                gh.ui_flow.sfx_move(mut g)
+                return
+            }
+            row += 1u32
+        }
+        return
+    }
+    let d = if gh.ui_flow.want_up(input) { -1i32 } else if gh.ui_flow.want_down(input) { 1i32 } else { 0i32 }
+    if d != 0i32 {
+        g.opt_focus = gh.ui_flow.move_focus(g.opt_focus.to_u32(), 3u32, d).to_u8()
+        g.opt_scroll = 0u8
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if gh.ui_flow.want_back(input) {
+        gh.ui_flow.sfx_back(mut g)
+        back_to_root(mut g)
+        return
+    }
+    // No movie files ship with this build, so CONTINUE only says so.
+    if gh.ui_flow.want_continue(input) {
+        g.opt_scroll = 1u8
+        gh.ui_flow.sfx_error(mut g)
+    }
+}
+
+fn update_credits(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    // Scroll moves play the toggle cue only when the list actually
+    // moved (clamped presses at either end stay silent).
+    let before_scroll = g.opt_scroll
+    if (input & gh.ui_flow.IN_CLICK) != 0u32 {
+        if my < 260 {
+            g.opt_scroll = credits_clamp_scroll(g.opt_scroll.to_i32() - 1i32).to_u8()
+        } else if my > 340 {
+            g.opt_scroll = credits_clamp_scroll(g.opt_scroll.to_i32() + 1i32).to_u8()
+        }
+        if g.opt_scroll != before_scroll { gh.ui_flow.sfx_move(mut g) }
+        return
+    }
+    if gh.ui_flow.want_up(input) || (input & gh.ui_flow.IN_LEFT) != 0u32 {
+        let d = if gh.ui_flow.want_up(input) { -1i32 } else { -5i32 }
+        g.opt_scroll = credits_clamp_scroll(g.opt_scroll.to_i32() + d).to_u8()
+        if g.opt_scroll != before_scroll { gh.ui_flow.sfx_move(mut g) }
+        return
+    }
+    if gh.ui_flow.want_down(input) || (input & gh.ui_flow.IN_RIGHT) != 0u32 {
+        let d = if gh.ui_flow.want_down(input) { 1i32 } else { 5i32 }
+        g.opt_scroll = credits_clamp_scroll(g.opt_scroll.to_i32() + d).to_u8()
+        if g.opt_scroll != before_scroll { gh.ui_flow.sfx_move(mut g) }
+        return
+    }
+    if gh.ui_flow.want_back(input) {
+        gh.ui_flow.sfx_back(mut g)
+        back_to_root(mut g)
+    }
+}
+
+fn update_lag(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    let stage = g.opt_lag_stage
+    if stage == LAG_COUNTDOWN {
+        if gh.ui_flow.want_back(input) {
+            gh.ui_flow.sfx_back(mut g)
+            g.opt_lag_stage = LAG_INIT
+            g.opt_lag_hits = 0u8
+            g.opt_lag_sum_ms = 0i32
+        }
+        return
+    }
+    if stage == LAG_MEASURING {
+        if gh.ui_flow.want_back(input) && !lag_hit_input(input) {
+            gh.ui_flow.sfx_back(mut g)
+            g.opt_lag_stage = LAG_INIT
+            g.opt_lag_hits = 0u8
+            g.opt_lag_sum_ms = 0i32
+            return
+        }
+        if lag_hit_input(input) {
+            record_lag_hit(mut g)
+        }
+        return
+    }
+    if (input & gh.ui_flow.IN_CLICK) != 0u32 {
+        if gh.ui_flow.button_hit(mx, my, LAG_BTN_X + 100, LAG_BTN_Y[0u64], 200, 28) {
+            g.opt_focus = 0u8
+            gh.ui_flow.sfx_confirm(mut g)
+            start_lag_calibration(mut g)
+            return
+        }
+        if gh.ui_flow.button_hit(mx, my, LAG_BTN_X + 100, LAG_BTN_Y[1u64], 200, 28) {
+            g.opt_focus = 1u8
+            gh.ui_flow.sfx_confirm(mut g)
+            set_lag_ms(mut g, 0i32)
+            g.opt_lag_stage = LAG_INIT
+            g.opt_lag_hits = 0u8
+            g.opt_lag_sum_ms = 0i32
+            return
+        }
+        return
+    }
+    if gh.ui_flow.want_up(input) {
+        g.opt_focus = gh.ui_flow.move_focus(g.opt_focus.to_u32(), 2u32, -1i32).to_u8()
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if gh.ui_flow.want_down(input) {
+        g.opt_focus = gh.ui_flow.move_focus(g.opt_focus.to_u32(), 2u32, 1i32).to_u8()
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if (input & gh.ui_flow.IN_LEFT) != 0u32 {
+        gh.ui_flow.sfx_move(mut g)
+        adjust_lag_ms(mut g, -LAG_STEP_MS)
+        g.opt_lag_stage = LAG_INIT
+        return
+    }
+    if (input & gh.ui_flow.IN_RIGHT) != 0u32 {
+        gh.ui_flow.sfx_move(mut g)
+        adjust_lag_ms(mut g, LAG_STEP_MS)
+        g.opt_lag_stage = LAG_INIT
+        return
+    }
+    if gh.ui_flow.want_back(input) {
+        gh.ui_flow.sfx_back(mut g)
+        g.opt_screen = SUB_VIDEO
+        g.opt_focus = 4u8
+        return
+    }
+    if gh.ui_flow.want_continue(input) {
+        gh.ui_flow.sfx_confirm(mut g)
+        if g.opt_focus.to_u32() == 0u32 {
+            start_lag_calibration(mut g)
+        } else {
+            set_lag_ms(mut g, 0i32)
+            g.opt_lag_stage = LAG_INIT
+            g.opt_lag_hits = 0u8
+            g.opt_lag_sum_ms = 0i32
+        }
+    }
+}
+
+fn update_pscan(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    if (input & gh.ui_flow.IN_CLICK) != 0u32 {
+        if gh.ui_flow.button_hit(mx, my, 405, 392, 120, 40) {
+            g.opt_focus = 0u8
+            gh.ui_flow.sfx_confirm(mut g)
+            let _c = gh.orig.options_set_pscan(mut g.options, true)
+            g.opt_screen = SUB_VIDEO
+            g.opt_focus = 3u8
+            return
+        }
+        if gh.ui_flow.button_hit(mx, my, 555, 392, 120, 40) {
+            g.opt_focus = 1u8
+            gh.ui_flow.sfx_confirm(mut g)
+            let _c = gh.orig.options_set_pscan(mut g.options, false)
+            g.opt_screen = SUB_VIDEO
+            g.opt_focus = 3u8
+            return
+        }
+        return
+    }
+    if gh.ui_flow.want_up(input) || gh.ui_flow.want_down(input) || (input & gh.ui_flow.IN_LEFT) != 0u32 || (input & gh.ui_flow.IN_RIGHT) != 0u32 {
+        g.opt_focus = gh.ui_flow.move_focus(g.opt_focus.to_u32(), 2u32, 1i32).to_u8()
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if gh.ui_flow.want_back(input) {
+        gh.ui_flow.sfx_back(mut g)
+        // allow_back=FALSE in the original; BACK is the safe NO.
+        let _c = gh.orig.options_set_pscan(mut g.options, false)
+        g.opt_screen = SUB_VIDEO
+        g.opt_focus = 3u8
+        return
+    }
+    if gh.ui_flow.want_continue(input) {
+        gh.ui_flow.sfx_confirm(mut g)
+        if g.opt_focus.to_u32() == 0u32 {
+            let _c = gh.orig.options_set_pscan(mut g.options, true)
+        } else {
+            let _c = gh.orig.options_set_pscan(mut g.options, false)
+        }
+        g.opt_screen = SUB_VIDEO
+        g.opt_focus = 3u8
+    }
+}
+
+pub fn update_options(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    let sub = g.opt_screen
+    if sub == SUB_LAG {
+        lag_time_step(mut g)
+    }
+    if sub == SUB_ROOT {
+        update_root(mut g, input, mx, my)
+    } else if sub == SUB_AUDIO {
+        update_audio(mut g, input, mx, my)
+    } else if sub == SUB_VIDEO {
+        update_video(mut g, input, mx, my)
+    } else if sub == SUB_DATA {
+        update_data(mut g, input, mx, my)
+    } else if sub == SUB_MANAGE {
+        update_manage(mut g, input, mx, my)
+    } else if sub == SUB_MEMCARD {
+        update_memcard(mut g, input, mx, my)
+    } else if sub == SUB_BONUS {
+        update_bonus(mut g, input, mx, my)
+    } else if sub == SUB_CREDITS {
+        update_credits(mut g, input, mx, my)
+    } else if sub == SUB_LAG {
+        update_lag(mut g, input, mx, my)
+    } else if sub == SUB_PSCAN {
+        update_pscan(mut g, input, mx, my)
+    } else {
+        enter_options(mut g)
+    }
+}
+
+// ---- drawing ------------------------------------------------------------------
+
+fn art(mut g: gh.Game, id: str, x: i32, y: i32, w: i32, h: i32) {
+    gh.ui_flow.draw_art(mut g, id, x, y, w, h, 255u32)
+}
+
+fn text(mut g: gh.Game, face: u32, s: str, x: i32, y: i32, size: i32, maxw: i32, al: u32, c: u32) {
+    gh.ui_mesh_text.label(mut g, face, s, x, y, size, maxw, al, c)
+}
+
+fn paragraph(mut g: gh.Game, s: str, x: i32, y: i32, size: i32, maxw: i32, al: u32, c: u32) {
+    gh.ui_mesh_text.para(mut g, gh.font_art.FACE_HELVETICA_BLACK_CONDENSED, s, x, y, size, maxw, al, c)
+}
+
+// Lettering on the dark posters: cream, the focused one gold.
+fn on_dark(focused: bool) -> u32 {
+    if focused { gh.draw.rgb(255u32, 196u32, 40u32) } else { gh.draw.rgb(228u32, 220u32, 196u32) }
+}
+
+// Lettering on the paper and light posters: black, the focused one red.
+fn on_light(focused: bool) -> u32 {
+    if focused { gh.draw.rgb(186u32, 30u32, 30u32) } else { gh.draw.rgb(28u32, 26u32, 30u32) }
+}
+
+/// checkbox.milo texture for a toggle state (checked/empty 64x64).
+pub fn checkbox_tex_id(on: bool) -> str {
+    if on { "xloc_checkbox_checkbox_checked" } else { "xloc_checkbox_checkbox_empty" }
+}
+
+/// nameprof.milo test-paper sheets (name_test.grp meshes on the
+/// desk: test_top strip, test_right1..3 answer columns and the
+/// test_bubbles bubble sheet) by sheet index 0..4.
+pub fn nameprof_test_sheet_id(idx: u32) -> str {
+    if idx == 0u32 { return "xloczz_nameprof_test_top" }
+    if idx == 1u32 { return "xloczz_nameprof_test_right1" }
+    if idx == 2u32 { return "xloczz_nameprof_test_right2" }
+    if idx == 3u32 { return "xloczz_nameprof_test_right3" }
+    "xloczz_nameprof_test_bubbles"
+}
+
+fn draw_checkbox(mut g: gh.Game, cx: i32, cy: i32, on: bool) {
+    if gh.ui_flow.art_loaded(g) {
+        art(mut g, checkbox_tex_id(on), cx - 14, cy - 14, 28, 28)
+        return
+    }
+    gh.draw.fill_rect(mut g, cx - 12, cy - 12, 24, 24, gh.draw.rgb(228u32, 220u32, 196u32))
+    if on { gh.draw.fill_rect(mut g, cx - 7, cy - 7, 14, 14, gh.draw.rgb(186u32, 30u32, 30u32)) }
+}
+
+fn draw_signed_ms(mut g: gh.Game, prefix: str, value: i32, x: i32, y: i32, size: i32, c: u32) {
+    let mag = if value < 0i32 { (0i32 - value).to_u32() } else { value.to_u32() }
+    let sign = if value < 0i32 { "-" } else { "" }
+    text(mut g, gh.font_art.FACE_HELVETICA_BLACK_CONDENSED, "${prefix}${sign}${mag} ms", x, y, size, 330, gh.ui_mesh_text.AL_LEFT, c)
+}
+
+fn draw_root(mut g: gh.Game, mx: i32, my: i32) {
+    gh.ui_flow.draw_brick_bg(mut g, 235u32)
+    art(mut g, "options_options", 152, 28, 655, 461)
+    art(mut g, "options_maskingtape1", 133, 3, 125, 95)
+    art(mut g, "options_masktingtape5", 727, 8, 96, 103)
+    let face = gh.font_art.FACE_HELVETICA_BLACK
+    gh.ui_mesh_text.label_rot(mut g, face, "Options", 455, 228, 44, 240, 68u32, 26.0, gh.draw.rgb(196u32, 104u32, 62u32))
+    let hover = root_at(mx, my)
+    let i = 0u32
+    while i < 6u32 {
+        let k = i.to_u64()
+        let focused = g.opt_focus.to_u32() == i || hover == i.to_i32()
+        gh.ui_mesh_text.label_rot(mut g, face, root_label(i), ROOT_X[k], ROOT_Y[k], ROOT_SIZE, 0, gh.ui_mesh_text.AL_RIGHT, ROOT_DEG[k].to_f32(), on_dark(focused))
+        i += 1u32
+    }
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_FULL)
+}
+
+fn draw_slider_row(mut g: gh.Game, row: u32, cy: i32, focused: bool) {
+    text(mut g, gh.font_art.FACE_HELVETICA_BLACK, audio_label(row), SLIDER_X - 20, cy, 24, 160, gh.ui_mesh_text.AL_RIGHT, on_dark(focused))
+    let idx = gh.orig.options_get_volume_index(g.options, row).to_u32()
+    art(mut g, "xloc_slider_slider_base_gw", SLIDER_X, cy - 8, SLIDER_W, 16)
+    let hx = slider_handle_x(idx, SLIDER_X, SLIDER_W)
+    gh.draw.fill_rect(mut g, SLIDER_X, cy - 3, hx - SLIDER_X, 6, on_dark(focused))
+    if gh.ui_flow.art_loaded(g) {
+        art(mut g, "xloc_slider_slider_knob", hx - 8, cy - 16, 16, 32)
+    } else {
+        gh.draw.fill_rect(mut g, hx - 6, cy - 14, 12, 28, on_dark(focused))
+    }
+}
+
+fn draw_audio(mut g: gh.Game) {
+    gh.ui_flow.draw_brick_bg(mut g, 235u32)
+    art(mut g, "xloczz_game_settings_audiovideo", 223, -33, 512, 562)
+    art(mut g, "options_maskingtape1", 190, 60, 92, 70)
+    art(mut g, "options_masktingtape5", 690, 0, 80, 86)
+    text(mut g, gh.font_art.FACE_CLARENDON, "Audio Settings", 480, 72, 32, 310, gh.ui_mesh_text.AL_BOTTOM, gh.draw.rgb(30u32, 24u32, 22u32))
+    let row = 0u32
+    while row < 3u32 {
+        draw_slider_row(mut g, row, audio_row_cy(row), g.opt_focus.to_u32() == row)
+        row += 1u32
+    }
+    let focused = g.opt_focus.to_u32() == 3u32
+    draw_checkbox(mut g, STEREO_X, STEREO_Y, g.options.stereo)
+    text(mut g, gh.font_art.FACE_HELVETICA_BLACK, audio_label(3u32), 368, STEREO_Y, 24, 270, gh.ui_mesh_text.AL_LEFT, on_dark(focused))
+    if focused {
+        gh.ui_helpbar.draw_helpbar(mut g, "help_onoff", "help_back", "help_updown", "")
+    } else {
+        gh.ui_helpbar.draw_helpbar(mut g, "", "help_back", "help_adjvol", "")
+    }
+}
+
+fn video_row_on(g: gh.Game, row: u32) -> bool {
+    if row == 0u32 { return g.options.lefty0 }
+    if row == 1u32 { return g.options.lefty1 }
+    if row == 2u32 { return g.options.widescreen }
+    if row == 3u32 { return g.options.pscan }
+    false
+}
+
+fn draw_video(mut g: gh.Game, mx: i32, my: i32) {
+    gh.ui_flow.draw_brick_bg(mut g, 235u32)
+    art(mut g, "xloczz_video_settings_videosettings", 176, 18, 607, 472)
+    art(mut g, "options_maskingtape1", 150, -10, 114, 90)
+    art(mut g, "options_masktingtape5", 713, 1, 96, 76)
+    let face = gh.font_art.FACE_HELVETICA_BLACK
+    text(mut g, gh.font_art.FACE_CLARENDON, "Video Settings", 466, 83, 30, 270, gh.ui_mesh_text.AL_BOTTOM_LEFT, gh.draw.rgb(240u32, 232u32, 208u32))
+    let hover = video_row_at(mx, my)
+    let row = 0u32
+    while row < VIDEO_ROWS {
+        let cy = video_row_cy(row)
+        let lit = on_dark(g.opt_focus.to_u32() == row || hover == row.to_i32())
+        let c = if video_row_enabled(g, row) { lit } else { gh.draw.rgb(110u32, 104u32, 96u32) }
+        if row < 4u32 {
+            draw_checkbox(mut g, CHECK_X, cy, video_row_on(g, row))
+            text(mut g, face, video_label(row), 401, cy, 23, 320, gh.ui_mesh_text.AL_LEFT, c)
+        } else if row == 4u32 {
+            text(mut g, face, video_label(row), 472, cy, 25, 300, gh.ui_mesh_text.AL_CENTRE, c)
+        } else {
+            text(mut g, face, "${video_label(row)}: ${lang_name(g.lang.to_u32())}", 472, cy, 18, 300, gh.ui_mesh_text.AL_CENTRE, c)
+        }
+        row += 1u32
+    }
+    if g.opt_focus.to_u32() == 4u32 {
+        gh.ui_helpbar.draw_helpbar(mut g, "help_select", "help_back", "help_updown", "")
+    } else {
+        gh.ui_helpbar.draw_helpbar(mut g, "help_onoff", "help_back", "help_updown", "")
+    }
+}
+
+/// The notebook on the desk shared by chooseprof and manage_band.
+fn draw_notebook(mut g: gh.Game, page: str) {
+    gh.draw.fill_rect(mut g, 0, 0, 960, 540, gh.draw.rgb(0u32, 0u32, 0u32))
+    if !gh.ui_flow.art_loaded(g) {
+        gh.draw.fill_rect(mut g, 320, 0, 383, 500, gh.draw.rgb(236u32, 234u32, 226u32))
+        return
+    }
+    gh.ui_flow.draw_art(mut g, "xlocz_chooseprof_desk", 120, 0, 720, 540, 255u32)
+    art(mut g, "xlocz_chooseprof_notebook_cover", 120, 0, 263, 520)
+    art(mut g, page, 320, -4, 383, 520)
+    art(mut g, "xlocz_chooseprof_pencil_shadow_gw", 719, 127, 97, 334)
+    art(mut g, "xlocz_chooseprof_pencil", 736, 142, 72, 308)
+}
+
+fn draw_band_list(mut g: gh.Game, mx: i32, my: i32) {
+    draw_notebook(mut g, "xlocz_chooseprof_notebook")
+    text(mut g, gh.font_art.FACE_BLOCKLETTERS_FILL, "Choose Band", 522, 92, 40, 300, gh.ui_mesh_text.AL_CENTRE, gh.draw.rgb(204u32, 23u32, 28u32))
+    let hover = band_row_at(mx, my)
+    let s = 0u32
+    while s < 8u32 {
+        let exists = gh.career_state.slot_exists(g.career, s)
+        let nm = if exists { gh.career_state.slot_name_str(g.career, s) } else { "new band" }
+        let shown = if nm.len() > 0u64 { nm } else { gh.career_state.PROFILE_NAMES[s.to_u64()] }
+        let focused = g.opt_focus.to_u32() == s || hover == s.to_i32()
+        text(mut g, gh.font_art.FACE_ROCKLETTERS, shown, 512, BAND_ROW_Y[s.to_u64()], 30, 250, gh.ui_mesh_text.AL_CENTRE, on_light(focused))
+        s += 1u32
+    }
+    gh.ui_helpbar.draw_helpbar(mut g, "help_select", "help_back", "help_updown", "")
+}
+
+fn draw_manage(mut g: gh.Game, mx: i32, my: i32) {
+    draw_notebook(mut g, "xlocz_manage_band_notebook2")
+    let red = gh.draw.rgb(204u32, 23u32, 28u32)
+    let face = gh.font_art.FACE_BLOCKLETTERS_FILL
+    text(mut g, face, "Manage", 522, 89, 40, 300, gh.ui_mesh_text.AL_CENTRE, red)
+    text(mut g, face, gh.career_state.profile_name(g.career), 520, 142, 40, 320, gh.ui_mesh_text.AL_CENTRE, red)
+    let last = gh.career_state.slot_used_count(g.career) <= 1u32
+    let row = 0u32
+    while row < 2u32 {
+        let y = MANAGE_Y[row.to_u64()]
+        let focused = g.opt_focus.to_u32() == row || gh.ui_flow.button_hit(mx, my, 512, y, 260, 44)
+        let label = if row == 0u32 { "rename band" } else if g.opt_scroll != 0u8 { "really delete?" } else { "delete band" }
+        let c = if row == 1u32 && last { gh.draw.rgb(150u32, 146u32, 140u32) } else { on_light(focused) }
+        text(mut g, gh.font_art.FACE_ROCKLETTERS, label, 512, y, 36, 280, gh.ui_mesh_text.AL_CENTRE, c)
+        row += 1u32
+    }
+    gh.ui_helpbar.draw_helpbar(mut g, "help_continue", "help_back", "help_updown", "")
+}
+
+/// nameprof.milo: the test paper, with the band name written on it. The
+/// original types with the guitar; the grid below is the host's.
+fn draw_name_entry(mut g: gh.Game) {
+    gh.draw.fill_rect(mut g, 0, 0, 960, 540, gh.draw.rgb(0u32, 0u32, 0u32))
+    if gh.ui_flow.art_loaded(g) {
+        gh.ui_flow.draw_art(mut g, "xlocz_chooseprof_desk", 120, 0, 720, 540, 255u32)
+    }
+    let paper = gh.draw.rgb(234u32, 236u32, 228u32)
+    gh.draw.fill_rect(mut g, 130, 162, 700, 222, paper)
+    art(mut g, nameprof_test_sheet_id(0u32), 133, 167, 47, 211)
+    let i = 0u32
+    while i < 4u32 {
+        let x = 180 + i.to_i32() * 164
+        art(mut g, nameprof_test_sheet_id(if i < 3u32 { i + 1u32 } else { 3u32 }), x, 167, 162, 70)
+        art(mut g, nameprof_test_sheet_id(4u32), x, 238, 162, 141)
+        i += 1u32
+    }
+    gh.draw.fill_rect_a(mut g, 190, 196, 600, 170, paper, 215u32)
+    let ink = gh.draw.rgb(26u32, 26u32, 30u32)
+    let marker = gh.font_art.FACE_DYINGMARKER
+    text(mut g, gh.font_art.FACE_BLOCKLETTERS_FILL, "Name your band", 196, 214, 34, 420, gh.ui_mesh_text.AL_LEFT, gh.draw.rgb(204u32, 23u32, 28u32))
+    let t = gh.career_state.text_str(g.career)
+    text(mut g, marker, t, 200, 262, 42, 540, gh.ui_mesh_text.AL_LEFT, ink)
+    gh.draw.fill_rect(mut g, 200, 284, 560, 2, ink)
+    text(mut g, marker, "Press ENTER to accept name and continue", 219, 308, 22, 520, gh.ui_mesh_text.AL_TOP_LEFT, ink)
+    text(mut g, marker, "You can edit this name later from Manage Band in the Options menu", 219, 340, 18, 540, gh.ui_mesh_text.AL_TOP_LEFT, ink)
+    let kb = 0u32
+    while kb < gh.career_state.KB_COUNT {
+        let cx = NAME_KB_X + (kb % gh.career_state.KB_COLS).to_i32() * NAME_KB_DX
+        let cy = NAME_KB_Y + (kb / gh.career_state.KB_COLS).to_i32() * NAME_KB_DY
+        let focused = g.career.text_focus.to_u32() == kb
+        gh.draw.fill_rect(mut g, cx + 1, cy + 1, NAME_KB_DX - 2, NAME_KB_DY - 2, if focused { ink } else { paper })
+        text(mut g, gh.font_art.FACE_HELVETICA_BLACK_CONDENSED, gh.career_state.kb_label_at(kb), cx + NAME_KB_DX / 2, cy + NAME_KB_DY / 2, 16, NAME_KB_DX - 4, gh.ui_mesh_text.AL_CENTRE, if focused { paper } else { ink })
+        kb += 1u32
+    }
+    gh.ui_helpbar.draw_helpbar(mut g, "help_select", "help_back", "help_updown", "")
+}
+
+fn draw_data(mut g: gh.Game, mx: i32, my: i32) {
+    if gh.career_state.text_active(g.career) {
+        draw_name_entry(mut g)
+    } else {
+        draw_band_list(mut g, mx, my)
+    }
+}
+
+fn draw_memcard(mut g: gh.Game, mx: i32, my: i32) {
+    gh.ui_flow.draw_brick_bg(mut g, 235u32)
+    art(mut g, "xloczz_mem_card_datasettings", 145, 7, 668, 513)
+    text(mut g, gh.font_art.FACE_IMPACT, "Data Settings", 201, 85, 34, 250, gh.ui_mesh_text.AL_LEFT, gh.draw.rgb(38u32, 38u32, 38u32))
+    let labels: [str; 4] = ["save game", "load game", "autosave", "career lockout"]
+    let row = 0u32
+    while row < 4u32 {
+        let k = row.to_u64()
+        let x = MEMCARD_ROW_X[k]
+        let y = MEMCARD_ROW_Y[k]
+        let focused = g.opt_focus.to_u32() == row || gh.ui_flow.button_hit(mx, my, x + 10, y, 200, 40)
+        if row >= 2u32 {
+            draw_checkbox(mut g, x - 16, y, if row == 2u32 { g.opt_autosave_off == 0u8 } else { g.career.lockout_off == 0u8 })
+            text(mut g, gh.font_art.FACE_HELVETICA_BLACK, labels[k], x, y, if row == 2u32 { 24 } else { 18 }, 180, gh.ui_mesh_text.AL_LEFT, on_light(focused))
+        } else {
+            text(mut g, gh.font_art.FACE_HELVETICA_BLACK, labels[k], x, y, 24, 180, gh.ui_mesh_text.AL_CENTRE, on_light(focused))
+        }
+        row += 1u32
+    }
+    gh.ui_helpbar.draw_helpbar(mut g, if g.opt_focus >= 2u8 { "help_onoff" } else { "help_continue" }, "help_back", "help_updown", "")
+    if g.save_req != 0u8 { draw_save_poster(mut g) }
+}
+
+/// The save/load poster (dialog.milo): dl_title and dl_message on the
+/// "SAVING..." bill. Its dl_poster art is not in the packed textures, so
+/// the bill is drawn flat.
+fn draw_save_poster(mut g: gh.Game) {
+    let cream = gh.draw.rgb(196u32, 186u32, 140u32)
+    let red = gh.draw.rgb(156u32, 54u32, 58u32)
+    let black = gh.draw.rgb(12u32, 10u32, 10u32)
+    gh.draw.fill_rect_a(mut g, 0, 0, 960, 540, black, 180u32)
+    gh.draw.fill_rect(mut g, 252, 36, 456, 432, cream)
+    gh.draw.fill_rect(mut g, 264, 48, 432, 408, red)
+    gh.draw.fill_rect(mut g, 290, 72, 380, 360, black)
+    let saving = g.save_req == 1u8
+    let title = if saving { "SAVING..." } else { "LOADING..." }
+    let line = if g.save_result == 0u8 {
+        "Please wait."
+    } else if g.save_result == 2u8 {
+        if saving { "Save failed" } else { "Save not found" }
+    } else {
+        if saving { "Save successful" } else { "Load successful" }
+    }
+    gh.ui_mesh_text.label(mut g, gh.font_art.FACE_CLARENDON, title, 480, 230, 40, 340, gh.ui_mesh_text.AL_CENTRE, red)
+    gh.ui_mesh_text.para(mut g, gh.font_art.FACE_HELVETICA_BLACK, line, 480, 266, 24, 330, gh.ui_mesh_text.AL_TOP, cream)
+    if g.save_result != 0u8 {
+        gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_CONTINUE)
+    }
+}
+
+fn draw_bonus(mut g: gh.Game, mx: i32, my: i32) {
+    gh.ui_flow.draw_brick_bg(mut g, 235u32)
+    art(mut g, "xlocz_bonus_material_paul", 170, 21, 619, 478)
+    art(mut g, "xlocz_bonus_material_maskingtape2", 639, 13, 86, 28)
+    text(mut g, gh.font_art.FACE_CLARENDON, "Bonus Material", 423, 118, 28, 220, 68u32, gh.draw.rgb(58u32, 122u32, 148u32))
+    text(mut g, gh.font_art.FACE_DYINGMARKER, "buy these at The Store", 435, 68, 20, 250, gh.ui_mesh_text.AL_LEFT, gh.draw.rgb(40u32, 40u32, 40u32))
+    let i = 0u32
+    while i < 3u32 {
+        let y = VIDEO_Y[i.to_u64()]
+        let focused = g.opt_focus.to_u32() == i || gh.ui_flow.button_hit(mx, my, 602, y, 320, 40)
+        let c = if bonus_owned(g, i) { on_light(focused) } else if focused { gh.draw.rgb(150u32, 90u32, 90u32) } else { gh.draw.rgb(140u32, 136u32, 134u32) }
+        text(mut g, gh.font_art.FACE_HELVETICA_BLACK_CONDENSED, bonus_title(i), 602, y, 28, 300, gh.ui_mesh_text.AL_CENTRE, c)
+        i += 1u32
+    }
+    if g.opt_scroll != 0u8 {
+        gh.draw.fill_rect_a(mut g, 240, 420, 480, 50, gh.draw.rgb(12u32, 10u32, 10u32), 230u32)
+        let note = if bonus_owned(g, g.opt_focus.to_u32()) { "This video's movie file is not included in this build." } else { "Buy this video in the Store." }
+        paragraph(mut g, note, 480, 445, 19, 450, gh.ui_mesh_text.AL_CENTRE, on_dark(false))
+    }
+    gh.ui_helpbar.draw_helpbar(mut g, "help_select", "help_back", "help_updown", "")
+}
+
+/// credits.milo is the bare list on black.
+fn draw_credits(mut g: gh.Game) {
+    gh.draw.fill_rect(mut g, 0, 0, 960, 540, gh.draw.rgb(0u32, 0u32, 0u32))
+    let start = g.opt_scroll.to_u32()
+    let i = 0u32
+    while i < CREDITS_VISIBLE {
+        let idx = start + i
+        if idx < credits_count() {
+            let y = 80 + i.to_i32() * 32
+            let artist = if idx >= 8u32 && idx < 72u32 { songs.ARTISTS[(idx - 8u32).to_u64()] } else { "" }
+            let head = credits_is_header(idx)
+            text(mut g, if head { gh.font_art.FACE_ROCKLETTERS } else { gh.font_art.FACE_CLARENDON }, credits_line(idx, artist), 480, y, if head { 28 } else { 22 }, 640, gh.ui_mesh_text.AL_CENTRE, on_dark(head))
+        }
+        i += 1u32
+    }
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_BACK)
+}
+
+/// lag.milo: instructions and buttons on the left, the falling gem and
+/// its target on the right.
+fn draw_lag(mut g: gh.Game, mx: i32, my: i32) {
+    gh.ui_flow.draw_brick_bg(mut g, 235u32)
+    art(mut g, "xlocz_lag_maskingtape1", 89, -23, 106, 115)
+    let white = gh.draw.rgb(230u32, 230u32, 230u32)
+    let stage = g.opt_lag_stage
+    text(mut g, gh.font_art.FACE_HELVETICA_BLACK, "HDTV Lag", 458, 66, 34, 250, gh.ui_mesh_text.AL_CENTRE, white)
+    paragraph(mut g, lag_instruction(stage), 213, 150, 22, 340, gh.ui_mesh_text.AL_TOP_LEFT, white)
+    paragraph(mut g, lag_howto(stage), 213, 324, 19, 340, gh.ui_mesh_text.AL_LEFT, white)
+    // The gem rail and the target.
+    gh.draw.fill_rect(mut g, 606, 101, 3, 259, white)
+    gh.draw.fill_rect(mut g, 758, 101, 3, 259, white)
+    gh.draw.fill_rect(mut g, 606, 357, 155, 3, white)
+    art(mut g, "xlocz_lag_syncoff_target", 658, 332, 51, 51)
+    let gem_y = if stage == LAG_MEASURING && g.anim_ms >= g.opt_lag_start_ms {
+        let phase = (g.anim_ms - g.opt_lag_start_ms) % LAG_BEAT_MS
+        55 + (phase * 280u32 / LAG_BEAT_MS).to_i32()
+    } else { 55 }
+    gh.draw.fill_rect(mut g, 607, gem_y + 20, 154, 4, white)
+    art(mut g, "xlocz_lag_syncoff_gem", 661, gem_y, 46, 46)
+    if stage == LAG_COUNTDOWN {
+        let remaining = if g.opt_lag_deadline_ms >= g.anim_ms { g.opt_lag_deadline_ms - g.anim_ms } else { 0u32 }
+        text(mut g, gh.font_art.FACE_HELVETICA_BLACK_CONDENSED, lag_countdown_label(lag_countdown_secs(remaining)), 685, 281, 70, 180, gh.ui_mesh_text.AL_CENTRE, white)
+    } else if stage == LAG_MEASURING {
+        if g.anim_ms < g.opt_lag_start_ms + LAG_FIRST_BEAT_MS {
+            art(mut g, "xlocz_lag_syncoff_catch", 653, 327, 61, 61)
+            text(mut g, gh.font_art.FACE_HELVETICA_BLACK_CONDENSED, "GO!", 685, 281, 70, 180, gh.ui_mesh_text.AL_CENTRE, white)
+        }
+        text(mut g, gh.font_art.FACE_HELVETICA_BLACK_CONDENSED, "${g.opt_lag_hits} / 10", 685, 410, 24, 150, gh.ui_mesh_text.AL_CENTRE, white)
+    }
+    let busy = stage == LAG_COUNTDOWN || stage == LAG_MEASURING
+    if !busy {
+        let again = stage == LAG_SUCCESS || stage == LAG_FAILURE
+        let labels: [str; 2] = [if again { "Recalibrate" } else { "Calibrate" }, "Reset to 0 ms"]
+        let i = 0u32
+        while i < 2u32 {
+            let y = LAG_BTN_Y[i.to_u64()]
+            let focused = g.opt_focus.to_u32() == i || gh.ui_flow.button_hit(mx, my, LAG_BTN_X + 100, y, 200, 28)
+            text(mut g, gh.font_art.FACE_HELVETICA_BLACK, labels[i.to_u64()], LAG_BTN_X, y, 24, 250, gh.ui_mesh_text.AL_LEFT, on_dark(focused))
+            i += 1u32
+        }
+        let prefix = if stage == LAG_SUCCESS { "Your new Lag Offset is " } else { "Current Lag Offset is " }
+        draw_signed_ms(mut g, prefix, g.opt_lag_ms, LAG_BTN_X, 420, 20, white)
+        text(mut g, gh.font_art.FACE_HELVETICA_BLACK_CONDENSED, "Left/Right: 10 ms", LAG_BTN_X, 450, 15, 250, gh.ui_mesh_text.AL_LEFT, white)
+        gh.ui_helpbar.draw_helpbar(mut g, "help_select", "help_back", "help_updown", "")
+    } else {
+        gh.ui_helpbar.draw_helpbar(mut g, "", "help_back", "help_hitonchange", "")
+    }
+}
+
+/// The progressive-scan warning, on the same flat bill as the save poster.
+fn draw_pscan(mut g: gh.Game, mx: i32, my: i32) {
+    gh.ui_flow.draw_brick_bg(mut g, 235u32)
+    let cream = gh.draw.rgb(196u32, 186u32, 140u32)
+    let red = gh.draw.rgb(156u32, 54u32, 58u32)
+    gh.draw.fill_rect(mut g, 252, 36, 456, 432, cream)
+    gh.draw.fill_rect(mut g, 264, 48, 432, 408, red)
+    gh.draw.fill_rect(mut g, 290, 72, 380, 360, gh.draw.rgb(12u32, 10u32, 10u32))
+    text(mut g, gh.font_art.FACE_CLARENDON, "WARNING", 480, 112, 36, 340, gh.ui_mesh_text.AL_CENTRE, red)
+    paragraph(mut g, PSCAN_WARNING, 480, 150, 20, 330, gh.ui_mesh_text.AL_TOP, cream)
+    paragraph(mut g, PSCAN_SWITCHING, 480, 270, 20, 330, gh.ui_mesh_text.AL_TOP, cream)
+    let i = 0u32
+    while i < 2u32 {
+        let x = if i == 0u32 { 405 } else { 555 }
+        let focused = g.opt_focus.to_u32() == i || gh.ui_flow.button_hit(mx, my, x, 392, 120, 40)
+        text(mut g, gh.font_art.FACE_HELVETICA_BLACK, if i == 0u32 { "YES" } else { "NO" }, x, 392, 30, 120, gh.ui_mesh_text.AL_CENTRE, on_dark(focused))
+        i += 1u32
+    }
+    gh.ui_helpbar.draw_helpbar(mut g, "help_continue", "help_back", "help_updown", "")
+}
+
+pub fn draw_options(mut g: gh.Game, mx: i32, my: i32) {
+    let sub = g.opt_screen
+    if sub == SUB_ROOT {
+        draw_root(mut g, mx, my)
+    } else if sub == SUB_AUDIO {
+        draw_audio(mut g)
+    } else if sub == SUB_VIDEO {
+        draw_video(mut g, mx, my)
+    } else if sub == SUB_DATA {
+        draw_data(mut g, mx, my)
+    } else if sub == SUB_MANAGE {
+        if gh.career_state.text_active(g.career) { draw_name_entry(mut g) } else { draw_manage(mut g, mx, my) }
+    } else if sub == SUB_MEMCARD {
+        draw_memcard(mut g, mx, my)
+    } else if sub == SUB_BONUS {
+        draw_bonus(mut g, mx, my)
+    } else if sub == SUB_CREDITS {
+        draw_credits(mut g)
+    } else if sub == SUB_LAG {
+        draw_lag(mut g, mx, my)
+    } else if sub == SUB_PSCAN {
+        draw_pscan(mut g, mx, my)
+    } else {
+        draw_root(mut g, mx, my)
+    }
+}
+
+// ---- tests --------------------------------------------------------------------
+
+test "ui_options root labels match locale and sub-screen order" {
+    // options.dtb options_panel SELECT_START order + locale verbatim.
+    assert root_label(0u32) == "Audio Settings"
+    assert root_label(1u32) == "Video Settings"
+    assert root_label(2u32) == "Manage Band"
+    assert root_label(3u32) == "Data Settings"
+    assert root_label(4u32) == "Bonus Videos"
+    assert root_label(5u32) == "Credits"
+    assert root_sub(0u32) == SUB_AUDIO
+    assert root_sub(1u32) == SUB_VIDEO
+    assert root_sub(2u32) == SUB_DATA
+    assert root_sub(3u32) == SUB_MEMCARD
+    assert root_sub(4u32) == SUB_BONUS
+    assert root_sub(5u32) == SUB_CREDITS
+    assert root_index_for_sub(SUB_AUDIO) == 0u32
+    assert root_index_for_sub(SUB_VIDEO) == 1u32
+    assert root_index_for_sub(SUB_LAG) == 1u32
+    assert root_index_for_sub(SUB_PSCAN) == 1u32
+    assert root_index_for_sub(SUB_CREDITS) == 5u32
+    assert parent_sub(SUB_LAG) == SUB_VIDEO
+    assert parent_sub(SUB_PSCAN) == SUB_VIDEO
+    assert parent_sub(SUB_AUDIO) == SUB_ROOT
+    assert parent_sub(SUB_CREDITS) == SUB_ROOT
+    assert sub_count(SUB_ROOT) == 6u32
+    assert sub_count(SUB_AUDIO) == 4u32
+    assert sub_count(SUB_VIDEO) == 6u32 // + LANGUAGE row (port extension)
+    // Sub-screen kinds are distinct.
+    let subs: [u8; 9] = [SUB_ROOT, SUB_AUDIO, SUB_VIDEO, SUB_DATA, SUB_MEMCARD, SUB_BONUS, SUB_CREDITS, SUB_LAG, SUB_PSCAN]
+    let i = 0u64
+    while i < 9u64 {
+        let j = i + 1u64
+        while j < 9u64 {
+            assert subs[i] != subs[j]
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+test "ui_options audio sliders are 12-step and wired to the volume ladder" {
+    let o = gh.orig.OptionsState {}
+    // Defaults sit at the top step (index 11 = 0 dB = 100%).
+    assert o.band_volume_idx == 11u32
+    assert volume_pct(11u32) == 100u32
+    assert volume_pct(0u32) == 0u32
+    assert volume_db_int(11u32) == 0i32
+    assert volume_db_int(5u32) == -12i32
+    assert volume_db_int(0u32) == -96i32
+    assert volume_value_label(0u32) == "MUTE"
+    assert volume_value_label(11u32) == "100% 0DB"
+    // Percent is monotone non-decreasing across the ladder.
+    let prev = 0u32
+    let i = 0u32
+    while i < 12u32 {
+        assert volume_pct(i) >= prev
+        prev = volume_pct(i)
+        i += 1u32
+    }
+    // Left/right adjustment clamps at both ends and writes the ladder
+    // fields the host gains read (FUN_0010e998 via options_set_volume_index).
+    assert adjust_volume_in(mut o, 0u32, -1i32) == 10u32
+    assert o.band_volume_idx == 10u32
+    assert gh.orig.options_band_volume_db(o) == -2.0
+    assert adjust_volume_in(mut o, 1u32, 1i32) == 11u32
+    let _many = adjust_volume_in(mut o, 2u32, -99i32)
+    assert o.fx_volume_idx == 0u32
+    assert gh.orig.options_fx_volume_db(o) == -96.0
+    let _many2 = adjust_volume_in(mut o, 2u32, 99i32)
+    assert o.fx_volume_idx == 11u32
+    // Unknown bus does not corrupt the indices.
+    let _u = adjust_volume_in(mut o, 9u32, -1i32)
+    assert o.band_volume_idx == 10u32 && o.guitar_volume_idx == 11u32
+    // Stereo toggle round-trips through options_set_stereo.
+    assert toggle_stereo_in(mut o) == false
+    assert o.stereo == false
+    assert toggle_stereo_in(mut o) == true
+    assert audio_label(0u32) == "BAND"
+    assert audio_label(1u32) == "GUITAR"
+    assert audio_label(2u32) == "SOUND FX"
+    assert audio_label(3u32) == "STEREO SOUND"
+    // Click-to-step mapping across the track.
+    assert slider_idx_at(SLIDER_X, SLIDER_X, SLIDER_W) == 0u32
+    assert slider_idx_at(SLIDER_X + SLIDER_W, SLIDER_X, SLIDER_W) == 11u32
+    assert slider_idx_at(SLIDER_X - 50, SLIDER_X, SLIDER_W) == 0u32
+    assert slider_idx_at(SLIDER_X + SLIDER_W + 50, SLIDER_X, SLIDER_W) == 11u32
+    assert slider_handle_x(0u32, SLIDER_X, SLIDER_W) == SLIDER_X
+    assert slider_handle_x(11u32, SLIDER_X, SLIDER_W) == SLIDER_X + SLIDER_W
+    assert SLIDER_LEVELS == 12u32
+}
+
+test "ui_options video toggles map to OptionsState fields" {
+    let o = gh.orig.OptionsState {}
+    assert o.lefty0 == false && o.lefty1 == false
+    assert o.widescreen == true && o.pscan == true
+    assert toggle_video_in(mut o, 0u32) == ACT_TOGGLED
+    assert o.lefty0 == true
+    assert toggle_video_in(mut o, 1u32) == ACT_TOGGLED
+    assert o.lefty1 == true
+    assert toggle_video_in(mut o, 2u32) == ACT_TOGGLED
+    assert o.widescreen == false && o.last_video_mode == 1u32
+    // Progressive scan ON routes through the warning screens (no apply
+    // yet); turning it OFF applies in place.
+    let _c = gh.orig.options_set_pscan(mut o, false)
+    assert toggle_video_in(mut o, 3u32) == ACT_ENTER_PSCAN
+    assert o.pscan == false
+    let _c2 = gh.orig.options_set_pscan(mut o, true)
+    assert toggle_video_in(mut o, 3u32) == ACT_TOGGLED
+    assert o.pscan == false
+    assert toggle_video_in(mut o, 4u32) == ACT_ENTER_LAG
+    assert video_label(0u32) == "LEFTY FLIP - PLAYER 1"
+    assert video_label(1u32) == "LEFTY FLIP - PLAYER 2"
+    assert video_label(2u32) == "WIDESCREEN DISPLAY"
+    assert video_label(3u32) == "PROGRESSIVE SCAN"
+    assert video_label(4u32) == "CALIBRATE LAG"
+    assert video_label(5u32) == "LANGUAGE"
+    assert VIDEO_LANG_ROW == 5u32 && VIDEO_ROWS == 6u32
+    assert PSCAN_WARNING.len() > 50u64
+    assert PSCAN_SWITCHING.len() > 30u64
+}
+
+test "ui_options lag calibration math and offset clamping" {
+    // DTB countdown steps: 733 ms per hat (3/2/1/GO).
+    assert lag_countdown_secs(2199u32) == 3u32
+    assert lag_countdown_secs(1467u32) == 3u32
+    assert lag_countdown_secs(1466u32) == 2u32
+    assert lag_countdown_secs(734u32) == 2u32
+    assert lag_countdown_secs(733u32) == 1u32
+    assert lag_countdown_secs(1u32) == 1u32
+    assert lag_countdown_secs(0u32) == 0u32
+    assert lag_countdown_label(3u32) == "3"
+    assert lag_countdown_label(0u32) == "GO!"
+    assert LAG_BEAT_MS == 733u32
+    assert LAG_COUNTDOWN_MS == 2199u32
+    assert LAG_WINDOW_MS == 50i32
+    assert LAG_BEATS == 10u32
+    assert lag_beat_time(1000u32, 0u32) == 1733u32
+    assert lag_beat_time(1000u32, 9u32) == 8330u32
+    // calculate_lag: 8 strums 30 ms late -> lag 30, 8 matched.
+    let hits: [u32; 24] = [0u32; 24]
+    let k = 0u32
+    while k < 8u32 {
+        hits[k.to_u64()] = lag_beat_time(0u32, k) + 30u32
+        k += 1u32
+    }
+    let (lag1, m1) = lag_calculate(0u32, hits, 8u32)
+    assert lag1 == 30i32 && m1 == 8u32
+    assert lag_success(lag1, m1)
+    assert lag_output_sync(lag1) == -30i32
+    // Strums 80 ms late fall outside the 50 ms window entirely.
+    let k2 = 0u32
+    while k2 < 10u32 {
+        hits[k2.to_u64()] = lag_beat_time(0u32, k2) + 80u32
+        k2 += 1u32
+    }
+    let (lag2, m2) = lag_calculate(0u32, hits, 10u32)
+    assert lag2 == 0i32 && m2 == 0u32
+    assert !lag_success(lag2, m2)
+    // Only 6 good strums cannot succeed however accurate the mean is.
+    let k3 = 0u32
+    while k3 < 6u32 {
+        hits[k3.to_u64()] = lag_beat_time(0u32, k3) + 10u32
+        k3 += 1u32
+    }
+    let (lag3, m3) = lag_calculate(0u32, hits, 6u32)
+    assert lag3 == 10i32 && m3 == 6u32
+    assert !lag_success(lag3, m3)
+    assert lag_success(-50i32, 7u32)
+    assert !lag_success(-100i32, 7u32)
+    assert !lag_success(250i32, 10u32)
+    // Panel zeroing + negated output (exit writes sync = -lag).
+    assert lag_output_sync(0i32) == 0i32
+    assert lag_output_sync(-40i32) == 0i32
+    assert lag_output_sync(249i32) == -249i32
+    assert LAG_MIN_HITS == 7u32
+    // Manual sync adjustment clamps to the mirrored range [-250, 100].
+    assert adjusted_lag_ms(0i32, 10i32) == 10i32
+    assert adjusted_lag_ms(0i32, -10i32) == -10i32
+    assert adjusted_lag_ms(100i32, 10i32) == 100i32
+    assert adjusted_lag_ms(-250i32, -10i32) == -250i32
+    assert clamp_sync_ms(999i32) == 100i32
+    assert clamp_sync_ms(-999i32) == -250i32
+    assert clamp_lag_ms(999i32) == 250i32
+    assert clamp_lag_ms(-999i32) == -100i32
+    assert lag_instruction(LAG_SUCCESS) == "Calibration Successful"
+    assert lag_instruction(LAG_MEASURING) == "Calibrating..."
+    assert lag_instruction(LAG_FAILURE).len() > 20u64
+    assert lag_instruction(LAG_INIT).len() > 20u64
+    assert lag_howto(LAG_INIT).len() > 20u64
+    assert lag_howto(LAG_SUCCESS) == ""
+}
+
+test "ui_options credits list structure and scrolling bounds" {
+    assert credits_count() == 74u32
+    assert credits_count() >= CREDITS_VISIBLE
+    assert credits_max_scroll() == 62u32
+    assert credits_clamp_scroll(-5i32) == 0u32
+    assert credits_clamp_scroll(0i32) == 0u32
+    assert credits_clamp_scroll(62i32) == 62u32
+    assert credits_clamp_scroll(999i32) == 62u32
+    assert credits_line(0u32, "x") == "GUITAR HERO II"
+    assert credits_line(2u32, "x") == "HARMONIX MUSIC SYSTEMS, INC."
+    assert credits_line(5u32, "x") == "REDOCTANE, INC."
+    assert credits_line(6u32, "x") == "ACTIVISION PUBLISHING, INC."
+    assert credits_line(7u32, "x") == "MUSIC PERFORMANCES BY"
+    assert credits_line(8u32, "Motley Crue") == "Motley Crue"
+    assert credits_line(71u32, "Made in Mexico") == "Made in Mexico"
+    assert credits_line(73u32, "x") == "THANK YOU FOR PLAYING"
+    assert credits_line(1u32, "x") == ""
+    assert credits_is_header(0u32) && credits_is_header(7u32) && credits_is_header(73u32)
+    assert !credits_is_header(8u32)
+    // The longest shipped artist name still fits the centred list column.
+    assert gh.draw.text_width("Honest Bob and the Factory-to-Dealer Incentives", 0u32) <= 660i32
+    assert gh.draw.text_width(credits_line(2u32, ""), 1u32) <= 660i32
+    assert bonus_label(0u32) == "Guitar Hero II: Making of Songs"
+    assert bonus_label(1u32) == "Guitar Hero II: Behind the Scenes"
+}
+
+test "ui_options art textures exist in milo_art_meta" {
+    assert gh.miloart.tex_index("options_options") >= 0i32
+    assert gh.miloart.tex_index("options_brick") >= 0i32
+    assert gh.miloart.tex_index("options_maskingtape1") >= 0i32
+    assert gh.miloart.tex_index("options_masktingtape5") >= 0i32
+    assert gh.miloart.tex_index("splash_brick") >= 0i32
+    // Localized-era additions: checkbox.milo toggles, slider.milo
+    // track/knob, bonus_material mediaposter, highscore wall wash.
+    assert checkbox_tex_id(true) == "xloc_checkbox_checkbox_checked"
+    assert checkbox_tex_id(false) == "xloc_checkbox_checkbox_empty"
+    assert gh.miloart.tex_index(checkbox_tex_id(true)) >= 0i32
+    assert gh.miloart.tex_width(gh.miloart.tex_index(checkbox_tex_id(false)).to_u32()) == 64u32
+    assert gh.miloart.tex_index("xloc_slider_slider_base_gw") >= 0i32
+    assert gh.miloart.tex_width(gh.miloart.tex_index("xloc_slider_slider_base_gw").to_u32()) == 128u32
+    assert gh.miloart.tex_index("xloc_slider_slider_knob") >= 0i32
+    assert gh.miloart.tex_width(gh.miloart.tex_index("xloc_slider_slider_knob").to_u32()) == 16u32
+    assert gh.miloart.tex_height(gh.miloart.tex_index("xloc_slider_slider_knob").to_u32()) == 32u32
+    assert gh.miloart.tex_index("xloc_bonus_material_mediaposter") >= 0i32
+    assert gh.miloart.tex_width(gh.miloart.tex_index("xloc_bonus_material_mediaposter").to_u32()) == 512u32
+    assert gh.miloart.tex_index("xloc_store_video_videocass") >= 0i32
+    assert gh.miloart.tex_width(gh.miloart.tex_index("xloc_store_video_videocass").to_u32()) == 128u32
+    assert gh.miloart.tex_index("xloc_highscore_hs_wall") >= 0i32
+    assert gh.miloart.tex_height(gh.miloart.tex_index("xloc_highscore_hs_wall").to_u32()) == 512u32
+    // Remaining-art (xlocz_) options surfaces: manage-band desk +
+    // notebook cover, data-settings wash, bonus paul thumbnail,
+    // lag syncoff/witt art, pscan Shep portrait.
+    assert gh.miloart.tex_index("xlocz_chooseprof_desk") >= 0i32
+    assert gh.miloart.tex_index("xlocz_chooseprof_notebook_cover") >= 0i32
+    assert gh.miloart.tex_index("xlocz_manage_band_notebook2") >= 0i32
+    assert gh.miloart.tex_index("xlocz_data_settings_data_settings") >= 0i32
+    assert gh.miloart.tex_index("xlocz_bonus_material_paul") >= 0i32
+    assert gh.miloart.tex_index("xlocz_lag_syncoff_gem") >= 0i32
+    assert gh.miloart.tex_index("xlocz_lag_syncoff_target") >= 0i32
+    assert gh.miloart.tex_index("xlocz_lag_syncoff_catch") >= 0i32
+    assert gh.miloart.tex_index("xlocz_lag_witt_top") >= 0i32
+    assert gh.miloart.tex_index("xlocz_lag_witt_bottom") >= 0i32
+    assert gh.miloart.tex_width(gh.miloart.tex_index("xlocz_lag_witt_top").to_u32()) == 512u32
+    assert gh.miloart.tex_index("xlocz_dialog_shep") >= 0i32
+    assert gh.miloart.tex_width(gh.miloart.tex_index("xlocz_dialog_shep").to_u32()) == 256u32
+    assert gh.miloart.tex_height(gh.miloart.tex_index("xlocz_dialog_shep").to_u32()) == 512u32
+}
+
+test "ui_options language dictionary covers macros LANGUAGES word art" {
+    // macros.dtb LANGUAGES order: eng fre ita deu esl.
+    assert lang_code(0u32) == "eng" && lang_code(1u32) == "fre"
+    assert lang_code(2u32) == "ita" && lang_code(3u32) == "deu"
+    assert lang_code(4u32) == "esl" && lang_code(99u32) == "eng"
+    assert lang_name(0u32) == "ENGLISH" && lang_name(3u32) == "DEUTSCH"
+    assert lang_cycle(0u32, 1i32) == 1u32
+    assert lang_cycle(4u32, 1i32) == 0u32
+    assert lang_cycle(0u32, -1i32) == 4u32
+    assert lang_cycle(2u32, -1i32) == 1u32
+    // English keeps the canonical eng ids on every kind.
+    assert lang_word_art_id(0u32, LANG_ART_LOADING_WORD) == "xloc_loading_word_loading_word_gw"
+    assert lang_word_art_id(0u32, LANG_ART_LOADING_WORD2) == "xloc_loading_word_loading_word2_gw"
+    assert lang_word_art_id(0u32, LANG_ART_NEWSPAPER_LOGO) == "xloc_newspaper_logo_newspaper_logo_gw"
+    assert lang_word_art_id(0u32, LANG_ART_SETLIST_TOP) == "xloc_setlist_top_setlist_top"
+    assert lang_word_art_id(0u32, LANG_ART_SOLD_STICKER) == "xloc_soldtag_soldsticker_01"
+    assert lang_word_art_id(0u32, LANG_ART_SOLD_TAG) == "xlocz_soldtag_soldtag"
+    assert lang_word_art_id(0u32, LANG_ART_SD_POSTER) == "xloc_sd_poster_diff2p"
+    assert lang_word_art_id(0u32, LANG_ART_YOU_ROCK) == "xloc_you_rock_yourock"
+    // Non-English ids follow xloczz_<code>_<file>_<tex>.
+    assert lang_word_art_id(3u32, LANG_ART_LOADING_WORD) == "xloczz_deu_loading_word_loading_word_gw"
+    assert lang_word_art_id(1u32, LANG_ART_SETLIST_TOP) == "xloczz_fre_setlist_top_setlist_top"
+    assert lang_word_art_id(4u32, LANG_ART_YOU_ROCK) == "xloczz_esl_you_rock_yourock"
+    assert lang_word_art_id(2u32, LANG_ART_SD_POSTER) == "xloczz_ita_sd_poster_diff2p"
+    assert lang_loading_word_id(3u32, true) == "xloczz_deu_loading_word_loading_word2_gw"
+    assert lang_loading_word_id(0u32, false) == "xloc_loading_word_loading_word_gw"
+    // Every dictionary entry resolves in the packed section; the
+    // fre newspaper logo aliases to eng (identical pixels).
+    let lang = 0u32
+    while lang < LANG_COUNT {
+        let kind = 0u32
+        while kind < 8u32 {
+            assert gh.miloart.tex_index(lang_word_art_id(lang, kind)) >= 0i32
+            kind += 1u32
+        }
+        lang += 1u32
+    }
+    assert gh.miloart.tex_index(lang_word_art_id(1u32, LANG_ART_NEWSPAPER_LOGO)) == gh.miloart.tex_index("xloc_newspaper_logo_newspaper_logo_gw")
+    // Final-sweep options surfaces resolve (backdrops + lag sheets).
+    assert gh.miloart.tex_index("xloczz_video_settings_videosettings") == 958i32
+    assert gh.miloart.tex_index("xloczz_game_settings_audiovideo") >= 0i32
+    assert gh.miloart.tex_index("xloczz_mem_card_datasettings") >= 0i32
+    assert gh.miloart.tex_index("xloczz_bars_bars") >= 0i32
+    assert gh.miloart.tex_index("xloczz_bubble_test_bubbletest_gw") >= 0i32
+    assert gh.miloart.tex_index("xloczz_pscan_warning_shep") >= 0i32
+    // nameprof test-paper sheets resolve with their packed dims.
+    assert nameprof_test_sheet_id(0u32) == "xloczz_nameprof_test_top"
+    assert nameprof_test_sheet_id(4u32) == "xloczz_nameprof_test_bubbles"
+    assert nameprof_test_sheet_id(99u32) == "xloczz_nameprof_test_bubbles"
+    let sh = 0u32
+    while sh < 5u32 {
+        assert gh.miloart.tex_index(nameprof_test_sheet_id(sh)) >= 0i32
+        sh += 1u32
+    }
+    assert gh.miloart.tex_width(gh.miloart.tex_index(nameprof_test_sheet_id(0u32)).to_u32()) == 64u32
+    assert gh.miloart.tex_height(gh.miloart.tex_index(nameprof_test_sheet_id(0u32)).to_u32()) == 256u32
+    assert gh.miloart.tex_width(gh.miloart.tex_index(nameprof_test_sheet_id(4u32)).to_u32()) == 256u32
+}

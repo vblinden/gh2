@@ -1,0 +1,278 @@
+namespace gh.ui_helpbar
+
+// HelpBarPanel (splash.dtb creates `helpbar`, helpbar.milo): bottom bar of
+// button-glyph + locale-label pairs, bindings per screen as
+// {fret1, fret2, strum, start} -> help_* keys. Explicit Milo constants:
+// max_labels=4, max_buttons=4.
+//
+// As the original draws it, every binding is its own dark rounded box
+// holding the icon and label, the row kept inside the 4:3 picture
+// (HELPBAR_LEFT..HELPBAR_RIGHT). The icons are the helpbar.milo glyphs
+// when `g.milo_art_loaded`, else coloured chips of the same size.
+//
+// API for screen owners (incl. the menu/song-list agent):
+//   draw_helpbar(mut g, fret1, fret2, strum, start)
+//       explicit locale *keys* ("help_continue", ...) or "" to omit a slot.
+//   draw_helpbar_mode(mut g, mode)
+//       MODE_* presets matching the DTB screen bindings:
+//         MODE_CONTINUE         guitar-help / tour-start style
+//         MODE_CONTINUE_UPDOWN  main / endgame / lose screens
+//         MODE_FULL             most GHScreen defaults (sel-song etc.)
+//         MODE_BACK             credits style
+// Load/loading screens bind nothing (MODE_NONE draws nothing).
+
+pub const MAX_LABELS: u32 = 4u32
+pub const MAX_BUTTONS: u32 = 4u32
+pub const BUTTON_SPACING: i32 = 35
+pub const STRUMBAR_SPACING: i32 = 70
+pub const TEXT_SPACING: i32 = 30
+
+pub const MODE_NONE: u32 = 0u32
+pub const MODE_CONTINUE: u32 = 1u32
+pub const MODE_CONTINUE_UPDOWN: u32 = 2u32
+pub const MODE_FULL: u32 = 3u32
+pub const MODE_BACK: u32 = 4u32
+
+// The original draws one dark box per binding inside the 4:3 picture:
+// buttons from the left, the strum bar box against the right.
+pub const HELPBAR_Y: i32 = 481
+pub const HELPBAR_H: i32 = 39
+pub const HELPBAR_LEFT: i32 = 146
+pub const HELPBAR_RIGHT: i32 = 746
+const HELPBAR_GAP: i32 = 19
+const BOX_PAD: i32 = 8
+const ICON_GAP: i32 = 6
+
+/// Locale label for a help_* binding key (ui_visual_data.json helpbar
+/// locale_labels). Unknown keys render verbatim so a caller typo is
+/// visible on screen instead of silently blank.
+pub fn binding_label(key: str) -> str {
+    if key == "help_continue" { return "CONTINUE" }
+    if key == "help_back" { return "BACK" }
+    if key == "help_updown" { return "UP/DOWN" }
+    if key == "help_start" { return "START" }
+    if key == "help_select" { return "SELECT" }
+    if key == "help_confirm" { return "CONFIRM" }
+    if key == "help_cancel" { return "CANCEL" }
+    if key == "help_accept" { return "ACCEPT" }
+    if key == "help_retry" { return "RETRY" }
+    if key == "help_onoff" { return "ON/OFF" }
+    if key == "help_adjvol" { return "ADJUST VOLUME" }
+    if key == "help_adjsync" { return "ADJUST OFFSET" }
+    if key == "help_buyitem" { return "BUY ITEM" }
+    if key == "help_nextletter" { return "NEXT" }
+    if key == "help_deleteletter" { return "DELETE" }
+    if key == "help_hitonchange" { return "STRUM" }
+    if key == "help_keep" { return "KEEP" }
+    if key == "help_reset" { return "RESET" }
+    if key == "help_skins" { return "TOGGLE SKINS" }
+    key.clone()
+}
+
+const LABEL_KEYS: [str; 8] = ["help_continue", "help_back", "help_select", "help_confirm", "help_onoff", "help_buyitem", "help_accept", "help_cancel"]
+
+/// 1-based code of a fret binding, so the frame can remember what it drew.
+pub fn label_code(key: str) -> u8 {
+    let i = 0u64
+    while i < 8u64 {
+        if LABEL_KEYS[i] == key { return (i + 1u64).to_u8() }
+        i += 1u64
+    }
+    0u8
+}
+
+/// Which fret box of a helpbar with these codes is under (mx, my):
+/// 1 the first, 2 the second, 0 neither.
+pub fn fret_box_at(code1: u8, code2: u8, mx: i32, my: i32) -> u32 {
+    if my < HELPBAR_Y || my >= HELPBAR_Y + HELPBAR_H { return 0u32 }
+    let fret1 = if code1 == 0u8 { "" } else { LABEL_KEYS[(code1.to_u64() - 1u64) % 8u64] }
+    let fret2 = if code2 == 0u8 { "" } else { LABEL_KEYS[(code2.to_u64() - 1u64) % 8u64] }
+    let (x1, x2, _x3, _x4) = box_positions(fret1, fret2, "", "")
+    if code1 != 0u8 && mx >= x1 && mx < x1 + box_width(0u32, fret1) { return 1u32 }
+    if code2 != 0u8 && mx >= x2 && mx < x2 + box_width(1u32, fret2) { return 2u32 }
+    0u32
+}
+
+/// A click on a fret box is that fret's button: the first continues
+/// (ENTER), the second goes back (ESC).
+pub fn click_input(g: gh.Game, input: u32, mx: i32, my: i32) -> u32 {
+    if (input & gh.ui_flow.IN_CLICK) == 0u32 { return input }
+    let which = fret_box_at(g.help_fret1, g.help_fret2, mx, my)
+    if which == 0u32 { return input }
+    let key = if which == 1u32 { gh.ui_flow.IN_ENTER } else { gh.ui_flow.IN_ESC }
+    (input - gh.ui_flow.IN_CLICK) | key
+}
+
+/// Preset bindings for a screen mode, in (fret1, fret2, strum, start) order.
+pub fn mode_bindings(mode: u32) -> (str, str, str, str) {
+    if mode == MODE_CONTINUE { return ("help_continue", "", "", "") }
+    if mode == MODE_CONTINUE_UPDOWN { return ("help_continue", "", "help_updown", "") }
+    if mode == MODE_FULL { return ("help_continue", "help_back", "help_updown", "") }
+    if mode == MODE_BACK { return ("", "help_back", "", "") }
+    ("", "", "", "")
+}
+
+fn slot_present(key: str) -> bool { key.len() > 0u64 }
+
+/// Number of visible bindings (0 when every slot is "").
+pub fn binding_count(fret1: str, fret2: str, strum: str, start: str) -> u32 {
+    let n = 0u32
+    if slot_present(fret1) { n += 1u32 }
+    if slot_present(fret2) { n += 1u32 }
+    if slot_present(strum) { n += 1u32 }
+    if slot_present(start) { n += 1u32 }
+    n
+}
+
+/// Icon width in px for a slot: the strum bar glyph is wide, fret/start
+/// glyphs are square.
+fn slot_icon_w(slot: u32) -> i32 {
+    if slot == 2u32 { 56 } else { 28 }
+}
+
+fn slot_icon_h(slot: u32) -> i32 {
+    if slot == 2u32 { 14 } else { 28 }
+}
+
+/// Original helpbar.milo glyph texture id for a slot (see header).
+pub fn slot_icon_id(slot: u32, key: str) -> str {
+    if slot == 0u32 { return "helpbar_helpbar_fret1" }
+    if slot == 1u32 { return "helpbar_helpbar_fret2" }
+    if slot == 2u32 { return "helpbar_helpbar_strum" }
+    if key == "help_start" { return "helpbar_helpbar_start" }
+    "helpbar_helpbar_fret3"
+}
+
+/// Label text size on screen (help_bar.txt, helveticablackcondensed,
+/// scaled to the 4:3 picture).
+pub const HELP_SIZE_X: i32 = 20
+pub const HELP_SIZE_Y: i32 = 17
+
+/// Label width in px at the helpbar text size.
+pub fn label_width_px(s: str) -> i32 {
+    gh.font_art.text_width_px(gh.font_art.FACE_HELVETICA_BLACK_CONDENSED, s, HELP_SIZE_X)
+}
+
+/// Width of a binding's box (0 when the slot is empty).
+pub fn box_width(slot: u32, key: str) -> i32 {
+    if !slot_present(key) { return 0 }
+    BOX_PAD * 2 + slot_icon_w(slot) + ICON_GAP + label_width_px(binding_label(key))
+}
+
+/// Left edges of the fret1, fret2, strum and start boxes.
+pub fn box_positions(fret1: str, fret2: str, strum: str, start: str) -> (i32, i32, i32, i32) {
+    let x1 = HELPBAR_LEFT
+    let x2 = if slot_present(fret1) { x1 + box_width(0u32, fret1) + HELPBAR_GAP } else { x1 }
+    let x3 = HELPBAR_RIGHT - box_width(2u32, strum)
+    let x4 = if slot_present(fret2) { x2 + box_width(1u32, fret2) + HELPBAR_GAP } else { x2 }
+    (x1, x2, x3, x4)
+}
+
+fn slot_color(slot: u32) -> u32 {
+    // fret1 green, fret2 red (guitar buttons); strum bar pale, start gold.
+    if slot == 0u32 { return gh.draw.rgb(46u32, 204u32, 80u32) }
+    if slot == 1u32 { return gh.draw.rgb(232u32, 48u32, 48u32) }
+    if slot == 2u32 { return gh.draw.rgb(245u32, 240u32, 230u32) }
+    gh.draw.rgb(255u32, 196u32, 72u32)
+}
+
+fn slot_glyph(slot: u32) -> str {
+    if slot == 0u32 { return "1" }
+    if slot == 1u32 { return "2" }
+    if slot == 2u32 { return "v" }
+    "S"
+}
+
+fn draw_slot(mut g: gh.Game, slot: u32, key: str, x: i32, y: i32) {
+    if !slot_present(key) { return }
+    let iw = slot_icon_w(slot)
+    let ih = slot_icon_h(slot)
+    let ix = x + BOX_PAD
+    let iy = y + (HELPBAR_H - ih) / 2
+    if g.milo_art_loaded != 0u8 {
+        let idx = gh.miloart.tex_index_or(slot_icon_id(slot, key), milo_art_meta.TEX_COUNT.to_u32())
+        gh.miloart.draw_tex(mut g, idx, ix, iy, iw, ih, 255u32)
+    } else {
+        let c = slot_color(slot)
+        gh.draw.fill_rect(mut g, ix, iy, iw, ih, c)
+        let ink = if slot == 2u32 || slot == 3u32 { gh.draw.rgb(24u32, 16u32, 10u32) } else { gh.draw.rgb(255u32, 255u32, 255u32) }
+        gh.draw.draw_text_center(mut g, slot_glyph(slot), ix + iw / 2, y + 12, 1u32, ink)
+    }
+    gh.font_art.draw_face_px_xy(mut g, gh.font_art.FACE_HELVETICA_BLACK_CONDENSED, binding_label(key), ix + iw + ICON_GAP, y + 26, HELP_SIZE_X, HELP_SIZE_Y, gh.draw.rgb(245u32, 238u32, 228u32))
+}
+
+/// Draw the helpbar for explicit bindings (locale keys, "" = omit).
+pub fn draw_helpbar(mut g: gh.Game, fret1: str, fret2: str, strum: str, start: str) {
+    g.help_fret1 = label_code(fret1)
+    g.help_fret2 = label_code(fret2)
+    let (x1, x2, x3, x4) = box_positions(fret1, fret2, strum, start)
+    let keys: [str; 4] = [fret1.clone(), fret2.clone(), strum.clone(), start.clone()]
+    let xs: [i32; 4] = [x1, x2, x3, x4]
+    for slot in 0..4u64 {
+        let key = keys[slot]
+        if slot_present(key) {
+            let w = box_width(slot.to_u32(), key)
+            // Corner and middle pieces of the helpbar.milo box.
+            if gh.scene_render.draw_helpbar_backing_g(mut g, xs[slot], HELPBAR_Y, w, HELPBAR_H) == 0u32 {
+                gh.draw.fill_rect_a(mut g, xs[slot], HELPBAR_Y, w, HELPBAR_H, gh.draw.rgb(30u32, 26u32, 28u32), 225u32)
+            }
+            draw_slot(mut g, slot.to_u32(), key, xs[slot], HELPBAR_Y)
+        }
+    }
+}
+
+/// Draw the helpbar for a MODE_* preset (see header). MODE_NONE is a no-op.
+pub fn draw_helpbar_mode(mut g: gh.Game, mode: u32) {
+    let (f1, f2, st, sa) = mode_bindings(mode)
+    draw_helpbar(mut g, f1, f2, st, sa)
+}
+
+test "ui_helpbar binding labels and counts" {
+    assert binding_label("help_continue") == "CONTINUE"
+    assert binding_label("help_back") == "BACK"
+    assert binding_label("help_updown") == "UP/DOWN"
+    assert binding_label("help_start") == "START"
+    assert binding_label("help_adjvol") == "ADJUST VOLUME"
+    assert binding_label("bogus_key") == "bogus_key"
+    assert binding_count("", "", "", "") == 0u32
+    assert binding_count("help_continue", "", "", "") == 1u32
+    assert binding_count("help_continue", "help_back", "help_updown", "") == 3u32
+    assert binding_count("help_continue", "help_back", "help_updown", "help_start") == 4u32
+    let (f1, f2, st, sa) = mode_bindings(MODE_FULL)
+    assert f1 == "help_continue" && f2 == "help_back" && st == "help_updown" && sa == ""
+    let (n1, n2, n3, n4) = mode_bindings(MODE_NONE)
+    assert binding_count(n1, n2, n3, n4) == 0u32
+    let (c1, c2, c3, c4) = mode_bindings(MODE_CONTINUE_UPDOWN)
+    assert c1 == "help_continue" && c2 == "" && c3 == "help_updown" && c4 == ""
+}
+
+test "ui_helpbar boxes stay inside the 4:3 picture" {
+    assert box_width(0u32, "") == 0i32
+    assert box_width(0u32, "help_continue") == 50 + label_width_px("CONTINUE")
+    assert box_width(2u32, "help_updown") == 78 + label_width_px("UP/DOWN")
+    let (x1, x2, x3, x4) = box_positions("help_continue", "help_back", "help_updown", "help_start")
+    assert x1 == HELPBAR_LEFT && x1 >= 120
+    assert x2 == x1 + box_width(0u32, "help_continue") + 19
+    assert x4 == x2 + box_width(1u32, "help_back") + 19
+    assert x3 + box_width(2u32, "help_updown") == HELPBAR_RIGHT && HELPBAR_RIGHT <= 840
+    assert x4 + box_width(3u32, "help_start") <= x3
+    assert slot_icon_id(0u32, "help_continue") == "helpbar_helpbar_fret1"
+    assert slot_icon_id(1u32, "help_back") == "helpbar_helpbar_fret2"
+    assert slot_icon_id(2u32, "help_updown") == "helpbar_helpbar_strum"
+    assert slot_icon_id(3u32, "help_start") == "helpbar_helpbar_start"
+    assert slot_icon_id(3u32, "help_adjvol") == "helpbar_helpbar_fret3"
+    assert HELPBAR_Y + HELPBAR_H <= 540
+    assert MAX_LABELS == 4u32 && MAX_BUTTONS == 4u32
+}
+
+test "ui_helpbar fret boxes are clickable" {
+    let back = label_code("help_back")
+    let go = label_code("help_continue")
+    assert back != 0u8 && go != 0u8 && label_code("") == 0u8
+    let (x1, x2, _x3, _x4) = box_positions("help_continue", "help_back", "", "")
+    assert fret_box_at(go, back, x1 + 4, HELPBAR_Y + 4) == 1u32
+    assert fret_box_at(go, back, x2 + 4, HELPBAR_Y + 4) == 2u32
+    assert fret_box_at(go, back, x2 + 4, HELPBAR_Y - 4) == 0u32
+    // A lone BACK box sits at the left edge.
+    assert fret_box_at(0u8, back, HELPBAR_LEFT + 4, HELPBAR_Y + 4) == 2u32
+}

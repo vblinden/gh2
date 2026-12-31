@@ -1,0 +1,1412 @@
+namespace gh.orig
+
+// Wave-14 dedicated translations. Each function below owns one original
+// address (doc heading + `_` + address suffix) and implements the real
+// control flow / data movement of the decompiled body on explicit Blood
+// data. External callees that touch PS2 hardware, the SIFRPC layer, symbol
+// trees or allocation operate on the state fields of the function-local
+// structs (slot/server tables, bump allocators, tick counters, child
+// lists), and each function documents the state it reads and writes.
+
+// ---------------------------------------------------------------------------
+// FUN_002d5fc8: clip a 4-float segment against a plane
+// ---------------------------------------------------------------------------
+
+/// FUN_002d5fc8(a, b, plane):
+///   da = dot(a.xyz, plane.xyz) + plane.w, db likewise for b (the original
+///   plane test uses only xyz + the constant term, never the 4th component).
+///   Both <= 0 -> 0. Both >= 0 -> copy both endpoints, 1. Otherwise the
+///   crossing parameter t = da / (da - db) interpolates the outside endpoint
+///   as b*t + a*(1-t) over all four components (including w), with the
+///   original's exact t == 0 / t == 1 endpoint-copy shortcuts, and returns 1.
+///   On the 0 path the original leaves the output buffer untouched; this
+///   port returns the inputs unchanged there instead of an out-buffer.
+pub fn clip_segment_plane_002d5fc8(a: [f32; 4], b: [f32; 4], plane: [f32; 4]) -> (i32, [f32; 4], [f32; 4]) {
+    let da = plane[0] * a[0] + plane[1] * a[1] + plane[2] * a[2] + plane[3]
+    let db = plane[0] * b[0] + plane[1] * b[1] + plane[2] * b[2] + plane[3]
+    if da <= 0.0 && db <= 0.0 { return (0i32, a, b) }
+    if da >= 0.0 && db >= 0.0 { return (1i32, a, b) }
+    let t = da / (da - db)
+    let u = 1.0 - t
+    let interp: [f32; 4] = [b[0] * t + a[0] * u, b[1] * t + a[1] * u, b[2] * t + a[2] * u, b[3] * t + a[3] * u]
+    if da > 0.0 {
+        // a inside, b outside: out = (a, crossing)
+        if t == 0.0 { return (1i32, a, a) }
+        if t == 1.0 { return (1i32, a, b) }
+        return (1i32, a, interp)
+    }
+    // a outside, b inside: out = (crossing, b)
+    if t == 0.0 { return (1i32, a, b) }
+    if t == 1.0 { return (1i32, b, b) }
+    (1i32, interp, b)
+}
+
+// ---------------------------------------------------------------------------
+// FUN_002ac000: resource lookup by (directory, basename) intern ids
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W14Str64 {
+    pub bytes: [u8; 64] = [0u8; 64],
+    pub len: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct W14AcEntry {
+    pub value: u32 = 0u32,
+    pub base_idx: i32 = 0i32,
+    pub dir_idx: i32 = 0i32,
+    pub out5: u32 = 0u32,
+    pub out6: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct W14Mgr002ac000 {
+    pub strings: [W14Str64; 16] = [W14Str64 {}; 16],
+    pub string_count: u32 = 0u32,
+    pub entries: [W14AcEntry; 16] = [W14AcEntry {}; 16],
+    pub entry_count: u32 = 0u32,
+    pub weights: [u32; 16] = [0u32; 16],
+    pub weight_count: i32 = 0i32,
+    pub split_base: W14Str64 = W14Str64 {},
+    pub split_dir: W14Str64 = W14Str64 {},
+}
+
+/// Effective C-string length: stop at the first NUL or the given length.
+pub fn w14_cstr_len_002ac000(path: [u8; 64], len: u32) -> u32 {
+    let n = 0u32
+    let cap = if len > 64u32 { 64u32 } else { len }
+    while n < cap {
+        if path[n.to_u64()] == 0u8 { break }
+        n += 1u32
+    }
+    n
+}
+
+/// Build a short string from up to ten byte codes (test / setup aid).
+pub fn w14_str64_make(c0: u8, c1: u8, c2: u8, c3: u8, c4: u8, c5: u8, c6: u8, c7: u8, c8: u8, c9: u8, len: u32) -> W14Str64 {
+    let s = W14Str64 {}
+    s.bytes[0] = c0
+    s.bytes[1] = c1
+    s.bytes[2] = c2
+    s.bytes[3] = c3
+    s.bytes[4] = c4
+    s.bytes[5] = c5
+    s.bytes[6] = c6
+    s.bytes[7] = c7
+    s.bytes[8] = c8
+    s.bytes[9] = c9
+    s.len = len
+    s
+}
+
+pub fn w14_str64_eq(a: W14Str64, b: W14Str64) -> bool {
+    if a.len != b.len { return false }
+    let i = 0u32
+    while i < a.len {
+        if a.bytes[i.to_u64()] != b.bytes[i.to_u64()] { return false }
+        i += 1u32
+    }
+    true
+}
+
+fn w14_last_sep_002ac000(path: [u8; 64], eff_len: u32, sep: u8) -> i32 {
+    let i = eff_len
+    while i > 0u32 {
+        i -= 1u32
+        if path[i.to_u64()] == sep { return i.to_i32() }
+    }
+    -1i32
+}
+
+/// Basename split (FUN_002a3668): after the last '/', else after the last
+/// '\\', else the whole string.
+pub fn w14_path_basename_002ac000(path: [u8; 64], len: u32) -> W14Str64 {
+    let eff = w14_cstr_len_002ac000(path, len)
+    let sep = w14_last_sep_002ac000(path, eff, 47u8)
+    if sep < 0i32 { sep = w14_last_sep_002ac000(path, eff, 92u8) }
+    let start = if sep < 0i32 { 0u32 } else { (sep + 1i32).to_u32() }
+    let out = W14Str64 {}
+    let i = start
+    while i < eff {
+        out.bytes[(i - start).to_u64()] = path[i.to_u64()]
+        i += 1u32
+    }
+    out.len = eff - start
+    out
+}
+
+/// Directory split (FUN_002a34b8): text before the last separator; a
+/// separator at offset 0 or right after ':' is kept ("C:/", "/"), and a
+/// path with no separator yields ".".
+pub fn w14_path_dirname_002ac000(path: [u8; 64], len: u32) -> W14Str64 {
+    let eff = w14_cstr_len_002ac000(path, len)
+    let sep = w14_last_sep_002ac000(path, eff, 47u8)
+    if sep < 0i32 { sep = w14_last_sep_002ac000(path, eff, 92u8) }
+    let out = W14Str64 {}
+    if sep < 0i32 {
+        out.bytes[0] = 46u8
+        out.len = 1u32
+        return out
+    }
+    let keep = sep + 1i32
+    let n = keep.to_u32()
+    let prev_colon = sep > 0i32 && path[(sep - 1i32).to_u64()] == 58u8
+    if sep != 0i32 && !prev_colon { n = sep.to_u32() }
+    let i = 0u32
+    while i < n {
+        out.bytes[i.to_u64()] = path[i.to_u64()]
+        i += 1u32
+    }
+    out.len = n
+    out
+}
+
+/// Intern-table lookup (FUN_002abdd8 at manager+0x24): exact string match,
+/// -1 when absent.
+pub fn w14_intern_find_002ac000(mgr: W14Mgr002ac000, s: W14Str64) -> i32 {
+    let i = 0u32
+    let cap = if mgr.string_count > 16u32 { 16u32 } else { mgr.string_count }
+    while i < cap {
+        if w14_str64_eq(mgr.strings[i.to_u64()], s) { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+/// Entry < key under FUN_002abd20: primary dir_idx, secondary base_idx.
+pub fn w14_entry_lt_key_002ac000(e: W14AcEntry, key_dir: i32, key_base: i32) -> bool {
+    e.dir_idx < key_dir || (e.dir_idx == key_dir && e.base_idx < key_base)
+}
+
+/// Lower-bound binary search (FUN_003c1428 over the (dir, base)-sorted
+/// entries, stride 0x14): first entry not below the key.
+pub fn w14_lower_bound_002ac000(mgr: W14Mgr002ac000, key_dir: i32, key_base: i32) -> u32 {
+    let lo = 0u32
+    let hi = if mgr.entry_count > 16u32 { 16u32 } else { mgr.entry_count }
+    while lo < hi {
+        let mid = (lo + hi) / 2u32
+        if w14_entry_lt_key_002ac000(mgr.entries[mid.to_u64()], key_dir, key_base) {
+            lo = mid + 1u32
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Weighted segment scan from the LAB_002ac1d4 tail: walk the manager
+/// weights accumulating until `value` falls inside a segment; returns
+/// (segment index, value - accumulated_before_segment). Exhausting the
+/// weights yields segment == weight_count with the remaining offset, and
+/// weight_count < 1 short-circuits to segment 0 (original first branch).
+pub fn w14_weight_segment_002ac000(mgr: W14Mgr002ac000, value: u32) -> (u32, u32) {
+    if mgr.weight_count < 1i32 { return (0u32, value) }
+    let limit = mgr.weight_count.to_u32()
+    if limit > 16u32 { limit = 16u32 }
+    let acc = 0u32
+    let i = 0u32
+    while i < limit {
+        let w = mgr.weights[i.to_u64()]
+        if value < acc + w { return (i, value - acc) }
+        acc += w
+        i += 1u32
+    }
+    (limit, value - acc)
+}
+
+/// FUN_002ac000(mgr, path, out_seg, out_off, out5, out6):
+///   Null/empty path, or a basename/dir string missing from the intern
+///   table, returns 0 leaving every output untouched (original early
+///   exits). Otherwise the (dir, base) key is lower-bound searched; a
+///   missing/mismatched entry zeroes all outputs and returns 0. A matched
+///   entry returns 1 with the weighted segment/offset of entry.value and
+///   the entry's last two words. The two FUN_002d21f0 string constructions
+///   store their results in split_base / split_dir on the manager, and
+///   those strings are then intern-looked-up in the manager string table.
+pub fn resource_lookup_002ac000(mut mgr: W14Mgr002ac000, is_null: bool, path: [u8; 64], path_len: u32, mut out_seg: i32, mut out_off: u32, mut out5: u32, mut out6: u32) -> i32 {
+    if is_null { return 0i32 }
+    if w14_cstr_len_002ac000(path, path_len) == 0u32 { return 0i32 }
+    let base = w14_path_basename_002ac000(path, path_len)
+    let dir = w14_path_dirname_002ac000(path, path_len)
+    mgr.split_base = base
+    mgr.split_dir = dir
+    let base_idx = w14_intern_find_002ac000(mgr, base)
+    let dir_idx = w14_intern_find_002ac000(mgr, dir)
+    if base_idx < 0i32 || dir_idx < 0i32 { return 0i32 }
+    let pos = w14_lower_bound_002ac000(mgr, dir_idx, base_idx)
+    let cap = if mgr.entry_count > 16u32 { 16u32 } else { mgr.entry_count }
+    if pos >= cap {
+        out_seg = 0i32
+        out_off = 0u32
+        out5 = 0u32
+        out6 = 0u32
+        return 0i32
+    }
+    let e = mgr.entries[pos.to_u64()]
+    if e.base_idx != base_idx {
+        out_seg = 0i32
+        out_off = 0u32
+        out5 = 0u32
+        out6 = 0u32
+        return 0i32
+    }
+    if e.dir_idx != dir_idx {
+        out_seg = 0i32
+        out_off = 0u32
+        out5 = 0u32
+        out6 = 0u32
+        return 0i32
+    }
+    let seg = w14_weight_segment_002ac000(mgr, e.value)
+    out_seg = seg.0.to_i32()
+    out_off = seg.1
+    out5 = e.out5
+    out6 = e.out6
+    1i32
+}
+
+// ---------------------------------------------------------------------------
+// FUN_002adac0: pre-warm a (name, index) range into two sorted node lists
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W14CacheNode002adac0 {
+    pub name: i32 = 0i32,
+    pub idx: i32 = 0i32,
+}
+
+@repr(C) @derive(Copy)
+pub struct W14RegNode002adac0 {
+    pub name: i32 = 0i32,
+    pub idx: i32 = 0i32,
+    pub stamp: i32 = 0i32,
+}
+
+@repr(C) @derive(Copy)
+pub struct W14Cache002adac0 {
+    pub nodes_a: [W14CacheNode002adac0; 16] = [W14CacheNode002adac0 {}; 16],
+    pub count_a: u32 = 0u32,
+    pub nodes_b: [W14CacheNode002adac0; 16] = [W14CacheNode002adac0 {}; 16],
+    pub count_b: u32 = 0u32,
+    pub registered: [W14RegNode002adac0; 16] = [W14RegNode002adac0 {}; 16],
+    pub reg_count: u32 = 0u32,
+    pub stamp_counter: i32 = 0i32,
+    pub guard_limits: [i32; 16] = [0i32; 16],
+    pub guard_count: i32 = 0i32,
+    pub guard_divisor: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+/// Sorted-list walk shared by both lists in FUN_002adac0: advance while the
+/// node key is strictly below the target (FUN_002ad460) and not equal
+/// (FUN_002ad438); stop at the first equal/greater node or at the end
+/// (sentinel). Returns (found_equal, stop_index).
+pub fn w14_cache_walk_002adac0(nodes: [W14CacheNode002adac0; 16], count: u32, name: i32, idx: i32) -> (bool, u32) {
+    let cap = if count > 16u32 { 16u32 } else { count }
+    let i = 0u32
+    while i < cap {
+        let n = nodes[i.to_u64()]
+        let eq = n.name == name && n.idx == idx
+        let lt = n.name < name || (n.name == name && n.idx < idx)
+        if eq { return (true, i) }
+        if !lt { return (false, i) }
+        i += 1u32
+    }
+    (false, cap)
+}
+
+/// Range guard (FUN_002ac3d0 on the global manager): name must be inside
+/// the limit table and idx <= (limit[name] - 1) / divisor. A zero divisor
+/// returns false (the original divides by it and traps).
+pub fn w14_cache_guard_002adac0(c: W14Cache002adac0, name: i32, idx: i32) -> bool {
+    if name < 0i32 || c.guard_count <= name { return false }
+    if c.guard_divisor == 0i32 { return false }
+    if idx < 0i32 { return false }
+    let limit = c.guard_limits[name.to_u64()]
+    idx <= (limit - 1i32) / c.guard_divisor
+}
+
+/// Registered-node lookup (FUN_002ae128 scan + FUN_002ad278 key match).
+pub fn w14_cache_find_registered_002adac0(c: W14Cache002adac0, name: i32, idx: i32) -> i32 {
+    let cap = if c.reg_count > 16u32 { 16u32 } else { c.reg_count }
+    let i = 0u32
+    while i < cap {
+        let r = c.registered[i.to_u64()]
+        if r.name == name && r.idx == idx { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+/// FUN_002adac0(cache, name, start, count):
+///   For idx in [start, start+count): a registered node (FUN_002ae128 hit)
+///   is re-stamped with the incremented global counter (FUN_002ad260) and
+///   skipped. Otherwise the FUN_002ac3d0 guard must pass, then list A is
+///   walked for an equal key, then list B; only when neither list holds
+///   the key is a fresh node (FUN_002ad2c8 key copy) inserted into list B
+///   at the sorted stop position found by the walk. Returns the number
+///   inserted (the original returns void); each list holds at most 16
+///   nodes here, with an overflow flag set when list B is full.
+pub fn cache_prewarm_range_002adac0(mut c: W14Cache002adac0, name: i32, start: i32, count: i32) -> u32 {
+    let inserted = 0u32
+    if count <= 0i32 { return 0u32 }
+    let cur = start.to_i64()
+    let end = cur + count.to_i64()
+    while cur < end {
+        let idx = cur.to_i32()
+        let reg = w14_cache_find_registered_002adac0(c, name, idx)
+        if reg >= 0i32 {
+            c.stamp_counter += 1i32
+            c.registered[reg.to_u64()].stamp = c.stamp_counter
+        } else if w14_cache_guard_002adac0(c, name, idx) {
+            let walk_a = w14_cache_walk_002adac0(c.nodes_a, c.count_a, name, idx)
+            if !walk_a.0 {
+                let walk_b = w14_cache_walk_002adac0(c.nodes_b, c.count_b, name, idx)
+                if !walk_b.0 {
+                    let stop = walk_b.1
+                    if c.count_b >= 16u32 {
+                        c.overflow = true
+                    } else {
+                        let j = c.count_b
+                        while j > stop {
+                            c.nodes_b[j.to_u64()] = c.nodes_b[(j - 1u32).to_u64()]
+                            j -= 1u32
+                        }
+                        c.nodes_b[stop.to_u64()] = W14CacheNode002adac0 { name: name, idx: idx }
+                        c.count_b += 1u32
+                        inserted += 1u32
+                    }
+                }
+            }
+        }
+        cur += 1i64
+    }
+    inserted
+}
+
+// ---------------------------------------------------------------------------
+// FUN_002f9c90: SceStdio open through the SIFRPC file table
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W14StdioSlot002f9c90 {
+    pub fd_word: i32 = 0i32,
+    pub flag_word: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct W14StdioEnv002f9c90 {
+    pub slots: [W14StdioSlot002f9c90; 32] = [W14StdioSlot002f9c90 {}; 32],
+    pub slot_capacity: u32 = 32u32,
+    pub initialized: bool = false,
+    pub init_succeeds: bool = true,
+    pub busy_flag: bool = false,
+    pub rpc_fd_by_slot: [i32; 32] = [0i32; 32],
+    pub rpc_dispatch_fail: [bool; 32] = [false; 32],
+    pub rpc_gen_zero: [bool; 32] = [false; 32],
+    pub path_buf: [u8; 64] = [0u8; 64],
+    pub path_len: u32 = 0u32,
+    pub req_flags: u32 = 0u32,
+    pub req_mode: i32 = 0i32,
+    pub req_slot: i32 = -1i32,
+    pub sem_created: bool = false,
+    pub sem_deleted: bool = false,
+    pub lock94_held: bool = false,
+    pub overflow: bool = false,
+}
+
+pub fn w14_stdio_release94_002f9c90(mut e: W14StdioEnv002f9c90) {
+    e.lock94_held = false
+}
+
+/// Slot allocation (FUN_002f9340): first slot whose flag word is zero gets
+/// the reserved marker 0x10000000; -1 when the table is full. The original
+/// table holds 128 sixteen-byte slots; this table holds 32, with the
+/// active capacity in slot_capacity, still searched in slot order.
+pub fn w14_stdio_alloc_slot_002f9c90(mut e: W14StdioEnv002f9c90) -> i32 {
+    let cap = if e.slot_capacity > 32u32 { 32u32 } else { e.slot_capacity }
+    let i = 0u32
+    while i < cap {
+        if e.slots[i.to_u64()].flag_word == 0u32 {
+            e.slots[i.to_u64()].flag_word = 268435456u32
+            return i.to_i32()
+        }
+        i += 1u32
+    }
+    -1i32
+}
+
+/// FUN_002f9c90(path, flags, mode):
+///   Take lock94 (FUN_002f9938), run the one-time init when uninitialized
+///   (its result is ignored by the caller in the original, so a failed
+///   init still proceeds). A set busy flag (FUN_002f9bc8) releases lock94
+///   and returns -0x10004. With no free slot (FUN_002f9340) it releases
+///   and returns -0x13. The path is copied into the request buffer
+///   (a 64-byte path_buf here; the original buffer is 0x400 bytes),
+///   flags are stored masked with 0x7fffffff, a semaphore is
+///   created and the RPC dispatch (FUN_002f93c8) issued against the
+///   server slot tables: a dispatch failure for the slot, or a zero
+///   generation word afterwards, deletes the semaphore and returns -0xb
+///   (leaving the slot reserved, as in the original). A negative
+///   per-slot fd from the server clears the slot flag word under lock98
+///   and is returned. Success ORs the full flags into the slot, stores
+///   the server fd, and returns the slot index.
+pub fn sce_stdio_open_002f9c90(mut e: W14StdioEnv002f9c90, path: [u8; 64], path_len: u32, flags: u32, mode: i32) -> i32 {
+    e.lock94_held = true
+    if !e.initialized && e.init_succeeds { e.initialized = true }
+    if e.busy_flag {
+        w14_stdio_release94_002f9c90(mut e)
+        return -65540i32
+    }
+    let slot = w14_stdio_alloc_slot_002f9c90(mut e)
+    if slot < 0i32 {
+        w14_stdio_release94_002f9c90(mut e)
+        return -19i32
+    }
+    let eff = w14_cstr_len_002ac000(path, path_len)
+    let n = 0u32
+    while n < eff {
+        e.path_buf[n.to_u64()] = path[n.to_u64()]
+        n += 1u32
+    }
+    e.path_len = n
+    if n < 64u32 { e.path_buf[n.to_u64()] = 0u8 }
+    e.req_flags = flags & 2147483647u32
+    e.req_mode = mode
+    e.req_slot = slot
+    e.sem_created = true
+    e.sem_deleted = false
+    if e.rpc_dispatch_fail[slot.to_u64()] {
+        e.sem_deleted = true
+        w14_stdio_release94_002f9c90(mut e)
+        return -11i32
+    }
+    w14_stdio_release94_002f9c90(mut e)
+    if e.rpc_gen_zero[slot.to_u64()] {
+        e.sem_deleted = true
+        return -11i32
+    }
+    e.sem_deleted = true
+    let server_fd = e.rpc_fd_by_slot[slot.to_u64()]
+    if server_fd < 0i32 {
+        e.slots[slot.to_u64()].flag_word = 0u32
+        return server_fd
+    }
+    e.slots[slot.to_u64()].flag_word = e.slots[slot.to_u64()].flag_word | flags
+    e.slots[slot.to_u64()].fd_word = server_fd
+    slot
+}
+
+// ---------------------------------------------------------------------------
+// FUN_002f1be8: sceMc init (semaphores, bind, thread, version gates)
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W14McEnv002f1be8 {
+    pub sem_regs: i32 = -1i32,
+    pub sem_timer: i32 = -1i32,
+    pub next_sema_id: i32 = 41i32,
+    pub sema_create_fail_id: i32 = -1000i32,
+    pub bind_fails: bool = false,
+    pub ready_after: i32 = 0i32,
+    pub ready_seen: bool = false,
+    pub thread_fails: bool = false,
+    pub next_thread_id: i32 = 77i32,
+    pub thread_id: i32 = 0i32,
+    pub open_fails: bool = false,
+    pub reply0: i32 = 0i32,
+    pub reply4: i32 = 0i32,
+    pub reply8: i32 = 0i32,
+    pub deleted: [i32; 8] = [0i32; 8],
+    pub deleted_len: u32 = 0u32,
+    pub log_msgs: [i32; 4] = [0i32; 4],
+    pub log_len: u32 = 0u32,
+    pub delay_total: i32 = 0i32,
+    pub hung: bool = false,
+    pub regs_held: bool = false,
+}
+
+pub fn w14_mc_log_002f1be8(mut e: W14McEnv002f1be8, msg: i32) {
+    if e.log_len < 4u32 {
+        e.log_msgs[e.log_len.to_u64()] = msg
+        e.log_len += 1u32
+    }
+}
+
+pub fn w14_mc_delete_sem_002f1be8(mut e: W14McEnv002f1be8, handle: i32) {
+    if e.deleted_len < 8u32 {
+        e.deleted[e.deleted_len.to_u64()] = handle
+        e.deleted_len += 1u32
+    }
+}
+
+/// Shared teardown of the open/thread/version failure paths: delete both
+/// semaphores, reset both handles to -1, clear the ready flag.
+pub fn w14_mc_cleanup_002f1be8(mut e: W14McEnv002f1be8) {
+    w14_mc_delete_sem_002f1be8(mut e, e.sem_regs)
+    e.sem_regs = -1i32
+    w14_mc_delete_sem_002f1be8(mut e, e.sem_timer)
+    e.sem_timer = -1i32
+    e.ready_seen = false
+    e.regs_held = false
+}
+
+/// FUN_002f1be8():
+///   Create the regs/timer semaphores only when regs < 0, allocating ids
+///   from the next_sema_id bump counter (a failed creation of that id
+///   returns -101, deleting regs when timer creation fails). Poll
+///   FUN_002f24a8 once, take the regs semaphore, init SIF, then bind-loop
+///   (FUN_002f89b8): a bind error logs 0x460068 and hangs forever in the
+///   original -- here hung is set and -101 returned, the one deliberate
+///   divergence. Each unready poll (poll tick below ready_after) delays
+///   10000 us into delay_total; the 512th unready poll logs 0x460080 and
+///   returns -91 still holding regs. Thread creation failure (-101),
+///   open-call failure (-91), reply4 < 0x20a (-120) and reply8 < 0x20e
+///   (-121) all run the shared teardown. Success signals regs and
+///   returns reply0, the first word of the open reply block in reply0/4/8.
+///   Log messages store the FUN_002f7ae8 string addresses.
+pub fn sce_mc_init_002f1be8(mut e: W14McEnv002f1be8) -> i32 {
+    if e.sem_regs < 0i32 {
+        if e.next_sema_id == e.sema_create_fail_id {
+            e.sem_regs = -1i32
+            return -101i32
+        }
+        e.sem_regs = e.next_sema_id
+        e.next_sema_id += 1i32
+        if e.next_sema_id == e.sema_create_fail_id {
+            e.sem_timer = -1i32
+            w14_mc_delete_sem_002f1be8(mut e, e.sem_regs)
+            e.sem_regs = -1i32
+            return -101i32
+        }
+        e.sem_timer = e.next_sema_id
+        e.next_sema_id += 1i32
+    }
+    e.regs_held = true
+    let polls = 0i32
+    while true {
+        if e.bind_fails {
+            w14_mc_log_002f1be8(mut e, 4587624i32)
+            e.hung = true
+            return -101i32
+        }
+        if e.ready_after >= 0i32 && polls >= e.ready_after {
+            e.ready_seen = true
+            break
+        }
+        polls += 1i32
+        e.delay_total += 10000i32
+        if polls > 511i32 {
+            w14_mc_log_002f1be8(mut e, 4587648i32)
+            return -91i32
+        }
+    }
+    e.thread_id = e.next_thread_id
+    if e.thread_fails {
+        w14_mc_cleanup_002f1be8(mut e)
+        return -101i32
+    }
+    if e.open_fails {
+        w14_mc_cleanup_002f1be8(mut e)
+        return -91i32
+    }
+    if e.reply4 < 522i32 {
+        w14_mc_log_002f1be8(mut e, 4587680i32)
+        w14_mc_cleanup_002f1be8(mut e)
+        return -120i32
+    }
+    if e.reply8 < 526i32 {
+        w14_mc_log_002f1be8(mut e, 4587720i32)
+        w14_mc_cleanup_002f1be8(mut e)
+        return -121i32
+    }
+    e.regs_held = false
+    e.reply0
+}
+
+// ---------------------------------------------------------------------------
+// FUN_001595b8: build the two element vectors of a track-pair object
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W14IdVec001595b8 {
+    pub vals: [i32; 16] = [0i32; 16],
+    pub count: u32 = 0u32,
+    pub capacity: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+@repr(C) @derive(Copy)
+pub struct W14ElemLog001595b8 {
+    pub id: i32 = 0i32,
+    pub owner: i32 = 0i32,
+}
+
+@repr(C) @derive(Copy)
+pub struct W14Obj001595b8 {
+    pub self_id: i32 = 0i32,
+    pub base_inited: bool = false,
+    pub base_arg2: i32 = 0i32,
+    pub base_arg3: i32 = 0i32,
+    pub vec1: W14IdVec001595b8 = W14IdVec001595b8 {},
+    pub vec2: W14IdVec001595b8 = W14IdVec001595b8 {},
+    pub elems1: [W14ElemLog001595b8; 16] = [W14ElemLog001595b8 {}; 16],
+    pub elems1_count: u32 = 0u32,
+    pub elems2: [W14ElemLog001595b8; 16] = [W14ElemLog001595b8 {}; 16],
+    pub elems2_count: u32 = 0u32,
+    pub next_id: i32 = 4096i32,
+    pub count1: i32 = 0i32,
+    pub count2: i32 = 0i32,
+}
+
+/// Reserve (FUN_00329e00 / FUN_00329f98): grow capacity to n when smaller;
+/// existing elements and count are preserved.
+pub fn w14_reserve_vec_001595b8(mut v: W14IdVec001595b8, n: u32) {
+    if v.capacity < n {
+        v.capacity = n
+    }
+}
+
+/// Push-back with the end==capacity insertion grow (the two vector insert
+/// helpers double the capacity). Storage is capped at 16 entries here;
+/// overflow is flagged instead of writing past it.
+pub fn w14_push_vec_001595b8(mut v: W14IdVec001595b8, val: i32) -> bool {
+    if v.count == v.capacity {
+        v.capacity = if v.capacity == 0u32 { 1u32 } else { v.capacity * 2u32 }
+    }
+    if v.count >= 16u32 {
+        v.overflow = true
+        return false
+    }
+    v.vals[v.count.to_u64()] = val
+    v.count += 1u32
+    true
+}
+
+/// FUN_001595b8(self, arg2, arg3):
+///   Run the big base init (FUN_00159dc0 with flag 1; its arguments are
+///   stored in base_arg2/base_arg3 with base_inited set), zero both
+///   vector word-triples at +0x290/+0x2a0, then for the first symbol
+///   count reserve vector 1 and append that many FUN_00159a10 elements
+///   (each FUN_00158200(elem, self, self); fresh bump-allocated ids
+///   owned by self are stored in elems1), and likewise reserve vector 2
+///   with FUN_00159b10(self) elements for the second count. Non-positive
+///   counts reserve and append nothing. Returns self_id.
+pub fn track_pair_init_001595b8(mut o: W14Obj001595b8, arg2: i32, arg3: i32) -> i32 {
+    let sid = o.self_id
+    o.base_inited = true
+    o.base_arg2 = arg2
+    o.base_arg3 = arg3
+    o.vec1 = W14IdVec001595b8 {}
+    o.vec2 = W14IdVec001595b8 {}
+    if o.count1 > 0i32 {
+        w14_reserve_vec_001595b8(mut o.vec1, o.count1.to_u32())
+        let remaining = o.count1
+        while remaining > 0i32 {
+            let eid = o.next_id
+            o.next_id += 1i32
+            if o.elems1_count < 16u32 {
+                o.elems1[o.elems1_count.to_u64()] = W14ElemLog001595b8 { id: eid, owner: sid }
+                o.elems1_count += 1u32
+            }
+            let _ok = w14_push_vec_001595b8(mut o.vec1, eid)
+            remaining -= 1i32
+        }
+    }
+    if o.count2 > 0i32 {
+        w14_reserve_vec_001595b8(mut o.vec2, o.count2.to_u32())
+        let remaining = o.count2
+        while remaining > 0i32 {
+            let eid = o.next_id
+            o.next_id += 1i32
+            if o.elems2_count < 16u32 {
+                o.elems2[o.elems2_count.to_u64()] = W14ElemLog001595b8 { id: eid, owner: sid }
+                o.elems2_count += 1u32
+            }
+            let _ok = w14_push_vec_001595b8(mut o.vec2, eid)
+            remaining -= 1i32
+        }
+    }
+    sid
+}
+
+// ---------------------------------------------------------------------------
+// FUN_00153a10: rebuild a band object's track children at the average value
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W14Rec00153a10 {
+    pub track_obj: i32 = 0i32,
+    pub prop_value: f32 = 0.0,
+    pub lookup_arg: i32 = 0i32,
+    pub seed_word: i32 = 0i32,
+    pub old_child: i32 = 0i32,
+    pub parent_addr: i32 = 0i32,
+}
+
+@repr(C) @derive(Copy)
+pub struct W14Band00153a10 {
+    pub self_id: i32 = 0i32,
+    pub children: [i32; 16] = [0i32; 16],
+    pub child_count: u32 = 0u32,
+    pub child_capacity: u32 = 0u32,
+    pub attached_children: [i32; 16] = [0i32; 16],
+    pub attached_count: u32 = 0u32,
+    pub detached_children: [i32; 16] = [0i32; 16],
+    pub detached_count: u32 = 0u32,
+    pub attach_parent: i32 = 0i32,
+    pub detach_parent: i32 = 0i32,
+    pub avg_value: f32 = 0.0,
+    pub prop_sum: f32 = 0.0,
+    pub next_child_id: i32 = 5000i32,
+    pub overflow: bool = false,
+}
+
+/// FUN_00153a10(band, recs, rec_count):
+///   First pass sums each record's looked-up property value (the
+///   FUN_002af8f8/FUN_002b78f8 chain off record+0x2c; the prop_value
+///   stored per record). The average is kept in avg_value. Second pass
+///   per record: construct the child (FUN_0014fa70(avg, alloc(0x114), i,
+///   FUN_00126130(rec), seed word at band+0x70[i]); the allocation comes
+///   from the next_child_id bump counter), name it (FUN_00312b28 format
+///   + FUN_002c0bf0), push it onto the band vector at +0x60 (insert-grow
+///   when end reaches capacity), then swap it into record+0xa8: a
+///   differing old child is detached (FUN_002c17e0; it lands in
+///   detached_children and leaves attached_children), the field stored,
+///   and a non-zero new child attached (FUN_002c1738; appended to
+///   attached_children), both against record+0xa0 (parent_addr, kept in
+///   attach_parent/detach_parent). Runs over the first
+///   min(rec_count, 16) records of the record table.
+pub fn track_children_refresh_00153a10(mut band: W14Band00153a10, mut recs: [W14Rec00153a10; 16], rec_count: u32) {
+    let n = if rec_count > 16u32 { 16u32 } else { rec_count }
+    let sum = 0.0f32
+    let i = 0u32
+    while i < n {
+        sum += recs[i.to_u64()].prop_value
+        i += 1u32
+    }
+    band.prop_sum = sum
+    let avg = if n > 0u32 { sum / n.to_f32() } else { 0.0 }
+    band.avg_value = avg
+    let j = 0u32
+    while j < n {
+        let created = band.next_child_id
+        band.next_child_id += 1i32
+        if band.child_count == band.child_capacity {
+            band.child_capacity = if band.child_capacity == 0u32 { 1u32 } else { band.child_capacity * 2u32 }
+        }
+        if band.child_count < 16u32 {
+            band.children[band.child_count.to_u64()] = created
+        } else {
+            band.overflow = true
+        }
+        band.child_count += 1u32
+        let old = recs[j.to_u64()].old_child
+        if created != old {
+            if old != 0i32 {
+                band.detach_parent = recs[j.to_u64()].parent_addr
+                if band.detached_count < 16u32 {
+                    band.detached_children[band.detached_count.to_u64()] = old
+                    band.detached_count += 1u32
+                }
+                let di = 0u32
+                while di < band.attached_count {
+                    if band.attached_children[di.to_u64()] == old {
+                        let s = di
+                        while s + 1u32 < band.attached_count {
+                            band.attached_children[s.to_u64()] = band.attached_children[(s + 1u32).to_u64()]
+                            s += 1u32
+                        }
+                        band.attached_count -= 1u32
+                        di = band.attached_count
+                    } else {
+                        di += 1u32
+                    }
+                }
+            }
+            recs[j.to_u64()].old_child = created
+            if created != 0i32 {
+                band.attach_parent = recs[j.to_u64()].parent_addr
+                if band.attached_count < 16u32 {
+                    band.attached_children[band.attached_count.to_u64()] = created
+                    band.attached_count += 1u32
+                }
+            }
+        }
+        j += 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FUN_00142880: reset entry limits, then walk requests stepping by delta
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W14Entry00142880 {
+    pub words: [i32; 7] = [0i32; 7],
+}
+
+@repr(C) @derive(Copy)
+pub struct W14Req00142880 {
+    pub first: i32 = 0i32,
+    pub key: i32 = 0i32,
+}
+
+@repr(C) @derive(Copy)
+pub struct W14CatChild00142880 {
+    pub cat: i32 = 0i32,
+    pub vals: [i32; 8] = [0i32; 8],
+    pub count: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct W14Notify00142880 {
+    pub entries: [W14Entry00142880; 16] = [W14Entry00142880 {}; 16],
+    pub entry_count: u32 = 0u32,
+    pub requests: [W14Req00142880; 16] = [W14Req00142880 {}; 16],
+    pub request_count: u32 = 0u32,
+    pub find_table: [i32; 16] = [0i32; 16],
+    pub find_count: u32 = 0u32,
+    pub deny_table: [i32; 16] = [0i32; 16],
+    pub deny_count: u32 = 0u32,
+    pub has_deny: bool = false,
+    pub has_fallback_obj: bool = false,
+    pub global_allow: [i32; 16] = [0i32; 16],
+    pub global_allow_count: u32 = 0u32,
+    pub lookup_ids: [i32; 16] = [0i32; 16],
+    pub lookup_cat: [i32; 16] = [0i32; 16],
+    pub lookup_sub: [i32; 16] = [0i32; 16],
+    pub lookup_count: u32 = 0u32,
+    pub default_cat: i32 = 0i32,
+    pub cats: [W14CatChild00142880; 8] = [W14CatChild00142880 {}; 8],
+    pub cat_count: u32 = 0u32,
+}
+
+/// Find-table search (FUN_00142d98): index of key in the +0x50 id list.
+pub fn w14_find_index_00142880(o: W14Notify00142880, key: i32) -> (bool, u32) {
+    let cap = if o.find_count > 16u32 { 16u32 } else { o.find_count }
+    let i = 0u32
+    while i < cap {
+        if o.find_table[i.to_u64()] == key { return (true, i) }
+        i += 1u32
+    }
+    (false, 0u32)
+}
+
+/// Allow-list gate (FUN_00142bc0): with a deny list present (>= 1 entry) a
+/// denied id returns false; otherwise fall back to +0x58 presence, then to
+/// the FUN_0012d490 global lookup, computed here as a search of the
+/// global_allow id table.
+pub fn w14_allow_00142880(o: W14Notify00142880, id: i32) -> bool {
+    if o.has_deny && o.deny_count >= 1u32 {
+        let cap = if o.deny_count > 16u32 { 16u32 } else { o.deny_count }
+        let i = 0u32
+        while i < cap {
+            if o.deny_table[i.to_u64()] == id { return false }
+            i += 1u32
+        }
+    }
+    if o.has_fallback_obj { return true }
+    let gcap = if o.global_allow_count > 16u32 { 16u32 } else { o.global_allow_count }
+    let gi = 0u32
+    while gi < gcap {
+        if o.global_allow[gi.to_u64()] == id { return true }
+        gi += 1u32
+    }
+    false
+}
+
+/// Category lookup (FUN_00114030): (category, sub-index) for an entry id,
+/// searched in the lookup_ids/lookup_cat/lookup_sub tables; a miss yields
+/// (default_cat, 0) like the original fallback.
+pub fn w14_lookup_cat_00142880(o: W14Notify00142880, id: i32) -> (i32, i32) {
+    let cap = if o.lookup_count > 16u32 { 16u32 } else { o.lookup_count }
+    let i = 0u32
+    while i < cap {
+        if o.lookup_ids[i.to_u64()] == id {
+            return (o.lookup_cat[i.to_u64()], o.lookup_sub[i.to_u64()])
+        }
+        i += 1u32
+    }
+    (o.default_cat, 0i32)
+}
+
+/// Child lookup (FUN_00114160): position+1 clamped to the last child of
+/// the category, searched in the cats table; unknown/empty category
+/// yields default_cat.
+pub fn w14_child_of_00142880(o: W14Notify00142880, cat: i32, pos: i32) -> i32 {
+    let cap = if o.cat_count > 8u32 { 8u32 } else { o.cat_count }
+    let i = 0u32
+    while i < cap {
+        let c = o.cats[i.to_u64()]
+        if c.cat == cat {
+            if c.count == 0u32 { return o.default_cat }
+            let max_idx = c.count.to_i32() - 1i32
+            let idx = pos + 1i32
+            if idx > max_idx { idx = max_idx }
+            if idx < 0i32 { idx = 0i32 }
+            let cidx = if idx.to_u32() > 7u32 { 7u32 } else { idx.to_u32() }
+            return c.vals[cidx.to_u64()]
+        }
+        i += 1u32
+    }
+    o.default_cat
+}
+
+/// Min-set on the first entry with a matching word0, gated by the allow
+/// check inside the original setter.
+pub fn w14_set_min_00142880(mut o: W14Notify00142880, target: i32, code: i32) {
+    if !w14_allow_00142880(o, target) { return }
+    let cap = if o.entry_count > 16u32 { 16u32 } else { o.entry_count }
+    if cap == 0u32 { return }
+    let i = 0u32
+    while i < cap {
+        if o.entries[i.to_u64()].words[0] == target {
+            if code < o.entries[i.to_u64()].words[4] {
+                o.entries[i.to_u64()].words[4] = code
+            }
+            return
+        }
+        i += 1u32
+    }
+}
+
+/// Stepping walk (FUN_00142c70): from idx, repeatedly advance by
+/// delta modulo the entry count (negative remainders wrap, as in the
+/// original), skipping candidates the allow gate rejects (candidates come
+/// from the +0x50 find table), until the candidate's category differs
+/// from the starting entry's category. Returns (new idx, candidate
+/// category). A large iteration guard replaces the original's potential
+/// infinite loop on degenerate tables.
+pub fn w14_advance_00142880(o: W14Notify00142880, idx_in: u32, delta: i32) -> (u32, i32) {
+    let n = if o.entry_count > 16u32 { 16u32 } else { o.entry_count }
+    if n == 0u32 || idx_in >= n { return (idx_in, 0i32) }
+    let orig_cat = w14_lookup_cat_00142880(o, o.entries[idx_in.to_u64()].words[0]).0
+    let idx = idx_in
+    let nn = n.to_i64()
+    let guard = 0i32
+    while true {
+        let cand = 0i32
+        while true {
+            let ni = idx.to_i64() + delta.to_i64()
+            ni = ni % nn
+            if ni < 0i64 { ni += nn }
+            idx = ni.to_u32()
+            if idx < o.find_count && idx < 16u32 {
+                cand = o.find_table[idx.to_u64()]
+            } else {
+                cand = o.entries[idx.to_u64()].words[0]
+            }
+            if w14_allow_00142880(o, cand) { break }
+            guard += 1i32
+            if guard > 10000i32 { return (idx, w14_lookup_cat_00142880(o, cand).0) }
+        }
+        let cat = w14_lookup_cat_00142880(o, cand).0
+        if cat != orig_cat { return (idx, cat) }
+        guard += 1i32
+        if guard > 10000i32 { return (idx, cat) }
+    }
+    (idx, orig_cat)
+}
+
+/// FUN_00142880(obj):
+///   Set word4 (+0x10) of every 0x1c-stride entry to 1000. Then per
+///   request node (+0x3c list, key is the node key field): locate the
+///   key in the find table (FUN_00142d98) and pass the allow gate
+///   (FUN_00142bc0); zero the located entry's word4; resolve its category
+///   (FUN_00114030) and min-set child(1-sub) with code 1; step by -first
+///   (FUN_00142c70) and min-set child(0) with 5; step by +first and
+///   min-set child(0)/child(1) with 2/4; then four more +first steps
+///   min-setting child(0) with 3, 6, 9, 12. All min-sets go through the
+///   FUN_00142790 gate + FUN_00141330 entry-word4 minimum.
+pub fn entry_limit_refresh_00142880(mut o: W14Notify00142880) {
+    let n = if o.entry_count > 16u32 { 16u32 } else { o.entry_count }
+    let i = 0u32
+    while i < n {
+        o.entries[i.to_u64()].words[4] = 1000i32
+        i += 1u32
+    }
+    let rc = if o.request_count > 16u32 { 16u32 } else { o.request_count }
+    let r = 0u32
+    while r < rc {
+        let req = o.requests[r.to_u64()]
+        let found = w14_find_index_00142880(o, req.key)
+        if found.0 && w14_allow_00142880(o, req.key) {
+            let idx0 = found.1
+            if idx0 < n {
+                let delta = req.first
+                o.entries[idx0.to_u64()].words[4] = 0i32
+                let lk = w14_lookup_cat_00142880(o, o.entries[idx0.to_u64()].words[0])
+                let cat = lk.0
+                let child_a = w14_child_of_00142880(o, cat, 1i32 - lk.1)
+                w14_set_min_00142880(mut o, child_a, 1i32)
+                let adv1 = w14_advance_00142880(o, idx0, -delta)
+                let idx = adv1.0
+                cat = adv1.1
+                w14_set_min_00142880(mut o, w14_child_of_00142880(o, cat, 0i32), 5i32)
+                let adv2 = w14_advance_00142880(o, idx, delta)
+                idx = adv2.0
+                cat = adv2.1
+                w14_set_min_00142880(mut o, w14_child_of_00142880(o, cat, 0i32), 2i32)
+                w14_set_min_00142880(mut o, w14_child_of_00142880(o, cat, 1i32), 4i32)
+                let code = 3i32
+                let it = 0i32
+                while it < 4i32 {
+                    let adv = w14_advance_00142880(o, idx, delta)
+                    idx = adv.0
+                    cat = adv.1
+                    w14_set_min_00142880(mut o, w14_child_of_00142880(o, cat, 0i32), code)
+                    code += 3i32
+                    it += 1i32
+                }
+            }
+        }
+        r += 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "FUN_002d5fc8 plane clip both-inside outside and crossings" {
+    let plane: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+    let inside_a: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let inside_b: [f32; 4] = [2.0, 2.0, 3.0, 4.0]
+    let r_in = clip_segment_plane_002d5fc8(inside_a, inside_b, plane)
+    assert r_in.0 == 1i32 && r_in.1 == inside_a && r_in.2 == inside_b
+    let out_b: [f32; 4] = [-2.0, 2.0, 3.0, 4.0]
+    let r_out = clip_segment_plane_002d5fc8([-1.0, 2.0, 3.0, 4.0], out_b, plane)
+    assert r_out.0 == 0i32
+    let a2: [f32; 4] = [2.0, 0.0, 0.0, 10.0]
+    let b2: [f32; 4] = [-2.0, 4.0, 8.0, 20.0]
+    let r_cross = clip_segment_plane_002d5fc8(a2, b2, plane)
+    assert r_cross.0 == 1i32 && r_cross.1 == a2
+    assert r_cross.2[0] == 0.0 && r_cross.2[1] == 2.0 && r_cross.2[2] == 4.0 && r_cross.2[3] == 15.0
+    let r_cross2 = clip_segment_plane_002d5fc8(b2, a2, plane)
+    assert r_cross2.0 == 1i32 && r_cross2.2 == a2
+    assert r_cross2.1[0] == 0.0 && r_cross2.1[1] == 2.0 && r_cross2.1[2] == 4.0 && r_cross2.1[3] == 15.0
+    let a3: [f32; 4] = [0.0, 1.0, 2.0, 3.0]
+    let b3: [f32; 4] = [4.0, 5.0, 6.0, 7.0]
+    let r_edge = clip_segment_plane_002d5fc8(a3, b3, plane)
+    assert r_edge.0 == 1i32 && r_edge.1 == a3 && r_edge.2 == b3
+    // Plane constant term: da = 2*1 + 3 = 5-ish path with offset plane.
+    let plane2: [f32; 4] = [0.0, 1.0, 0.0, -1.0]
+    let r_y = clip_segment_plane_002d5fc8([0.0, 3.0, 0.0, 0.0], [0.0, -1.0, 0.0, 9.0], plane2)
+    assert r_y.0 == 1i32 && r_y.2[1] == 1.0 && r_y.2[3] == 4.5
+}
+
+test "FUN_002ac000 resource lookup split search and weighted segment" {
+    let mgr = W14Mgr002ac000 {}
+    mgr.strings[0] = w14_str64_make(46u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u32)
+    mgr.strings[1] = w14_str64_make(97u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u32)
+    mgr.strings[2] = w14_str64_make(98u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u32)
+    mgr.strings[3] = w14_str64_make(115u8, 111u8, 110u8, 103u8, 49u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u32)
+    mgr.strings[4] = w14_str64_make(115u8, 111u8, 110u8, 103u8, 50u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u32)
+    mgr.string_count = 5u32
+    mgr.entries[0] = W14AcEntry { value: 5u32, base_idx: 3i32, dir_idx: 1i32, out5: 111u32, out6: 222u32 }
+    mgr.entries[1] = W14AcEntry { value: 25u32, base_idx: 4i32, dir_idx: 1i32, out5: 333u32, out6: 444u32 }
+    mgr.entries[2] = W14AcEntry { value: 60u32, base_idx: 3i32, dir_idx: 2i32, out5: 555u32, out6: 666u32 }
+    mgr.entry_count = 3u32
+    mgr.weights[0] = 10u32
+    mgr.weights[1] = 20u32
+    mgr.weights[2] = 30u32
+    mgr.weight_count = 3i32
+    let p_a_song1 = w14_str64_make(97u8, 47u8, 115u8, 111u8, 110u8, 103u8, 49u8, 0u8, 0u8, 0u8, 7u32)
+    let p_a_song2 = w14_str64_make(97u8, 47u8, 115u8, 111u8, 110u8, 103u8, 50u8, 0u8, 0u8, 0u8, 7u32)
+    let p_b_song1 = w14_str64_make(98u8, 47u8, 115u8, 111u8, 110u8, 103u8, 49u8, 0u8, 0u8, 0u8, 7u32)
+    let p_song1 = w14_str64_make(115u8, 111u8, 110u8, 103u8, 49u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u32)
+    let p_nope = w14_str64_make(97u8, 47u8, 110u8, 111u8, 112u8, 101u8, 0u8, 0u8, 0u8, 0u8, 6u32)
+    let p_root = w14_str64_make(47u8, 115u8, 111u8, 110u8, 103u8, 49u8, 0u8, 0u8, 0u8, 0u8, 6u32)
+    let seg = -77i32
+    let off = 77u32
+    let o5 = 77u32
+    let o6 = 77u32
+    assert resource_lookup_002ac000(mut mgr, false, p_a_song1.bytes, p_a_song1.len, mut seg, mut off, mut o5, mut o6) == 1i32
+    assert seg == 0i32 && off == 5u32 && o5 == 111u32 && o6 == 222u32
+    assert mgr.split_base.len == 5u32 && mgr.split_dir.len == 1u32 && mgr.split_dir.bytes[0] == 97u8
+    seg = -77i32
+    off = 77u32
+    o5 = 77u32
+    o6 = 77u32
+    assert resource_lookup_002ac000(mut mgr, false, p_a_song2.bytes, p_a_song2.len, mut seg, mut off, mut o5, mut o6) == 1i32
+    assert seg == 1i32 && off == 15u32 && o5 == 333u32 && o6 == 444u32
+    assert resource_lookup_002ac000(mut mgr, false, p_b_song1.bytes, p_b_song1.len, mut seg, mut off, mut o5, mut o6) == 1i32
+    assert seg == 3i32 && off == 0u32 && o5 == 555u32 && o6 == 666u32
+    mgr.weight_count = 0i32
+    assert resource_lookup_002ac000(mut mgr, false, p_a_song1.bytes, p_a_song1.len, mut seg, mut off, mut o5, mut o6) == 1i32
+    assert seg == 0i32 && off == 5u32
+    mgr.weight_count = 3i32
+    seg = -77i32
+    off = 77u32
+    o5 = 77u32
+    o6 = 77u32
+    assert resource_lookup_002ac000(mut mgr, false, p_song1.bytes, p_song1.len, mut seg, mut off, mut o5, mut o6) == 0i32
+    assert seg == 0i32 && off == 0u32 && o5 == 0u32 && o6 == 0u32
+    seg = -77i32
+    off = 77u32
+    o5 = 77u32
+    o6 = 77u32
+    assert resource_lookup_002ac000(mut mgr, false, p_nope.bytes, p_nope.len, mut seg, mut off, mut o5, mut o6) == 0i32
+    assert seg == -77i32 && off == 77u32 && o5 == 77u32 && o6 == 77u32
+    assert resource_lookup_002ac000(mut mgr, false, p_root.bytes, p_root.len, mut seg, mut off, mut o5, mut o6) == 0i32
+    assert seg == -77i32 && off == 77u32
+    assert resource_lookup_002ac000(mut mgr, true, p_a_song1.bytes, p_a_song1.len, mut seg, mut off, mut o5, mut o6) == 0i32
+    assert seg == -77i32 && off == 77u32 && o5 == 77u32 && o6 == 77u32
+    assert resource_lookup_002ac000(mut mgr, false, p_a_song1.bytes, 0u32, mut seg, mut off, mut o5, mut o6) == 0i32
+    assert seg == -77i32 && off == 77u32
+    let p_back = w14_str64_make(97u8, 92u8, 98u8, 92u8, 115u8, 111u8, 110u8, 103u8, 49u8, 0u8, 10u32)
+    assert w14_path_basename_002ac000(p_back.bytes, p_back.len).bytes[0] == 115u8
+    let p_drive = w14_str64_make(67u8, 58u8, 47u8, 120u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u32)
+    let drive_dir = w14_path_dirname_002ac000(p_drive.bytes, p_drive.len)
+    assert drive_dir.len == 3u32 && drive_dir.bytes[2] == 47u8
+    let bare_dir = w14_path_dirname_002ac000(p_song1.bytes, p_song1.len)
+    assert bare_dir.len == 1u32 && bare_dir.bytes[0] == 46u8
+}
+
+test "FUN_002adac0 prewarm registered guard list-walk and sorted insert" {
+    let c = W14Cache002adac0 {}
+    c.registered[0] = W14RegNode002adac0 { name: 7i32, idx: 0i32, stamp: 0i32 }
+    c.registered[1] = W14RegNode002adac0 { name: 7i32, idx: 1i32, stamp: 0i32 }
+    c.reg_count = 2u32
+    c.guard_count = 8i32
+    c.guard_divisor = 10i32
+    c.guard_limits[7] = 101i32
+    c.nodes_a[0] = W14CacheNode002adac0 { name: 7i32, idx: 2i32 }
+    c.count_a = 1u32
+    c.nodes_b[0] = W14CacheNode002adac0 { name: 7i32, idx: 4i32 }
+    c.nodes_b[1] = W14CacheNode002adac0 { name: 7i32, idx: 9i32 }
+    c.count_b = 2u32
+    assert cache_prewarm_range_002adac0(mut c, 7i32, 0i32, 5i32) == 1u32
+    assert c.registered[0].stamp == 1i32 && c.registered[1].stamp == 2i32 && c.stamp_counter == 2i32
+    assert c.count_b == 3u32
+    assert c.nodes_b[0].idx == 3i32 && c.nodes_b[1].idx == 4i32 && c.nodes_b[2].idx == 9i32
+    assert cache_prewarm_range_002adac0(mut c, 7i32, 5i32, 0i32) == 0u32
+    c.guard_limits[7] = 41i32
+    assert cache_prewarm_range_002adac0(mut c, 7i32, 5i32, 2i32) == 0u32
+    assert c.count_b == 3u32
+    assert cache_prewarm_range_002adac0(mut c, 8i32, 0i32, 3i32) == 0u32
+    assert cache_prewarm_range_002adac0(mut c, -1i32, 0i32, 3i32) == 0u32
+    c.guard_limits[7] = 1000i32
+    assert cache_prewarm_range_002adac0(mut c, 7i32, 20i32, 1i32) == 1u32
+    assert c.count_b == 4u32 && c.nodes_b[3].idx == 20i32
+    assert w14_cache_guard_002adac0(c, 7i32, 99i32) == true
+    assert w14_cache_guard_002adac0(c, 7i32, 100i32) == false
+}
+
+test "FUN_002f9c90 stdio open slot allocation and error codes" {
+    let path = w14_str64_make(102u8, 111u8, 111u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u32)
+    let e = W14StdioEnv002f9c90 {}
+    e.rpc_fd_by_slot[0] = 55i32
+    e.rpc_fd_by_slot[1] = 55i32
+    assert sce_stdio_open_002f9c90(mut e, path.bytes, path.len, 32769u32, 420i32) == 0i32
+    assert e.initialized == true && e.lock94_held == false
+    assert e.slots[0].fd_word == 55i32 && e.slots[0].flag_word == 268468225u32
+    assert e.req_flags == 32769u32 && e.req_mode == 420i32 && e.req_slot == 0i32
+    assert e.path_len == 3u32 && e.path_buf[0] == 102u8 && e.path_buf[2] == 111u8 && e.path_buf[3] == 0u8
+    assert e.sem_created == true && e.sem_deleted == true
+    assert sce_stdio_open_002f9c90(mut e, path.bytes, path.len, 2u32, 0i32) == 1i32
+    assert e.slots[1].fd_word == 55i32
+    let busy = W14StdioEnv002f9c90 {}
+    busy.busy_flag = true
+    assert sce_stdio_open_002f9c90(mut busy, path.bytes, path.len, 0u32, 0i32) == -65540i32
+    assert busy.initialized == true && busy.lock94_held == false && busy.slots[0].flag_word == 0u32
+    let disp = W14StdioEnv002f9c90 {}
+    disp.rpc_dispatch_fail[0] = true
+    assert sce_stdio_open_002f9c90(mut disp, path.bytes, path.len, 0u32, 0i32) == -11i32
+    assert disp.slots[0].flag_word == 268435456u32 && disp.sem_deleted == true && disp.lock94_held == false
+    let gen = W14StdioEnv002f9c90 {}
+    gen.rpc_gen_zero[0] = true
+    assert sce_stdio_open_002f9c90(mut gen, path.bytes, path.len, 0u32, 0i32) == -11i32
+    assert gen.slots[0].flag_word == 268435456u32
+    let neg = W14StdioEnv002f9c90 {}
+    neg.rpc_fd_by_slot[0] = -22i32
+    assert sce_stdio_open_002f9c90(mut neg, path.bytes, path.len, 0u32, 0i32) == -22i32
+    assert neg.slots[0].flag_word == 0u32
+    let full = W14StdioEnv002f9c90 {}
+    full.slot_capacity = 0u32
+    assert sce_stdio_open_002f9c90(mut full, path.bytes, path.len, 0u32, 0i32) == -19i32
+    let noinit = W14StdioEnv002f9c90 {}
+    noinit.init_succeeds = false
+    noinit.rpc_fd_by_slot[0] = 9i32
+    assert sce_stdio_open_002f9c90(mut noinit, path.bytes, path.len, 0u32, 0i32) == 0i32
+    assert noinit.initialized == false && noinit.slots[0].fd_word == 9i32
+}
+
+test "FUN_002f1be8 mc init semaphores polling versions and failures" {
+    let ok = W14McEnv002f1be8 {}
+    ok.reply0 = 777i32
+    ok.reply4 = 522i32
+    ok.reply8 = 526i32
+    assert sce_mc_init_002f1be8(mut ok) == 777i32
+    assert ok.sem_regs == 41i32 && ok.sem_timer == 42i32 && ok.regs_held == false && ok.thread_id == 77i32 && ok.next_sema_id == 43i32
+    assert ok.delay_total == 0i32 && ok.ready_seen == true
+    let slow = W14McEnv002f1be8 {}
+    slow.ready_after = 2i32
+    slow.reply4 = 600i32
+    slow.reply8 = 600i32
+    assert sce_mc_init_002f1be8(mut slow) == 0i32
+    assert slow.delay_total == 20000i32 && slow.ready_seen == true
+    let stage1 = W14McEnv002f1be8 {}
+    stage1.sema_create_fail_id = 41i32
+    assert sce_mc_init_002f1be8(mut stage1) == -101i32
+    assert stage1.sem_regs == -1i32 && stage1.deleted_len == 0u32
+    let stage2 = W14McEnv002f1be8 {}
+    stage2.sema_create_fail_id = 42i32
+    assert sce_mc_init_002f1be8(mut stage2) == -101i32
+    assert stage2.sem_regs == -1i32 && stage2.deleted_len == 1u32 && stage2.deleted[0] == 41i32
+    let timeout = W14McEnv002f1be8 {}
+    timeout.ready_after = -1i32
+    assert sce_mc_init_002f1be8(mut timeout) == -91i32
+    assert timeout.delay_total == 5120000i32 && timeout.ready_seen == false
+    assert timeout.sem_regs == 41i32 && timeout.regs_held == true
+    assert timeout.log_len == 1u32 && timeout.log_msgs[0] == 4587648i32
+    let bindfail = W14McEnv002f1be8 {}
+    bindfail.bind_fails = true
+    assert sce_mc_init_002f1be8(mut bindfail) == -101i32
+    assert bindfail.hung == true && bindfail.log_msgs[0] == 4587624i32
+    let threadfail = W14McEnv002f1be8 {}
+    threadfail.thread_fails = true
+    threadfail.reply4 = 522i32
+    threadfail.reply8 = 526i32
+    assert sce_mc_init_002f1be8(mut threadfail) == -101i32
+    assert threadfail.sem_regs == -1i32 && threadfail.sem_timer == -1i32
+    assert threadfail.deleted_len == 2u32 && threadfail.deleted[0] == 41i32 && threadfail.deleted[1] == 42i32
+    let openfail = W14McEnv002f1be8 {}
+    openfail.open_fails = true
+    openfail.reply4 = 522i32
+    openfail.reply8 = 526i32
+    assert sce_mc_init_002f1be8(mut openfail) == -91i32
+    assert openfail.sem_regs == -1i32 && openfail.ready_seen == false
+    let ver4 = W14McEnv002f1be8 {}
+    ver4.reply4 = 521i32
+    ver4.reply8 = 526i32
+    assert sce_mc_init_002f1be8(mut ver4) == -120i32
+    assert ver4.sem_regs == -1i32 && ver4.log_msgs[0] == 4587680i32
+    let ver8 = W14McEnv002f1be8 {}
+    ver8.reply4 = 522i32
+    ver8.reply8 = 525i32
+    assert sce_mc_init_002f1be8(mut ver8) == -121i32
+    assert ver8.sem_timer == -1i32 && ver8.log_msgs[0] == 4587720i32
+}
+
+test "FUN_001595b8 track pair vectors reserve push and zeroing" {
+    let o = W14Obj001595b8 {}
+    o.self_id = 222i32
+    o.next_id = 1000i32
+    o.count1 = 3i32
+    o.count2 = 2i32
+    o.vec1.vals[0] = 999i32
+    o.vec1.count = 5u32
+    o.vec1.capacity = 5u32
+    assert track_pair_init_001595b8(mut o, 11i32, 22i32) == 222i32
+    assert o.base_inited == true && o.base_arg2 == 11i32 && o.base_arg3 == 22i32
+    assert o.vec1.count == 3u32 && o.vec1.capacity == 3u32
+    assert o.vec1.vals[0] == 1000i32 && o.vec1.vals[1] == 1001i32 && o.vec1.vals[2] == 1002i32
+    assert o.vec2.count == 2u32 && o.vec2.capacity == 2u32
+    assert o.vec2.vals[0] == 1003i32 && o.vec2.vals[1] == 1004i32
+    assert o.elems1_count == 3u32 && o.elems1[2].id == 1002i32 && o.elems1[2].owner == 222i32
+    assert o.elems2_count == 2u32 && o.elems2[0].owner == 222i32
+    let empty = W14Obj001595b8 {}
+    empty.self_id = 7i32
+    empty.count1 = 0i32
+    empty.count2 = -3i32
+    assert track_pair_init_001595b8(mut empty, 1i32, 2i32) == 7i32
+    assert empty.vec1.count == 0u32 && empty.vec1.capacity == 0u32
+    assert empty.vec2.count == 0u32 && empty.elems1_count == 0u32 && empty.elems2_count == 0u32
+    let v = W14IdVec001595b8 {}
+    assert w14_push_vec_001595b8(mut v, 42i32) == true
+    assert v.capacity == 1u32 && v.vals[0] == 42i32 && v.count == 1u32
+}
+
+test "FUN_00153a10 children refresh average push grow and attach swap" {
+    let band = W14Band00153a10 {}
+    band.self_id = 55i32
+    band.child_capacity = 2u32
+    let recs: [W14Rec00153a10; 16] = [W14Rec00153a10 {}; 16]
+    recs[0] = W14Rec00153a10 { track_obj: 100i32, prop_value: 2.0, lookup_arg: 10i32, seed_word: 1000i32, old_child: 0i32, parent_addr: 9000i32 }
+    recs[1] = W14Rec00153a10 { track_obj: 101i32, prop_value: 4.0, lookup_arg: 11i32, seed_word: 1001i32, old_child: 4999i32, parent_addr: 9001i32 }
+    recs[2] = W14Rec00153a10 { track_obj: 102i32, prop_value: 6.0, lookup_arg: 12i32, seed_word: 1002i32, old_child: 5002i32, parent_addr: 9002i32 }
+    track_children_refresh_00153a10(mut band, mut recs, 3u32)
+    assert band.prop_sum == 12.0 && band.avg_value == 4.0
+    assert band.child_count == 3u32 && band.child_capacity == 4u32 && band.next_child_id == 5003i32
+    assert band.children[0] == 5000i32 && band.children[1] == 5001i32 && band.children[2] == 5002i32
+    assert band.attached_count == 2u32 && band.attached_children[0] == 5000i32 && band.attached_children[1] == 5001i32
+    assert band.detached_count == 1u32 && band.detached_children[0] == 4999i32 && band.detach_parent == 9001i32
+    assert band.attach_parent == 9001i32
+    assert recs[0].old_child == 5000i32 && recs[1].old_child == 5001i32 && recs[2].old_child == 5002i32
+    let band0 = W14Band00153a10 {}
+    let recs0: [W14Rec00153a10; 16] = [W14Rec00153a10 {}; 16]
+    track_children_refresh_00153a10(mut band0, mut recs0, 0u32)
+    assert band0.avg_value == 0.0 && band0.child_count == 0u32 && band0.attached_count == 0u32 && band0.detached_count == 0u32
+}
+
+test "FUN_00142880 entry limits walk steps min-set and deny gate" {
+    let o = W14Notify00142880 {}
+    o.entry_count = 4u32
+    o.entries[0].words[0] = 100i32
+    o.entries[1].words[0] = 200i32
+    o.entries[2].words[0] = 300i32
+    o.entries[3].words[0] = 400i32
+    o.find_table[0] = 100i32
+    o.find_table[1] = 200i32
+    o.find_table[2] = 300i32
+    o.find_table[3] = 400i32
+    o.find_count = 4u32
+    o.requests[0] = W14Req00142880 { first: 1i32, key: 200i32 }
+    o.request_count = 1u32
+    o.has_fallback_obj = true
+    o.lookup_ids[0] = 100i32
+    o.lookup_cat[0] = 10i32
+    o.lookup_sub[0] = 0i32
+    o.lookup_ids[1] = 200i32
+    o.lookup_cat[1] = 20i32
+    o.lookup_sub[1] = 1i32
+    o.lookup_ids[2] = 300i32
+    o.lookup_cat[2] = 20i32
+    o.lookup_sub[2] = 0i32
+    o.lookup_ids[3] = 400i32
+    o.lookup_cat[3] = 30i32
+    o.lookup_sub[3] = 0i32
+    o.lookup_count = 4u32
+    o.default_cat = 999i32
+    o.cats[0] = W14CatChild00142880 { cat: 10i32, vals: [10i32, 100i32, 200i32, 0i32, 0i32, 0i32, 0i32, 0i32], count: 3u32 }
+    o.cats[1] = W14CatChild00142880 { cat: 20i32, vals: [20i32, 300i32, 400i32, 0i32, 0i32, 0i32, 0i32, 0i32], count: 3u32 }
+    o.cats[2] = W14CatChild00142880 { cat: 30i32, vals: [30i32, 400i32, 100i32, 0i32, 0i32, 0i32, 0i32, 0i32], count: 3u32 }
+    o.cat_count = 3u32
+    assert w14_child_of_00142880(o, 20i32, 99i32) == 400i32
+    assert w14_child_of_00142880(o, 777i32, 0i32) == 999i32
+    entry_limit_refresh_00142880(mut o)
+    assert o.entries[0].words[4] == 5i32
+    assert o.entries[1].words[4] == 0i32
+    assert o.entries[2].words[4] == 1i32
+    assert o.entries[3].words[4] == 3i32
+    let denied = W14Notify00142880 {}
+    denied.entry_count = 1u32
+    denied.entries[0].words[0] = 100i32
+    denied.find_table[0] = 100i32
+    denied.find_count = 1u32
+    denied.requests[0] = W14Req00142880 { first: 1i32, key: 100i32 }
+    denied.request_count = 1u32
+    denied.has_deny = true
+    denied.deny_table[0] = 100i32
+    denied.deny_count = 1u32
+    denied.has_fallback_obj = true
+    entry_limit_refresh_00142880(mut denied)
+    assert denied.entries[0].words[4] == 1000i32
+    let missing = W14Notify00142880 {}
+    missing.entry_count = 1u32
+    missing.entries[0].words[0] = 100i32
+    missing.requests[0] = W14Req00142880 { first: 1i32, key: 555i32 }
+    missing.request_count = 1u32
+    missing.has_fallback_obj = true
+    entry_limit_refresh_00142880(mut missing)
+    assert missing.entries[0].words[4] == 1000i32
+    // Without the +0x58 object the gate falls back to the global allow
+    // table (FUN_0012d490): id 100 present there is allowed, 555 is not.
+    missing.has_fallback_obj = false
+    missing.global_allow[0] = 100i32
+    missing.global_allow_count = 1u32
+    assert w14_allow_00142880(missing, 100i32) == true && w14_allow_00142880(missing, 555i32) == false
+}

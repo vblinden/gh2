@@ -1,0 +1,652 @@
+namespace gh.ui_band
+
+// Character/outfit/skin select (hub HERO, career.dtb sel_character_new /
+// char panels) and guitar select (hub GUITAR, cm_guitar). Browsing is
+// panel-based: 0 character roster (ui.dtb CHARACTERS + store characters),
+// 1 outfit (the character's free default outfit, then its store outfit
+// when one exists), 2 skin (photo_<stem><skin 0..3>). Only owned
+// characters/outfits can be applied; locked entries show the store hint
+// and reject with the error cue. Applying writes the career selection
+// (char_id/outfit_stem_idx/skin_idx) which drives the hub photo, the
+// results/sponsorship art and the fretboard surface (surface follows
+// the selected outfit; practice keeps the rosewood override).
+//
+// Guitar select lists the stock Les Paul plus every owned store/reward
+// guitar; LEFT/RIGHT cycles the owned finish (store skin) selection.
+// Art: character photos (gh.visuals, photo_* BMPs) for the hero panels;
+// baked face-on renders of the char/og/guitars models (zgtr_* milo_art
+// thumbnails from tools/build_milo_art.py, tools/milo_scene) for guitars.
+
+pub const PANEL_CHAR: u8 = 0u8
+pub const PANEL_OUTFIT: u8 = 1u8
+pub const PANEL_SKIN: u8 = 2u8
+
+pub const MSG_NONE: u8 = 0u8
+pub const MSG_EQUIPPED: u8 = 1u8
+pub const MSG_LOCKED: u8 = 2u8
+
+// ---- pure outfit/guitar option tables ---------------------------------------
+
+/// Second outfit stem for a character (its store outfit), or -1 when the
+/// character has a single outfit (classic/funk/grim).
+pub fn char_second_stem(char_id: u32) -> i32 {
+    if char_id >= gh.career_state.CHAR_COUNT { return -1i32 }
+    let dflt = gh.career_state.CHAR_DEFAULT_STEM[char_id.to_u64()].to_u32()
+    let j = 0u32
+    while j < 8u32 {
+        let stem = gh.career_state.STORE_OUTFIT_STEM[j.to_u64()].to_u32()
+        if stem != dflt && gh.career_state.char_for_stem(stem) == char_id { return stem.to_i32() }
+        j += 1u32
+    }
+    -1i32
+}
+
+/// Outfit options for a character: 0 = free default stem, 1 = store stem.
+pub fn outfit_option_count(char_id: u32) -> u32 {
+    if char_second_stem(char_id) >= 0i32 { 2u32 } else { 1u32 }
+}
+
+pub fn outfit_option_stem(char_id: u32, i: u32) -> u32 {
+    if char_id >= gh.career_state.CHAR_COUNT { return gh.career_state.DEFAULT_STEM_IDX }
+    if i == 0u32 { return gh.career_state.CHAR_DEFAULT_STEM[char_id.to_u64()].to_u32() }
+    let s = char_second_stem(char_id)
+    if s < 0i32 { gh.career_state.CHAR_DEFAULT_STEM[char_id.to_u64()].to_u32() } else { s.to_u32() }
+}
+
+/// Guitar select options: 0 = stock Les Paul (255), then owned guitars.
+pub fn guitar_option_count(c: gh.career_state.CareerState) -> u32 {
+    let n = 1u32
+    let i = 0u32
+    while i < gh.career_state.CAT_GUITAR_COUNT {
+        if gh.career_state.is_owned(c, gh.career_state.CAT_GUITAR, i) { n += 1u32 }
+        i += 1u32
+    }
+    n
+}
+
+/// Option `i` as a store guitar index, or 255 for the stock guitar.
+pub fn guitar_option_at(c: gh.career_state.CareerState, i: u32) -> i32 {
+    if i == 0u32 { return 255i32 }
+    let n = 0u32
+    let k = 0u32
+    while k < gh.career_state.CAT_GUITAR_COUNT {
+        if gh.career_state.is_owned(c, gh.career_state.CAT_GUITAR, k) {
+            n += 1u32
+            if n == i { return k.to_i32() }
+        }
+        k += 1u32
+    }
+    -1i32
+}
+
+pub fn guitar_focus_for_selected(c: gh.career_state.CareerState) -> u32 {
+    if c.selected_guitar == 255u8 { return 0u32 }
+    let i = 1u32
+    let count = guitar_option_count(c)
+    while i < count {
+        if guitar_option_at(c, i) == c.selected_guitar.to_i32() { return i }
+        i += 1u32
+    }
+    0u32
+}
+
+/// Finish (skin) options: 0 = stock finish (255), then owned skins.
+pub fn skin_option_count(c: gh.career_state.CareerState) -> u32 {
+    let n = 1u32
+    let i = 0u32
+    while i < gh.career_state.CAT_SKIN_COUNT {
+        if gh.career_state.is_owned(c, gh.career_state.CAT_SKIN, i) { n += 1u32 }
+        i += 1u32
+    }
+    n
+}
+
+pub fn skin_option_at(c: gh.career_state.CareerState, i: u32) -> i32 {
+    if i == 0u32 { return 255i32 }
+    let n = 0u32
+    let k = 0u32
+    while k < gh.career_state.CAT_SKIN_COUNT {
+        if gh.career_state.is_owned(c, gh.career_state.CAT_SKIN, k) {
+            n += 1u32
+            if n == i { return k.to_i32() }
+        }
+        k += 1u32
+    }
+    -1i32
+}
+
+pub fn skin_focus_for_selected(c: gh.career_state.CareerState) -> u32 {
+    if c.selected_skin == 255u8 { return 0u32 }
+    let i = 1u32
+    let count = skin_option_count(c)
+    while i < count {
+        if skin_option_at(c, i) == c.selected_skin.to_i32() { return i }
+        i += 1u32
+    }
+    0u32
+}
+
+pub fn skin_label(skin: u32) -> str {
+    "SKIN ${skin % 4u32 + 1u32}"
+}
+
+// ---- screen entry ------------------------------------------------------------
+
+pub fn enter_band(mut g: gh.Game) {
+    g.band_focus = g.career.char_id
+    g.band_panel = PANEL_CHAR
+    g.band_msg = MSG_NONE
+    g.band_outfit_focus = 0u8
+    g.band_skin_focus = g.career.skin_idx
+    g.menu_screen = gh.ui_flow.SCREEN_BAND
+}
+
+pub fn enter_guitar(mut g: gh.Game) {
+    g.guitar_focus = guitar_focus_for_selected(g.career).to_u8()
+    g.band_msg = MSG_NONE
+    g.menu_screen = gh.ui_flow.SCREEN_GUITAR
+}
+
+fn back_to_hub(mut g: gh.Game, focus: u8) {
+    g.menu_focus = focus
+    g.menu_screen = gh.ui_flow.SCREEN_HUB
+}
+
+/// Apply the browsed band combo to the career (owned entries only).
+fn apply_band(mut g: gh.Game) {
+    let char_id = g.band_focus.to_u32()
+    let stem = outfit_option_stem(char_id, g.band_outfit_focus.to_u32())
+    if gh.career_state.char_owned(g.career, char_id) && gh.career_state.outfit_owned(g.career, stem) {
+        g.career.char_id = char_id.to_u8()
+        g.career.outfit_stem_idx = stem.to_u8()
+        g.career.skin_idx = (g.band_skin_focus.to_u32() % 4u32).to_u8()
+        let si = gh.career_state.CHAR_STORE_IDX[char_id.to_u64()]
+        g.career.selected_character = if si < 0i32 { 255u8 } else { si.to_u8() }
+        if char_second_stem(char_id) == stem.to_i32() {
+            let j = 0u32
+            while j < 8u32 {
+                if gh.career_state.STORE_OUTFIT_STEM[j.to_u64()].to_u32() == stem {
+                    g.career.selected_outfit = j.to_u8()
+                }
+                j += 1u32
+            }
+        } else {
+            g.career.selected_outfit = 255u8
+        }
+        gh.career_state.profile_remember(mut g.career)
+        gh.ui_progress.request_autosave(mut g)
+        g.band_msg = MSG_EQUIPPED
+        gh.ui_flow.sfx_confirm(mut g)
+    } else {
+        g.band_msg = MSG_LOCKED
+        gh.ui_flow.sfx_error(mut g)
+    }
+}
+
+fn browsed_stem(g: gh.Game) -> u32 {
+    if g.band_panel == PANEL_CHAR {
+        gh.career_state.CHAR_DEFAULT_STEM[g.band_focus.to_u64()].to_u32()
+    } else {
+        outfit_option_stem(g.band_focus.to_u32(), g.band_outfit_focus.to_u32())
+    }
+}
+
+fn browsed_skin(g: gh.Game) -> u32 {
+    if g.band_panel == PANEL_SKIN {
+        g.band_skin_focus.to_u32() % 4u32
+    } else if g.band_focus.to_u32() == g.career.char_id.to_u32() && browsed_stem(g) == g.career.outfit_stem_idx.to_u32() {
+        g.career.skin_idx.to_u32()
+    } else {
+        0u32
+    }
+}
+
+// ---- update: band select -------------------------------------------------------
+
+pub fn update_band(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    let panel = g.band_panel
+    if (input & gh.ui_flow.IN_CLICK) != 0u32 {
+        if panel == PANEL_CHAR {
+            let hit = portrait_at(mx, my)
+            if hit >= 0i32 {
+                g.band_focus = hit.to_u8()
+                g.band_outfit_focus = 0u8
+                g.band_panel = PANEL_OUTFIT
+                g.band_msg = MSG_NONE
+                gh.ui_flow.sfx_confirm(mut g)
+            }
+        } else if mx >= TEXT_X && mx <= 360 && my >= 140 {
+            // Rows start under the (possibly two-line) name.
+            // A two-line name pushes the rows down (see big_name).
+            let top = if wraps(gh.career_state.char_name(g.band_focus.to_u32()), 200) { 184 } else { 148 }
+            let row = if my >= top { ((my - top) / 32).to_u32() } else { 99u32 }
+            if panel == PANEL_OUTFIT && row < outfit_option_count(g.band_focus.to_u32()) {
+                g.band_outfit_focus = row.to_u8()
+                g.band_skin_focus = 0u8
+                g.band_panel = PANEL_SKIN
+                g.band_msg = MSG_NONE
+                gh.ui_flow.sfx_confirm(mut g)
+            } else if panel == PANEL_SKIN && row < 4u32 {
+                g.band_skin_focus = row.to_u8()
+                apply_band(mut g)
+            }
+        }
+        return
+    }
+    if panel == PANEL_CHAR {
+        let d = if gh.ui_flow.want_up(input) || (input & gh.ui_flow.IN_LEFT) != 0u32 {
+            -1i32
+        } else if gh.ui_flow.want_down(input) || (input & gh.ui_flow.IN_RIGHT) != 0u32 {
+            1i32
+        } else {
+            0i32
+        }
+        if d != 0i32 {
+            g.band_focus = gh.ui_flow.move_focus(g.band_focus.to_u32(), gh.career_state.CHAR_COUNT, d).to_u8()
+            g.band_msg = MSG_NONE
+            gh.ui_flow.sfx_move(mut g)
+            return
+        }
+        if gh.ui_flow.want_back(input) {
+            gh.ui_flow.sfx_back(mut g)
+            back_to_hub(mut g, 1u8)
+            return
+        }
+        if gh.ui_flow.want_continue(input) {
+            // Start outfit browsing at the character's default outfit.
+            g.band_outfit_focus = 0u8
+            g.band_panel = PANEL_OUTFIT
+            g.band_msg = MSG_NONE
+            gh.ui_flow.sfx_confirm(mut g)
+        }
+        return
+    }
+    if panel == PANEL_OUTFIT {
+        let count = outfit_option_count(g.band_focus.to_u32())
+        let d = if gh.ui_flow.want_up(input) || (input & gh.ui_flow.IN_LEFT) != 0u32 {
+            -1i32
+        } else if gh.ui_flow.want_down(input) || (input & gh.ui_flow.IN_RIGHT) != 0u32 {
+            1i32
+        } else {
+            0i32
+        }
+        if d != 0i32 {
+            g.band_outfit_focus = gh.ui_flow.move_focus(g.band_outfit_focus.to_u32(), count, d).to_u8()
+            g.band_msg = MSG_NONE
+            gh.ui_flow.sfx_move(mut g)
+            return
+        }
+        if gh.ui_flow.want_back(input) {
+            gh.ui_flow.sfx_back(mut g)
+            g.band_panel = PANEL_CHAR
+            return
+        }
+        if gh.ui_flow.want_continue(input) {
+            g.band_skin_focus = if g.band_focus == g.career.char_id { g.career.skin_idx } else { 0u8 }
+            g.band_panel = PANEL_SKIN
+            g.band_msg = MSG_NONE
+            gh.ui_flow.sfx_confirm(mut g)
+        }
+        return
+    }
+    // Skin panel.
+    let d = if gh.ui_flow.want_up(input) || (input & gh.ui_flow.IN_LEFT) != 0u32 {
+        -1i32
+    } else if gh.ui_flow.want_down(input) || (input & gh.ui_flow.IN_RIGHT) != 0u32 {
+        1i32
+    } else {
+        0i32
+    }
+    if d != 0i32 {
+        g.band_skin_focus = gh.ui_flow.move_focus(g.band_skin_focus.to_u32(), 4u32, d).to_u8()
+        g.band_msg = MSG_NONE
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if gh.ui_flow.want_back(input) {
+        gh.ui_flow.sfx_back(mut g)
+        g.band_panel = PANEL_OUTFIT
+        return
+    }
+    if gh.ui_flow.want_continue(input) {
+        apply_band(mut g)
+    }
+}
+
+// ---- update: guitar select -----------------------------------------------------
+
+pub fn update_guitar(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    let count = guitar_option_count(g.career)
+    if (input & gh.ui_flow.IN_CLICK) != 0u32 {
+        if mx >= TEXT_X && mx <= 500 && my >= LIST_Y {
+            let row = (my - LIST_Y) / LIST_STEP
+            if row >= 0i32 && row.to_u32() < count {
+                g.guitar_focus = row.to_u8()
+                g.band_msg = MSG_NONE
+                gh.ui_flow.sfx_move(mut g)
+            }
+        }
+        return
+    }
+    if gh.ui_flow.want_up(input) {
+        g.guitar_focus = gh.ui_flow.move_focus(g.guitar_focus.to_u32(), count, -1i32).to_u8()
+        g.band_msg = MSG_NONE
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if gh.ui_flow.want_down(input) {
+        g.guitar_focus = gh.ui_flow.move_focus(g.guitar_focus.to_u32(), count, 1i32).to_u8()
+        g.band_msg = MSG_NONE
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if (input & gh.ui_flow.IN_LEFT) != 0u32 || (input & gh.ui_flow.IN_RIGHT) != 0u32 {
+        let d = if (input & gh.ui_flow.IN_LEFT) != 0u32 { -1i32 } else { 1i32 }
+        let sc = skin_option_count(g.career)
+        let cur = skin_focus_for_selected(g.career)
+        let next = skin_option_at(g.career, gh.ui_flow.move_focus(cur, sc, d))
+        if next >= 0i32 {
+            g.career.selected_skin = next.to_u8()
+            gh.career_state.profile_remember(mut g.career)
+            gh.ui_progress.request_autosave(mut g)
+            gh.ui_flow.sfx_move(mut g)
+        }
+        return
+    }
+    if gh.ui_flow.want_back(input) {
+        gh.ui_flow.sfx_back(mut g)
+        back_to_hub(mut g, 2u8)
+        return
+    }
+    if gh.ui_flow.want_continue(input) {
+        let opt = guitar_option_at(g.career, g.guitar_focus.to_u32())
+        if opt >= 0i32 {
+            g.career.selected_guitar = opt.to_u8()
+            gh.career_state.profile_remember(mut g.career)
+            gh.ui_progress.request_autosave(mut g)
+            g.band_msg = MSG_EQUIPPED
+            gh.ui_flow.sfx_confirm(mut g)
+        }
+    }
+}
+
+// ---- drawing -------------------------------------------------------------------
+
+// Hero and guitar select follow sel_character.milo / sel_guitar.milo:
+// the dressing-room wall with the star door or the guitar case, and the
+// lettering down the left of the 4:3 picture.
+const TEXT_X: i32 = 166
+/// Portraits: two columns beside the door.
+const TILE_W: i32 = 52
+const TILE_H: i32 = 58
+const TILE_ROWS: u32 = 6u32
+/// Owned-guitar list rows.
+const LIST_Y: i32 = 160
+const LIST_STEP: i32 = 30
+
+fn tile_x(i: u32) -> i32 { 382 + (i / TILE_ROWS).to_i32() * 62 }
+
+fn tile_y(i: u32) -> i32 { 96 + (i % TILE_ROWS).to_i32() * 64 }
+
+/// The portrait under (mx, my), or -1.
+pub fn portrait_at(mx: i32, my: i32) -> i32 {
+    let i = 0u32
+    while i < gh.career_state.CHAR_COUNT {
+        if mx >= tile_x(i) && mx < tile_x(i) + TILE_W && my >= tile_y(i) && my < tile_y(i) + TILE_H { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+fn portrait_id(i: u32) -> str {
+    if i == 0u32 { return "xlocz_sel_character_char_punk_gw" }
+    if i == 1u32 { return "xlocz_sel_character_char_alterna_gw" }
+    if i == 2u32 { return "xlocz_sel_character_char_glam_gw" }
+    if i == 3u32 { return "xlocz_sel_character_char_goth_gw" }
+    if i == 4u32 { return "xlocz_sel_character_char_metal_gw" }
+    if i == 5u32 { return "xlocz_sel_character_char_rockabill_gw" }
+    if i == 6u32 { return "xlocz_sel_character_char_rock_gw" }
+    if i == 7u32 { return "xlocz_sel_character_char_deathmetal_gw" }
+    if i == 8u32 { return "xlocz_sel_character_char_classic_gw" }
+    if i == 9u32 { return "xlocz_sel_character_char_funk_gw" }
+    "xlocz_sel_character_char_grim_gw"
+}
+
+/// Blit the (u0..u1) columns of a texture into a rect, opaque.
+fn draw_columns(mut g: gh.Game, idx: u32, u0: u32, u1: u32, x: i32, y: i32, w: i32, h: i32) {
+    if idx >= gh.miloart.tex_count().to_u32() { return }
+    let th = gh.miloart.tex_height(idx)
+    let row = 0i32
+    while row < h {
+        let v = row.to_u32() * th / h.to_u32()
+        let col = 0i32
+        while col < w {
+            let u = u0 + col.to_u32() * (u1 - u0) / w.to_u32()
+            let c = gh.miloart.tex_rgba(g, idx, u, v)
+            gh.draw.fill_rect(mut g, x + col, y + row, 1, 1, 0xff000000u32 | c)
+            col += 1
+        }
+        row += 1
+    }
+}
+
+fn lettering(mut g: gh.Game, face: u32, text: str, x: i32, baseline: i32, size: i32, c: u32) {
+    gh.ui_mesh_text.draw_caps(mut g, face, text, x + 2, baseline + 2, size, size, gh.draw.rgb(10u32, 8u32, 8u32))
+    gh.ui_mesh_text.draw_caps(mut g, face, text, x, baseline, size, size, c)
+}
+
+fn first_space(name: str) -> u64 {
+    let i = 0u64
+    while i < name.len() {
+        if name.byte(i) == ' ' { return i }
+        i += 1u64
+    }
+    0u64
+}
+
+fn wraps(name: str, maxw: i32) -> bool {
+    first_space(name) > 0u64 && gh.ui_mesh_text.caps_width(gh.font_art.FACE_HELVETICA_BLACK, name, 34) > maxw
+}
+
+/// A name over one or two lines, split at its first space.
+fn big_name(mut g: gh.Game, name: str, x: i32, baseline: i32, maxw: i32) -> i32 {
+    let face = gh.font_art.FACE_HELVETICA_BLACK
+    let white = gh.draw.rgb(240u32, 236u32, 228u32)
+    let size = 34
+    let cut = first_space(name)
+    if wraps(name, maxw) {
+        lettering(mut g, face, name[0u64..cut], x, baseline, size, white)
+        lettering(mut g, face, name[cut + 1u64..name.len()], x, baseline + 36, size, white)
+        return baseline + 36
+    }
+    let w = gh.ui_mesh_text.caps_width(face, name, size)
+    lettering(mut g, face, name, x, baseline, if w > maxw { size * maxw / w } else { size }, white)
+    baseline
+}
+
+fn draw_msg(mut g: gh.Game, y: i32) {
+    let gold = gh.draw.rgb(255u32, 196u32, 72u32)
+    let red = gh.draw.rgb(230u32, 90u32, 90u32)
+    if g.band_msg == MSG_EQUIPPED {
+        gh.draw.draw_text_center(mut g, "EQUIPPED!", 480, y, 1u32, gold)
+    } else if g.band_msg == MSG_LOCKED {
+        gh.draw.draw_text_center(mut g, "LOCKED - BUY IT IN THE STORE", 480, y, 1u32, red)
+    }
+}
+
+pub fn draw_band(mut g: gh.Game, mx: i32, my: i32) {
+    let panel = g.band_panel
+    let art = gh.ui_flow.art_loaded(g)
+    gh.draw.fill_rect(mut g, 0, 0, 960, 540, gh.draw.rgb(8u32, 6u32, 4u32))
+    if art {
+        gh.miloart.draw_tex(mut g, gh.ui_flow.tex_idx("xlocz_sel_character_cs_wallhalf"), -20, 8, 680, 580, 255u32)
+        gh.miloart.draw_tex_tint(mut g, gh.ui_flow.tex_idx("xlocz_sel_character_cs_wallhalf"), 776, 8, 300, 580, 255u32, gh.draw.rgb(120u32, 120u32, 120u32))
+        // The star door is the right half of cs_door.
+        draw_columns(mut g, gh.ui_flow.tex_idx("xlocz_sel_character_cs_door"), 128u32, 256u32, 515, 76, 261, 448)
+    }
+    let white = gh.draw.rgb(240u32, 236u32, 228u32)
+    let grey = gh.draw.rgb(190u32, 184u32, 172u32)
+    let gold = gh.draw.rgb(255u32, 196u32, 72u32)
+    let title = if panel == PANEL_CHAR {
+        "select your hero"
+    } else if panel == PANEL_OUTFIT {
+        "select your outfit"
+    } else {
+        "select your skin"
+    }
+    gh.font_art.draw_face_px_xy(mut g, gh.font_art.FACE_ROCKLETTERS, title, TEXT_X, 66, 30, 30, grey)
+    let under = big_name(mut g, gh.career_state.char_name(g.band_focus.to_u32()), TEXT_X, 122, 200)
+    if panel == PANEL_CHAR {
+        let i = 0u32
+        while i < gh.career_state.CHAR_COUNT {
+            let owned = gh.career_state.char_owned(g.career, i)
+            if art {
+                let id = if owned { portrait_id(i) } else { "xlocz_sel_character_char_locked_gw" }
+                gh.miloart.draw_tex(mut g, gh.ui_flow.tex_idx(id), tile_x(i), tile_y(i), TILE_W, TILE_H, 255u32)
+                if g.band_focus.to_u32() == i {
+                    gh.miloart.draw_tex(mut g, gh.ui_flow.tex_idx("xlocz_sel_character_highlight1_gw"), tile_x(i) - 5, tile_y(i) - 5, TILE_W + 10, TILE_H + 10, 255u32)
+                }
+            } else {
+                gh.draw.draw_text(mut g, gh.career_state.char_name(i), 316, tile_y(i), 1u32, if g.band_focus.to_u32() == i { gold } else { white })
+            }
+            i += 1u32
+        }
+        let note = if g.career.char_id == g.band_focus {
+            "ON STAGE"
+        } else if !gh.career_state.char_owned(g.career, g.band_focus.to_u32()) {
+            "AT THE STORE"
+        } else {
+            ""
+        }
+        lettering(mut g, gh.font_art.FACE_HELVETICA_BLACK_CONDENSED, note, TEXT_X, under + 34, 20, grey)
+    } else {
+        // Outfit and skin choices, with the browsed photo on the door.
+        let stem = browsed_stem(g)
+        let pid = gh.career_state.combo_photo_id(stem, browsed_skin(g))
+        gh.visuals.draw_photo(mut g, gh.visuals.photo_index_or(pid, 52u32), 555, 170, 180, 180, 255u32)
+        let count = if panel == PANEL_OUTFIT { outfit_option_count(g.band_focus.to_u32()) } else { 4u32 }
+        let i = 0u32
+        while i < count {
+            let focused = if panel == PANEL_OUTFIT { g.band_outfit_focus.to_u32() == i } else { g.band_skin_focus.to_u32() == i }
+            let owned = panel != PANEL_OUTFIT || gh.career_state.outfit_owned(g.career, outfit_option_stem(g.band_focus.to_u32(), i))
+            let label = if panel == PANEL_SKIN { skin_label(i) } else if i == 0u32 { "OUTFIT 1" } else { "OUTFIT 2" }
+            let c = if focused { gold } else if owned { white } else { gh.draw.rgb(120u32, 112u32, 104u32) }
+            lettering(mut g, gh.font_art.FACE_HELVETICA_BLACK_CONDENSED, label, TEXT_X, under + 44 + i.to_i32() * 32, 26, c)
+            i += 1u32
+        }
+    }
+    draw_msg(mut g, 448)
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_FULL)
+}
+
+pub fn draw_guitar(mut g: gh.Game, mx: i32, my: i32) {
+    let art = gh.ui_flow.art_loaded(g)
+    let gold = gh.draw.rgb(255u32, 196u32, 72u32)
+    let white = gh.draw.rgb(240u32, 236u32, 228u32)
+    let grey = gh.draw.rgb(190u32, 184u32, 172u32)
+    let count = guitar_option_count(g.career)
+    let opt = guitar_option_at(g.career, g.guitar_focus.to_u32())
+    gh.draw.fill_rect(mut g, 0, 0, 960, 540, gh.draw.rgb(8u32, 6u32, 4u32))
+    if art {
+        gh.miloart.draw_tex(mut g, gh.ui_flow.tex_idx("xlocz_sel_guitar_gs_wall"), -20, 0, 720, 580, 255u32)
+        gh.miloart.draw_tex(mut g, gh.ui_flow.tex_idx("xlocz_sel_guitar_gs_wall2"), 650, 0, 430, 560, 255u32)
+    }
+    // The open case: black shell, pink plush lining.
+    gh.draw.fill_rect(mut g, 529, 32, 237, 484, gh.draw.rgb(20u32, 18u32, 20u32))
+    gh.draw.fill_rect(mut g, 548, 46, 156, 456, gh.draw.rgb(150u32, 34u32, 108u32))
+    gh.draw.fill_rect(mut g, 718, 46, 34, 456, gh.draw.rgb(120u32, 26u32, 88u32))
+    if art {
+        let tid = gh.ui_flow.tex_idx(gh.career_state.guitar_thumb_id(opt))
+        gh.miloart.draw_tex_rot(mut g, tid, 626, 272, 440, 275, 255u32, 0xffffffffu32, -1.5707963)
+    }
+    gh.font_art.draw_face_px_xy(mut g, gh.font_art.FACE_ROCKLETTERS, "select your guitar", TEXT_X, 66, 30, 30, grey)
+    let gname = if opt == 255i32 { "GIBSON LES PAUL" } else if opt >= 0i32 { gh.career_state.item_name(gh.career_state.CAT_GUITAR, opt.to_u32()) } else { "" }
+    let under = big_name(mut g, gname, TEXT_X, 122, 340)
+    // Owned guitars (stock first), scrolling with the focus.
+    let start = if g.guitar_focus.to_u32() >= 8u32 { g.guitar_focus.to_u32() - 7u32 } else { 0u32 }
+    let i = start
+    while i < count && i < start + 8u32 {
+        let oi = guitar_option_at(g.career, i)
+        let name = if oi == 255i32 { "STOCK LES PAUL" } else { gh.career_state.item_name(gh.career_state.CAT_GUITAR, oi.to_u32()) }
+        let c = if g.guitar_focus.to_u32() == i { gold } else { white }
+        let y = std.num.max(LIST_Y, under + 16) + (i - start).to_i32() * LIST_STEP
+        lettering(mut g, gh.font_art.FACE_HELVETICA_BLACK_CONDENSED, name, TEXT_X, y + 20, 22, c)
+        if g.career.selected_guitar.to_i32() == oi {
+            gh.draw.draw_text_right(mut g, "ON STAGE", 500, y + 6, 0u32, grey)
+        }
+        i += 1u32
+    }
+    // Finish line (LEFT/RIGHT cycles owned skins).
+    let sk = g.career.selected_skin
+    let skname = if sk == 255u8 { "STOCK FINISH" } else { gh.career_state.item_name(gh.career_state.CAT_SKIN, sk.to_u32()) }
+    lettering(mut g, gh.font_art.FACE_HELVETICA_BLACK_CONDENSED, "FINISH: ${skname}", TEXT_X, 448, 20, grey)
+    draw_msg(mut g, 100)
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_FULL)
+}
+
+test "ui_band outfit options per character" {
+    // Punk: default punk1 (13) then store punk2 (14).
+    assert outfit_option_count(0u32) == 2u32
+    assert outfit_option_stem(0u32, 0u32) == 13u32
+    assert outfit_option_stem(0u32, 1u32) == 14u32
+    // Goth: default goth2 (9) then store goth1 (8).
+    assert outfit_option_stem(3u32, 0u32) == 9u32
+    assert outfit_option_stem(3u32, 1u32) == 8u32
+    // Rock: default rock2 (16) then store rock1 (15).
+    assert outfit_option_stem(6u32, 0u32) == 16u32
+    assert outfit_option_stem(6u32, 1u32) == 15u32
+    // Single-outfit characters.
+    assert outfit_option_count(8u32) == 1u32
+    assert outfit_option_stem(8u32, 0u32) == 2u32
+    assert outfit_option_count(9u32) == 1u32
+    assert outfit_option_stem(9u32, 0u32) == 5u32
+    assert outfit_option_count(10u32) == 1u32
+    assert char_second_stem(10u32) == -1i32
+    assert char_second_stem(5u32) == 18i32
+    assert skin_label(0u32) == "SKIN 1"
+    assert skin_label(3u32) == "SKIN 4"
+    assert skin_label(7u32) == "SKIN 4"
+}
+
+test "ui_band guitar and skin options follow ownership" {
+    let c = gh.career_state.career_defaults()
+    assert guitar_option_count(c) == 1u32
+    assert guitar_option_at(c, 0u32) == 255i32
+    assert guitar_focus_for_selected(c) == 0u32
+    assert skin_option_count(c) == 1u32
+    c.owned[gh.career_state.item_global(gh.career_state.CAT_GUITAR, 3u32).to_u64()] = 1u8
+    c.owned[gh.career_state.item_global(gh.career_state.CAT_GUITAR, 0u32).to_u64()] = 1u8
+    c.owned[gh.career_state.item_global(gh.career_state.CAT_SKIN, 2u32).to_u64()] = 1u8
+    // Options keep catalog order after the stock entry.
+    assert guitar_option_count(c) == 3u32
+    assert guitar_option_at(c, 1u32) == 0i32
+    assert guitar_option_at(c, 2u32) == 3i32
+    assert guitar_option_at(c, 3u32) == -1i32
+    c.selected_guitar = 3u8
+    c.selected_skin = 2u8
+    assert guitar_focus_for_selected(c) == 2u32
+    assert skin_option_count(c) == 2u32
+    assert skin_option_at(c, 1u32) == 2i32
+    assert skin_focus_for_selected(c) == 1u32
+}
+
+test "ui_band guitar thumbnails resolve for every guitar and skin" {
+    // Baked zgtr_* renders (char/og/guitars milos, tools/build_milo_art.py).
+    assert gh.career_state.guitar_thumb_id(255i32) == "zgtr_stock"
+    assert gh.career_state.guitar_thumb_id(-1i32) == "zgtr_stock"
+    assert gh.career_state.guitar_thumb_id(0i32) == "zgtr_guitar0"
+    assert gh.career_state.guitar_thumb_id(23i32) == "zgtr_guitar23"
+    assert gh.career_state.skin_thumb_id(0u32) == "zgtr_skin0"
+    assert gh.career_state.skin_thumb_id(26u32) == "zgtr_skin26"
+    let i = 0u32
+    while i < 24u32 {
+        assert gh.miloart.tex_index(gh.career_state.guitar_thumb_id(i.to_i32())) >= 0i32
+        i += 1u32
+    }
+    let j = 0u32
+    while j < 27u32 {
+        assert gh.miloart.tex_index(gh.career_state.skin_thumb_id(j)) >= 0i32
+        j += 1u32
+    }
+    assert gh.miloart.tex_index("zgtr_stock") >= 0i32
+}

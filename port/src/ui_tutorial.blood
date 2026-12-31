@@ -1,0 +1,2154 @@
+namespace gh.ui_tutorial
+
+// Original Training/Tutorials lesson gameplay (goal-tutorial), built
+// from the decoded scripts inventoried in docs/tutorial_lesson_map.md
+// (tools/build_tutorial_data.py): tutorials.dtb macros (WAIT_FOR_VO,
+// SHORT_VO_GAP 0.5s, LONG_VO_GAP 0.6s, SONG_DELAY_SEC, END_OF_SONG_PERCENT
+// 97, 60s trainer timeouts), the 14 tutorial_*.dtb lesson scripts and
+// their matcher/player callbacks, tutorial_vo.dtb keys and the 9
+// tutorial backing songs (charts appended at virtual indices 64..72).
+//
+// A lesson runs in phase 2 like a normal chart play, but on a
+// Blood-owned virtual clock (tut_clock_ms) that the hosts follow
+// (gh_stat 136..147): the clock is HELD at 0 while the intro VO lines
+// play (the original pauses beatmatch for the same VO-only sections),
+// held again for trainer segments (tuning / HOPO & pull-off finger
+// trainers run with beatmatch paused in the original too), and held
+// behind the done/timeout panels. When the clock runs, the existing
+// judge (strum/HOPO/sustain/star phrases in game.blood) grades the
+// chart and scan_counts() below converts note events into the
+// script's task counter, firing the script's feedback VO bank.
+//
+// Lesson sequence flow mirrors the scripts: INTRO (timed VO steps,
+// ENTER skips to the next line) -> ACTIVE chart task or TRAINER
+// (fret/strum sequences) -> DONE (done VO + banner) -> PANEL
+// (CONTINUE = next lesson in the group chain, BACK = training menu).
+// Running out of song (97% complete, per END_OF_SONG_PERCENT) or the
+// active notes with the target unmet -> RETRY panel (timeout VO).
+// ESC opens the tut_pause variant (RESUME / RESTART LESSON / QUIT).
+//
+// goal2-tutorialplus parity: tutorials_done group gating (tut_2/tut_3
+// thresholds from tutorial_meta; lockout opt-out bypasses), the exact
+// TutorialHopoTrain model (trainer_step: highest-fret sequences
+// [0,1,2]/[2,1,0] with the 1000ms window, FUN_0014dd48/FUN_0014e518),
+// callback-aligned grading (diff/held/hopo/wail), wail deploy at the
+// script's 0.01 rate, a 1-deep feedback VO queue, tut_script intro
+// highlights/demo frames, and lefty mirroring of the HUD/trainer.
+
+// ---- input bits (mirror gh.game / gh.ui_flow) ------------------------------
+const IN_FRET_MASK: u32 = 31u32
+const IN_FRET_EDGE_SHIFT: u32 = 8u32
+const IN_STRUM_EDGE: u32 = 8192u32
+const IN_ENTER: u32 = 16384u32
+const IN_ESC: u32 = 32768u32
+const IN_R_LOCAL: u32 = 2097152u32
+const IN_Q_LOCAL: u32 = 8388608u32
+const IN_BACKSPACE: u32 = 33554432u32
+const IN_CLICK: u32 = 67108864u32
+const IN_WHAMMY: u32 = 134217728u32
+
+// ---- kinds / phases ----------------------------------------------------------
+pub const KIND_TUNING: u32 = 0u32
+pub const KIND_NOTES: u32 = 1u32
+pub const KIND_DIFF_NOTES: u32 = 2u32
+pub const KIND_SUSTAINS: u32 = 3u32
+pub const KIND_CHORDS: u32 = 4u32
+pub const KIND_INTERFACE: u32 = 5u32
+pub const KIND_INTRO_ONLY: u32 = 6u32
+pub const KIND_STAR_PHRASE: u32 = 7u32
+pub const KIND_WHAMMY: u32 = 8u32
+pub const KIND_WAIL: u32 = 9u32
+pub const KIND_HOPO_TRAINER: u32 = 10u32
+pub const KIND_HOPO_REAL: u32 = 11u32
+pub const KIND_PULLOFF: u32 = 12u32
+
+pub const PHASE_INTRO: u32 = 0u32
+pub const PHASE_ACTIVE: u32 = 1u32
+pub const PHASE_TRAINER: u32 = 2u32
+pub const PHASE_DONE: u32 = 3u32
+pub const PHASE_PANEL: u32 = 4u32
+pub const PHASE_RETRY: u32 = 5u32
+
+pub const TRAINER_TIMEOUT_MS: u32 = 60000u32
+pub const GAP_SHORT_MS: u32 = 500u32
+pub const GAP_LONG_MS: u32 = 600u32
+pub const END_OF_SONG_PERCENT: u32 = 97u32
+
+// tut_flags latches
+const FLAG_PERFECT: u32 = 1u32
+const FLAG_SAME_NOTE_VO: u32 = 2u32
+const FLAG_RELEASED_VO: u32 = 4u32
+const FLAG_WHAMMY_HELD: u32 = 8u32
+const FLAG_KEEPMOVING_VO: u32 = 16u32
+const FLAG_NO_WHAMMY_VO: u32 = 32u32
+const FLAG_LETGO_VO: u32 = 64u32
+const FLAG_WAILED: u32 = 128u32
+const FLAG_WAIL_FIRST_VO: u32 = 256u32
+const FLAG_SEG2: u32 = 512u32 // pulloff real segment (after demo trainer)
+const FLAG_DONE2_PLAYED: u32 = 1024u32
+const FLAG_PHRASE_ACTIVE: u32 = 2048u32
+const FLAG_WH_HELD_PREV: u32 = 4096u32
+const FLAG_TRAINER_VALID: u32 = 8192u32 // hopo-train sequence in progress (FUN_0014e518 +0x6c)
+const FLAG_SEG2_INTRO_PENDING: u32 = 16384u32 // pulloff real intro begins when demo-done VO ends
+
+/// Flat lesson -> (group, idx) helpers (flat 0..5 basic, 6..9 star, 10..13 adv).
+pub fn group_of_flat(flat: u32) -> u32 {
+    if flat < 6u32 { return 0u32 }
+    if flat < 10u32 { return 1u32 }
+    2u32
+}
+
+pub fn idx_of_flat(flat: u32) -> u32 {
+    if flat < 6u32 { return flat }
+    if flat < 10u32 { return flat - 6u32 }
+    flat - 10u32
+}
+
+pub fn lesson_kind(flat: u32) -> u32 {
+    if flat == 0u32 { return KIND_TUNING }
+    if flat == 1u32 { return KIND_NOTES }
+    if flat == 2u32 { return KIND_DIFF_NOTES }
+    if flat == 3u32 { return KIND_SUSTAINS }
+    if flat == 4u32 { return KIND_CHORDS }
+    if flat == 5u32 { return KIND_INTERFACE }
+    if flat == 6u32 { return KIND_INTRO_ONLY }
+    if flat == 7u32 { return KIND_STAR_PHRASE }
+    if flat == 8u32 { return KIND_WHAMMY }
+    if flat == 9u32 { return KIND_WAIL }
+    if flat == 10u32 { return KIND_INTRO_ONLY }
+    if flat == 11u32 { return KIND_HOPO_TRAINER }
+    if flat == 12u32 { return KIND_HOPO_REAL }
+    KIND_PULLOFF
+}
+
+/// Backing-chart slot 0..8 (gh.tutorial_meta.TUT_BACKING_IDS) per flat lesson:
+/// 0 tutorial102, 1 tutorial103, 2 tutorial104, 3 tutorial105,
+/// 4 tutorial202, 5 tutorial203, 6 tutorial204, 7 tutorial205, 8 tutorial206.
+pub fn backing_slot(flat: u32) -> u32 {
+    if flat == 0u32 || flat == 1u32 { return 0u32 }
+    if flat == 2u32 { return 1u32 }
+    if flat == 3u32 { return 2u32 }
+    if flat == 4u32 || flat == 5u32 { return 3u32 }
+    if flat == 6u32 || flat == 7u32 { return 4u32 }
+    if flat == 8u32 { return 5u32 }
+    if flat == 9u32 { return 6u32 }
+    if flat == 10u32 || flat == 11u32 || flat == 12u32 { return 7u32 }
+    8u32
+}
+
+/// Script task target per flat lesson (GEMS_TO_HIT etc.; tuning is
+/// per-fret, whammy is the star-power ready level, star_phrase is one
+/// captured combo, pulloff starts at its 3-sequence demo target).
+pub fn lesson_target(flat: u32) -> u32 {
+    if flat == 0u32 { return 3u32 }
+    if flat == 1u32 { return 6u32 }
+    if flat == 2u32 { return 8u32 }
+    if flat == 3u32 { return 6u32 }
+    if flat == 4u32 { return 6u32 }
+    if flat == 7u32 { return 1u32 }
+    if flat == 8u32 { return 500u32 }
+    if flat == 9u32 { return 8u32 }
+    if flat == 11u32 { return 3u32 }
+    if flat == 12u32 { return 8u32 }
+    if flat == 13u32 { return 3u32 }
+    0u32
+}
+
+pub fn done_mask_has(mask: u32, flat: u32) -> bool {
+    if flat >= 14u32 { return false }
+    (mask & (1u32 << flat)) != 0u32
+}
+
+pub fn done_mask_add(mask: u32, flat: u32) -> u32 {
+    if flat >= 14u32 { return mask }
+    mask | (1u32 << flat)
+}
+
+pub fn lesson_done(g: gh.Game, flat: u32) -> bool {
+    done_mask_has(g.career.tut_done, flat)
+}
+
+pub fn mark_done(mut g: gh.Game, flat: u32) {
+    g.career.tut_done = done_mask_add(g.career.tut_done, flat)
+}
+
+// ---- group gating (tutorials.dtb tutorials_panel) -----------------------------
+// tut_2.btn is kDisabled until campaign.tutorials_done >= 1 and tut_3.btn
+// until >= 2 (TUT_GROUP2/3_DONE_MIN in tutorial_meta, extracted by
+// build_tutorial_data.py). The original counter increments as each group
+// wrapup finishes; the port derives it from the per-lesson done bitmask:
+// a group counts when every lesson in it is done. The career lockout
+// opt-out (lockout_off, GH2_UNLOCK_ALL / ?unlockall=1) also unlocks the
+// groups, matching the port's other hard-lockout fallbacks.
+
+/// All lessons of `group` (0: flats 0..5, 1: 6..9, 2: 10..13) done in mask.
+pub fn group_done_mask(mask: u32, group: u32) -> bool {
+    let first = if group == 0u32 { 0u32 } else if group == 1u32 { 6u32 } else { 10u32 }
+    let n = tut_group_lesson_count(group)
+    let i = 0u32
+    while i < n {
+        if !done_mask_has(mask, first + i) { return false }
+        i += 1u32
+    }
+    true
+}
+
+pub fn tut_group_lesson_count(group: u32) -> u32 {
+    if group == 0u32 { return 6u32 }
+    4u32
+}
+
+/// campaign.tutorials_done equivalent: completed groups, sequential
+/// (group 1 counts only once group 0 is complete, as in the original
+/// chain where a group can only be started after the previous one).
+pub fn tutorials_done_groups(mask: u32) -> u32 {
+    if !group_done_mask(mask, 0u32) { return 0u32 }
+    if !group_done_mask(mask, 1u32) { return 1u32 }
+    2u32
+}
+
+/// tutorials_panel button state for `group` under (mask, lockout_off).
+pub fn group_unlocked_mask(mask: u32, lockout_off: bool, group: u32) -> bool {
+    if group == 0u32 { return true }
+    if lockout_off { return true }
+    let done = tutorials_done_groups(mask)
+    if group == 1u32 { return done >= gh.tutorial_meta.TUT_GROUP2_DONE_MIN }
+    if group == 2u32 { return done >= gh.tutorial_meta.TUT_GROUP3_DONE_MIN }
+    false
+}
+
+pub fn group_unlocked(g: gh.Game, group: u32) -> bool {
+    group_unlocked_mask(g.career.tut_done, g.career.lockout_off != 0u8, group)
+}
+
+/// True when `flat` is the last lesson of its group (its script runs the
+/// group wrapup: tutorial_19 for basic, inline wrapups in 24/33).
+pub fn is_group_final(flat: u32) -> bool {
+    flat == 5u32 || flat == 9u32 || flat == 13u32
+}
+
+pub fn lesson_done_text(flat: u32) -> str {
+    if flat == 0u32 { return "GUITAR TUNING LESSON COMPLETE!" }
+    if flat == 1u32 { return "PLAYING NOTES LESSON COMPLETE!" }
+    if flat == 2u32 { return "DIFFERENT NOTES LESSON COMPLETE!" }
+    if flat == 3u32 { return "LONG NOTE LESSON COMPLETE!" }
+    if flat == 4u32 { return "CHORDS LESSON COMPLETE!" }
+    if flat == 5u32 { return "BASIC TUTORIAL COMPLETE!" }
+    if flat == 7u32 { return "STAR COMBO LESSON COMPLETE!" }
+    if flat == 8u32 { return "WHAMMY BAR LESSON COMPLETE!" }
+    if flat == 9u32 { return "STAR POWER TUTORIAL COMPLETE!" }
+    if flat == 11u32 { return "HAMMER-ON FINGERING LESSON COMPLETE!" }
+    if flat == 12u32 { return "HAMMER-ON LESSON COMPLETE!" }
+    if flat == 13u32 { return "PULL-OFF LESSON COMPLETE!" }
+    gh.ui_practice.tut_lesson_name(group_of_flat(flat), idx_of_flat(flat))
+}
+
+/// Intro VO key for (flat, step) in script order, "" past the end.
+/// Pulloff segment 2 (flag FLAG_SEG2) replays its real-intro line.
+pub fn intro_vo_key(flat: u32, step: u32, seg2: bool) -> str {
+    if seg2 {
+        if step == 0u32 { return "pulloff_real_intro" }
+        return ""
+    }
+    if flat == 0u32 {
+        // main_intro, intro_1..intro_5 (tutorial_11_tuning)
+        if step == 0u32 { return "main_intro" }
+        if step == 1u32 { return "intro_1" }
+        if step == 2u32 { return "intro_2" }
+        if step == 3u32 { return "intro_3" }
+        if step == 4u32 { return "intro_4" }
+        if step == 5u32 { return "intro_5" }
+        return ""
+    }
+    if flat == 1u32 {
+        if step == 0u32 { return "playing_notes_1" }
+        if step == 1u32 { return "playing_notes_2" }
+        return ""
+    }
+    if flat == 2u32 {
+        if step == 0u32 { return "diff_notes_1" }
+        return ""
+    }
+    if flat == 3u32 {
+        if step == 0u32 { return "held_notes_1" }
+        if step == 1u32 { return "held_notes_2" }
+        return ""
+    }
+    if flat == 4u32 {
+        if step == 0u32 { return "chords_1" }
+        if step == 1u32 { return "chords_2" }
+        return ""
+    }
+    if flat == 5u32 {
+        if step == 0u32 { return "interface_1" }
+        if step == 1u32 { return "interface_rock_meter" }
+        if step == 2u32 { return "interface_yellow" }
+        if step == 3u32 { return "interface_green" }
+        if step == 4u32 { return "interface_red" }
+        if step == 5u32 { return "interface_blink" }
+        if step == 6u32 { return "interface_sp_meter" }
+        if step == 7u32 { return "interface_score" }
+        return ""
+    }
+    if flat == 6u32 {
+        if step == 0u32 { return "star_intro_2" }
+        if step == 1u32 { return "star_intro_3" }
+        if step == 2u32 { return "star_intro_7" }
+        return ""
+    }
+    if flat == 7u32 {
+        if step == 0u32 { return "star_combos_1" }
+        if step == 1u32 { return "star_combos_2" }
+        return ""
+    }
+    if flat == 8u32 {
+        if step == 0u32 { return "whammy_1" }
+        if step == 1u32 { return "whammy_2" }
+        if step == 2u32 { return "whammy_3" }
+        if step == 3u32 { return "whammy_4" }
+        if step == 4u32 { return "whammy_5" }
+        return ""
+    }
+    if flat == 9u32 {
+        if step == 0u32 { return "wail_1" }
+        if step == 1u32 { return "wail_2" }
+        if step == 2u32 { return "wail_3" }
+        if step == 3u32 { return "wail_4" }
+        if step == 4u32 { return "wail_6" }
+        return ""
+    }
+    if flat == 10u32 {
+        if step == 0u32 { return "hammeron_intro_1" }
+        if step == 1u32 { return "string_basics_1" }
+        if step == 2u32 { return "string_basics_2" }
+        if step == 3u32 { return "string_basics_3" }
+        if step == 4u32 { return "string_basics_4" }
+        if step == 5u32 { return "string_basics_5" }
+        return ""
+    }
+    if flat == 11u32 {
+        if step == 0u32 { return "hammeron_intro_2" }
+        if step == 1u32 { return "hammeron_demo_1" }
+        if step == 2u32 { return "hammeron_demo_2" }
+        if step == 3u32 { return "hammeron_demo_3" }
+        if step == 4u32 { return "hammeron_invite" }
+        return ""
+    }
+    if flat == 12u32 {
+        if step == 0u32 { return "hammeron_real_intro" }
+        return ""
+    }
+    // flat 13 pulloff demo intro (tutorial_33 first half)
+    if step == 0u32 { return "pulloff_intro_1" }
+    if step == 1u32 { return "pulloff_intro_2" }
+    if step == 2u32 { return "pulloff_demo_1" }
+    if step == 3u32 { return "pulloff_demo_2" }
+    if step == 4u32 { return "pulloff_demo_3" }
+    if step == 5u32 { return "pulloff_demo_4" }
+    if step == 6u32 { return "pulloff_invite" }
+    ""
+}
+
+/// Extra minimum display time (ms) for an intro step beyond its VO
+/// duration + gap (the scripts' highlight sleeps, e.g. tutorial_12
+/// sleeps 5.5s+3.5s under playing_notes_1; tutorial_31 sleeps 2s per
+/// demo frame). 0 for most steps.
+pub fn intro_step_sleep_ms(flat: u32, step: u32) -> u32 {
+    if flat == 1u32 && step == 0u32 { return 9000u32 }
+    if flat == 8u32 && (step == 1u32 || step == 2u32) { return 4000u32 }
+    if flat == 11u32 && step >= 1u32 && step <= 3u32 { return 4000u32 }
+    if flat == 13u32 && (step == 2u32 || step == 5u32) { return 4000u32 }
+    if flat == 9u32 && step == 1u32 { return 4000u32 }
+    0u32
+}
+
+/// Rock-meter value the interface lesson tours at each step
+/// (player0.set_crowd_rating in tutorial_16: .88/.2/.01 then back to .5).
+pub fn interface_meter_for_step(step: u32) -> f32 {
+    if step == 3u32 { return 0.88 }
+    if step == 4u32 { return 0.2 }
+    if step == 5u32 { return 0.01 }
+    0.5
+}
+
+/// Done VO key (perfect variant where the script branches on it).
+pub fn done_vo_key(flat: u32, perfect: bool) -> str {
+    if flat == 0u32 { return "all_frets_tuned" }
+    if flat == 1u32 { return if perfect { "playing_notes_done_perfect" } else { "playing_notes_done" } }
+    if flat == 2u32 { return if perfect { "diff_notes_done_perfect" } else { "diff_notes_done" } }
+    if flat == 3u32 { return "held_notes_done" }
+    if flat == 4u32 { return "chords_6" }
+    if flat == 5u32 { return "wrapup1_1" }
+    if flat == 7u32 { return "star_combos_done" }
+    if flat == 8u32 { return "whammy_done" }
+    if flat == 9u32 { return "wail_done" }
+    if flat == 11u32 { return "hammeron_done" }
+    if flat == 12u32 { return "hammeron_real_done" }
+    if flat == 13u32 { return "pulloff_real_done" }
+    ""
+}
+
+/// Second done line (group wrapup VO queued after the done line).
+pub fn done_vo2_key(flat: u32) -> str {
+    if flat == 9u32 { return "wrapup1_2" }
+    if flat == 13u32 { return "wrapup1_3" }
+    ""
+}
+
+// ---- VO queue ------------------------------------------------------------------
+
+pub fn vo_busy(g: gh.Game) -> bool {
+    g.anim_ms < g.tut_vo_until_ms
+}
+
+/// Decoded duration (ms) of one VO key stream, 800ms pacing fallback
+/// for placeholder/missing/unknown keys (pure; used by play_vo).
+pub fn vo_key_dur_ms(key: str, offset: u32) -> u32 {
+    let ki = gh.audio_events.tutorial_vo_key_index(key)
+    if ki < 0i32 { return 800u32 }
+    let st = gh.audio_events.tutorial_vo_key_stream(ki.to_u32(), offset)
+    if st < 0i32 { return 800u32 }
+    let d = gh.tutorial_meta.vo_dur_ms(st.to_u32())
+    if d == 0u32 { 800u32 } else { d }
+}
+
+/// Stream count of a VO bank key (0 when unknown/empty).
+pub fn bank_stream_count(key: str) -> u32 {
+    let ki = gh.audio_events.tutorial_vo_key_index(key)
+    if ki < 0i32 { return 0u32 }
+    let start = sfx_meta.VO_STREAM_START[ki.to_u64()].to_u32()
+    let end = sfx_meta.VO_STREAM_START[(ki.to_u32() + 1u32).to_u64()].to_u32()
+    if end > start { end - start } else { 0u32 }
+}
+
+/// Rotating bank stream index for feedback counter `idx` (pure).
+pub fn bank_stream_for(key: str, idx: u32) -> i32 {
+    let n = bank_stream_count(key)
+    if n == 0u32 { return -1i32 }
+    let ki = gh.audio_events.tutorial_vo_key_index(key)
+    gh.audio_events.tutorial_vo_key_stream(ki.to_u32(), idx % n)
+}
+
+/// Play VO key index `ki` now (see play_vo).
+fn play_vo_idx(mut g: gh.Game, ki: i32, offset: u32, gap_ms: u32) {
+    let dur = 800u32
+    if ki >= 0i32 {
+        let st = gh.audio_events.tutorial_vo_key_stream(ki.to_u32(), offset)
+        if st >= 0i32 {
+            dur = gh.tutorial_meta.vo_dur_ms(st.to_u32())
+            if dur == 0u32 { dur = 800u32 }
+            let ev = gh.audio_events.tutorial_vo_event_id(st.to_u32())
+            gh.audio_events.trigger(mut g, gh.audio_events.SFX_TUTORIAL_STOP)
+            if ev != gh.audio_events.SFX_NONE { gh.audio_events.trigger(mut g, ev) }
+        }
+    }
+    g.tut_vo_until_ms = g.anim_ms + dur + gap_ms
+}
+
+/// Play one tutorial_vo.dtb key now (stopping any current VO line,
+/// like the original TutorialPanel::PlayVO), starting stream `offset`
+/// of multi-stream keys, and hold the VO queue for its decoded
+/// duration + `gap_ms` (WAIT_FOR_VO + SHORT/LONG_VO_GAP). Placeholder
+/// or missing streams still occupy the queue briefly so step
+/// sequencing keeps the script's pacing.
+pub fn play_vo(mut g: gh.Game, key: str, offset: u32, gap_ms: u32) {
+    play_vo_idx(mut g, gh.audio_events.tutorial_vo_key_index(key), offset, gap_ms)
+}
+
+// ---- feedback VO queue ---------------------------------------------------------
+// The original TutorialPanel::PlayVO (FUN_001407f0) drops a line asked
+// for while another is playing; rapid feedback (hit banks on dense
+// charts, wail warnings) was silently lost. The port queues ONE
+// feedback line (latest wins) behind the playing line and flushes it
+// in tick_tutorial the moment the voice frees, so step/done lines are
+// never talked over and feedback is not dropped. tut_pending_vo codes:
+// 0 none, 1..4 feedback banks, 100+key_idx one-shot keys.
+
+pub const VO_PENDING_NONE: u32 = 0u32
+pub const VO_PENDING_BANK_HIT: u32 = 1u32
+pub const VO_PENDING_BANK_GREAT: u32 = 2u32
+pub const VO_PENDING_BANK_NEAR: u32 = 3u32
+pub const VO_PENDING_BANK_TUNING: u32 = 4u32
+pub const VO_PENDING_ONESHOT_BASE: u32 = 100u32
+
+/// Pending-queue code for a feedback bank key (0 when not a bank).
+pub fn pending_bank_code(key: str) -> u32 {
+    if key == "hit_vo" { return VO_PENDING_BANK_HIT }
+    if key == "great_hit_vo" { return VO_PENDING_BANK_GREAT }
+    if key == "near_miss_vo" { return VO_PENDING_BANK_NEAR }
+    if key == "tuning_hit_vo" { return VO_PENDING_BANK_TUNING }
+    VO_PENDING_NONE
+}
+
+/// Bank key for a pending bank code ("" for non-bank codes).
+pub fn pending_bank_key(code: u32) -> str {
+    if code == VO_PENDING_BANK_HIT { return "hit_vo" }
+    if code == VO_PENDING_BANK_GREAT { return "great_hit_vo" }
+    if code == VO_PENDING_BANK_NEAR { return "near_miss_vo" }
+    if code == VO_PENDING_BANK_TUNING { return "tuning_hit_vo" }
+    ""
+}
+
+/// Pending-queue code for a one-shot VO key (0 when unknown).
+pub fn pending_oneshot_code(key: str) -> u32 {
+    let ki = gh.audio_events.tutorial_vo_key_index(key)
+    if ki < 0i32 { return VO_PENDING_NONE }
+    VO_PENDING_ONESHOT_BASE + ki.to_u32()
+}
+
+pub fn vo_pending_is_bank(code: u32) -> bool {
+    code >= VO_PENDING_BANK_HIT && code <= VO_PENDING_BANK_TUNING
+}
+
+/// Play the next stream of a feedback bank now (rotation advances only
+/// on an actual play, so a queued bank still gets its next stream).
+fn play_bank_now(mut g: gh.Game, key: str) {
+    if bank_stream_count(key) == 0u32 { return }
+    let off = g.tut_feedback_idx % bank_stream_count(key)
+    g.tut_feedback_idx += 1u32
+    play_vo(mut g, key, off, 300u32)
+}
+
+/// Play the next stream of a feedback bank (hit_vo/great_hit_vo/
+/// near_miss_vo/tuning_hit_vo); queued (latest wins) while a line is
+/// already playing instead of being dropped.
+pub fn play_bank(mut g: gh.Game, key: str) {
+    let code = pending_bank_code(key)
+    if code == VO_PENDING_NONE { return }
+    if vo_busy(g) {
+        g.tut_pending_vo = code
+        return
+    }
+    play_bank_now(mut g, key)
+}
+
+/// Play a one-shot feedback line (same-note/released/encouragement/
+/// whammy/wail warnings, swing lines); queued while busy like play_bank.
+pub fn play_feedback_vo(mut g: gh.Game, key: str) {
+    let ki = gh.audio_events.tutorial_vo_key_index(key)
+    if ki < 0i32 { return }
+    if vo_busy(g) {
+        g.tut_pending_vo = VO_PENDING_ONESHOT_BASE + ki.to_u32()
+        return
+    }
+    play_vo(mut g, key, 0u32, GAP_SHORT_MS)
+}
+
+/// Play the queued feedback line once the voice is free.
+pub fn flush_pending_vo(mut g: gh.Game) {
+    if g.tut_pending_vo == VO_PENDING_NONE || vo_busy(g) { return }
+    let code = g.tut_pending_vo
+    g.tut_pending_vo = VO_PENDING_NONE
+    if vo_pending_is_bank(code) {
+        play_bank_now(mut g, pending_bank_key(code))
+    } else if code >= VO_PENDING_ONESHOT_BASE {
+        play_vo_idx(mut g, (code - VO_PENDING_ONESHOT_BASE).to_i32(), 0u32, GAP_SHORT_MS)
+    }
+}
+
+// ---- trainer sequences (pure; fret_trainer in the original) ------------------
+
+/// Exact TutorialHopoTrain model (FUN_0014dd48 sequence setup,
+/// FUN_0014e518 update, FUN_0014e448 fret processing): the expected
+/// lane sequence is [0,1,2] for kHammerOnTutorial and [2,1,0] for
+/// kPullOffTutorial; the trainer tracks the HIGHEST held fret. A strum
+/// edge (re)starts a sequence by processing the current highest fret;
+/// afterwards only highest-fret increases (hammer-on) or decreases
+/// (pull-off) are processed, each must match the next expected lane,
+/// and the sequence must complete within 1000ms of its strum. A wrong
+/// lane (or, for pull-off, any highest increase) invalidates the
+/// sequence until the next strum. Three completed sequences end the
+/// trainer (the scripts' HOPOS_TO_HIT/DEMOS_TO_HIT = 3).
+pub const TRAINER_MODE_HAMMER: u32 = 0u32
+pub const TRAINER_MODE_PULLOFF: u32 = 1u32
+pub const TRAINER_SEQ_MS: u32 = 1000u32
+
+/// Expected lane at sequence position `idx` (0-based lanes 0..4).
+pub fn trainer_expected_lane(mode: u32, idx: u32) -> i32 {
+    if mode == TRAINER_MODE_PULLOFF {
+        if idx == 0u32 { return 2i32 }
+        if idx == 1u32 { return 1i32 }
+        return 0i32
+    }
+    if idx == 0u32 { return 0i32 }
+    if idx == 1u32 { return 1i32 }
+    2i32
+}
+
+/// Highest held lane in a fret mask, or -1 when nothing is held
+/// (FUN_0014e518's last-set-bit scan over the held array).
+pub fn highest_lane(held: u32) -> i32 {
+    let lane = -1i32
+    let i = 0u32
+    while i < 5u32 {
+        if (held & (1u32 << i)) != 0u32 { lane = i.to_i32() }
+        i += 1u32
+    }
+    lane
+}
+
+/// One trainer frame. `prev_highest` is the last lane the trainer
+/// processed (+0x70, set only by FUN_0014e448 — it persists across
+/// frames where nothing is held, so releasing every fret between
+/// steps does not lose the sequence), `highest` is the highest lane
+/// held this frame, `elapsed_ms` is time since the starting strum.
+/// Returns (next_idx, next_valid, completed, processed_lane):
+/// processed_lane is the fret just reported via fret_played, or -1.
+pub fn trainer_step(mode: u32, idx: u32, valid: bool, prev_highest: i32, highest: i32, strum_edge: bool, elapsed_ms: u32) -> (u32, bool, bool, i32) {
+    if strum_edge {
+        if highest < 0i32 { return (0u32, false, false, -1i32) }
+        if highest == trainer_expected_lane(mode, 0u32) { return (1u32, true, false, highest) }
+        return (0u32, false, false, highest)
+    }
+    if !valid { return (idx, false, false, -1i32) }
+    if elapsed_ms > TRAINER_SEQ_MS { return (idx, false, false, -1i32) }
+    if highest < 0i32 || prev_highest < 0i32 || highest == prev_highest {
+        return (idx, true, false, -1i32)
+    }
+    if mode == TRAINER_MODE_PULLOFF {
+        if highest > prev_highest { return (idx, false, false, -1i32) }
+    } else if highest < prev_highest {
+        return (idx, true, false, -1i32)
+    }
+    if highest == trainer_expected_lane(mode, idx) {
+        let nidx = idx + 1u32
+        if nidx >= 3u32 { return (0u32, false, true, highest) }
+        return (nidx, true, false, highest)
+    }
+    (idx, false, false, highest)
+}
+
+/// Real-chart HOPO grading (tutorial_32/33 hopo_callback): only a
+/// hammer-on/pull-off hit counts — a hopoable note hit by strumming
+/// fires the swing line instead and does not advance the task.
+pub fn hopo_hit_counts(hopoable: bool, strummed: bool) -> bool {
+    hopoable && !strummed
+}
+
+/// swingAtHopo feedback gate (tut_33/tut_35 swingAtHopo_callback):
+/// a strum while a hopoable note is still pending inside the ±100ms
+/// watcher slop window.
+pub fn swing_vo_allowed(hopoable: bool, err_ms: u32, still_pending: bool) -> bool {
+    hopoable && still_pending && err_ms <= 100u32
+}
+
+/// tutorial_13 gem_miss_callback outcome: near-miss VO only when the
+/// attempted lane is the note's lane with timing_error < 500ms, and
+/// the same-note feedback tracks consecutive correct-lane misses
+/// (slot_rep_count >= 4, latched once). Returns (near_miss,
+/// same_note_vo, new_last_lane, new_rep, new_feedback_played).
+pub fn diff_miss_outcome(attempted: i32, note_lane: u32, timing_err_ms: u32, last_lane: i32, rep: u32, feedback_played: bool) -> (bool, bool, i32, u32, bool) {
+    if attempted < 0i32 || attempted.to_u32() != note_lane {
+        return (false, false, last_lane, rep, feedback_played)
+    }
+    let near = timing_err_ms < 500u32
+    if attempted == last_lane {
+        let nrep = rep + 1u32
+        let same = nrep >= 4u32 && !feedback_played
+        return (near, same, last_lane, nrep, feedback_played || same)
+    }
+    (near, false, attempted, 1u32, feedback_played)
+}
+
+/// Tuning trainer: every fret played at least `per_lane` times.
+pub fn tuning_all_tuned(counts: [u32; 5], per_lane: u32) -> bool {
+    let i = 0u64
+    while i < 5u64 {
+        if counts[i] < per_lane { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// lesson_running timeout backstop: percent_complete >= 97%.
+pub fn timeout_reached(play_ms: u32, song_len_ms: u32) -> bool {
+    if song_len_ms == 0u32 { return false }
+    play_ms * 100u32 >= END_OF_SONG_PERCENT * song_len_ms
+}
+
+// ---- clock / chart window ------------------------------------------------------
+
+/// True while the virtual lesson clock is held (intro VO, trainer,
+/// done/retry panels): hosts stop/seek the backing stems to match.
+pub fn phase_clock_held(phase: u32, kind: u32) -> bool {
+    if phase == PHASE_INTRO || phase == PHASE_DONE || phase == PHASE_PANEL || phase == PHASE_RETRY || phase == PHASE_TRAINER { return true }
+    if kind == KIND_INTERFACE || kind == KIND_INTRO_ONLY { return true }
+    false
+}
+
+pub fn clock_held(g: gh.Game) -> bool {
+    if g.tut_active == 0u8 { return false }
+    phase_clock_held(g.tut_phase.to_u32(), g.tut_kind.to_u32())
+}
+
+/// Star-power sources the scripts disable per lesson:
+/// star_combos turns whammy refill off (set_whammystarpowerenabled
+/// FALSE); whammy zeroes phrase boost (set_star_power_phrase_boost 0).
+pub fn whammy_suppressed(g: gh.Game) -> bool {
+    g.tut_active != 0u8 && g.tut_kind.to_u32() == KIND_STAR_PHRASE
+}
+
+pub fn is_wail_lesson(g: gh.Game) -> bool {
+    g.tut_active != 0u8 && g.tut_kind.to_u32() == KIND_WAIL
+}
+
+/// Deploy duration (ms) for `energy` (permille of the meter) at
+/// `rate_milli` (deploy_rate * 1000) on the port's fixed 500ms beat
+/// grid (the same grid gh.orig.deploy_on_input assumes): the meter
+/// drains rate-per-beat, so duration = energy/1000/rate beats.
+pub fn deploy_ms_for_rate(energy: u32, rate_milli: u32) -> u32 {
+    if rate_milli == 0u32 { return 0u32 }
+    energy * 500u32 / rate_milli
+}
+
+/// tutorial_24 sets star_power_deploy_rate 0.01 (WAIL_DEPLOY_RATE_MILLI
+/// in tutorial_meta, extracted from the script) vs the normal 0.125:
+/// a full meter burns for 100 beats (50000ms on the port grid), so one
+/// deploy covers the 8-note task; a half meter burns 25000ms.
+pub fn wail_deploy_ms(energy: u32) -> u32 {
+    deploy_ms_for_rate(energy, gh.tutorial_meta.WAIL_DEPLOY_RATE_MILLI)
+}
+
+pub fn phrase_boost_suppressed(g: gh.Game) -> bool {
+    g.tut_active != 0u8 && g.tut_kind.to_u32() == KIND_WHAMMY
+}
+
+/// Pre-finish chart data for VO-only/trainer lessons (their scripts
+/// run with beatmatch paused and no task running over the chart).
+pub fn apply_tutorial_window(mut g: gh.Game) {
+    let k = g.tut_kind.to_u32()
+    let vo_only = k == KIND_INTERFACE || k == KIND_INTRO_ONLY || k == KIND_TUNING || k == KIND_HOPO_TRAINER
+    if !vo_only { return }
+    let i = 0u64
+    while i < g.note_count.to_u64() {
+        g.notes[i].state = 3u8
+        g.notes[i].pad = 2u8
+        i += 1u64
+    }
+    let p = 0u64
+    while p < g.phrase_count.to_u64() {
+        g.phrases[p].done = 3u8
+        p += 1u64
+    }
+}
+
+// ---- lesson lifecycle ------------------------------------------------------------
+
+fn begin_intro_step(mut g: gh.Game) {
+    let seg2 = (g.tut_flags & FLAG_SEG2) != 0u32
+    let key = intro_vo_key(g.tut_flat.to_u32(), g.tut_step.to_u32(), seg2)
+    if key == "" {
+        intro_finished(mut g)
+        return
+    }
+    play_vo(mut g, key, 0u32, GAP_LONG_MS)
+    g.tut_deadline_ms = g.anim_ms + intro_step_sleep_ms(g.tut_flat.to_u32(), g.tut_step.to_u32())
+    if g.tut_kind.to_u32() == KIND_INTERFACE {
+        let m = interface_meter_for_step(g.tut_step.to_u32())
+        g.crowd.level = m
+        g.crowd.raw = m
+        g.health = (m * 1000.0).to_i32()
+    }
+}
+
+fn intro_finished(mut g: gh.Game) {
+    let k = g.tut_kind.to_u32()
+    if (g.tut_flags & FLAG_SEG2) != 0u32 {
+        // pulloff real segment on tutorial206
+        g.tut_phase = PHASE_ACTIVE.to_u8()
+        g.tut_target = 8u32
+        g.tut_count = 0u32
+        return
+    }
+    if k == KIND_TUNING || k == KIND_HOPO_TRAINER {
+        g.tut_phase = PHASE_TRAINER.to_u8()
+        g.tut_target = if k == KIND_TUNING { 3u32 } else { 3u32 }
+        g.tut_deadline_ms = g.anim_ms + TRAINER_TIMEOUT_MS
+        return
+    }
+    if k == KIND_PULLOFF {
+        // demo trainer segment (before the FLAG_SEG2 real segment)
+        g.tut_phase = PHASE_TRAINER.to_u8()
+        g.tut_target = 3u32
+        g.tut_deadline_ms = g.anim_ms + TRAINER_TIMEOUT_MS
+        return
+    }
+    if k == KIND_INTERFACE || k == KIND_INTRO_ONLY {
+        complete_lesson(mut g)
+        return
+    }
+    g.tut_phase = PHASE_ACTIVE.to_u8()
+}
+
+fn complete_lesson(mut g: gh.Game) {
+    let flat = g.tut_flat.to_u32()
+    let perfect = (g.tut_flags & FLAG_PERFECT) != 0u32
+    mark_done(mut g, flat)
+    g.tut_phase = PHASE_DONE.to_u8()
+    g.tut_flags &= ~FLAG_DONE2_PLAYED
+    // A step done line supersedes any queued feedback line.
+    g.tut_pending_vo = VO_PENDING_NONE
+    if is_group_final(flat) {
+        // Wrapup scripts (tutorial_19/24/33) play the s19901 sting
+        // under the group-complete banner.
+        gh.audio_events.trigger(mut g, gh.audio_events.SFX_TUT_COMPLETE_STING)
+    }
+    let key = done_vo_key(flat, perfect)
+    if key != "" {
+        play_vo(mut g, key, 0u32, GAP_LONG_MS)
+    } else {
+        g.tut_vo_until_ms = g.anim_ms + 800u32
+    }
+    if flat == 0u32 {
+        gh.audio_events.trigger(mut g, gh.audio_events.SFX_TUNING_COMPLETE)
+    }
+}
+
+fn to_retry(mut g: gh.Game) {
+    g.tut_phase = PHASE_RETRY.to_u8()
+    g.tut_pending_vo = VO_PENDING_NONE
+    play_vo(mut g, "timeout_vo", g.tut_feedback_idx % 3u32, GAP_LONG_MS)
+    g.tut_feedback_idx += 1u32
+}
+
+/// Start (or restart) the lesson for (group, idx): sets the tutorial
+/// state, loads its backing chart at Easy via gh.game.menu_to_tutorial
+/// and plays the first intro VO line over the held clock.
+pub fn start_lesson(mut g: gh.Game, charts: [u8], group: u32, idx: u32) {
+    let flat = gh.audio_events.tutorial_lesson_flat(group, idx)
+    if flat < 0i32 { return }
+    let f = flat.to_u32()
+    g.tut_active = 1u8
+    g.tut_flat = f.to_u8()
+    g.tut_group = group.to_u8()
+    g.tut_lesson = idx.to_u8()
+    g.tut_kind = lesson_kind(f).to_u8()
+    g.tut_phase = PHASE_INTRO.to_u8()
+    g.tut_step = 0u8
+    g.tut_seq = 0u8
+    g.tut_count = 0u32
+    g.tut_target = lesson_target(f)
+    g.tut_clock_ms = 0u32
+    g.tut_vo_until_ms = 0u32
+    g.tut_deadline_ms = 0u32
+    g.tut_miss_pass = 0u32
+    g.tut_feedback_idx = 0u32
+    g.tut_flags = FLAG_PERFECT
+    g.tut_last_lane = -1i32
+    g.tut_lane_rep = 0u32
+    g.tut_prev_hits = 0u32
+    g.tut_prev_miss = 0u32
+    g.tut_prev_combo = 0u32
+    g.tut_prev_sp_timer = 0u32
+    g.tut_prev_sp_energy = 0u32
+    g.tut_prev_held = 0u32
+    g.tut_pending_vo = VO_PENDING_NONE
+    g.tut_seq_start_ms = 0u32
+    g.tut_pause_focus = 0u8
+    for i in 0..5u64 {
+        g.tut_lane_hits[i] = 0u32
+    }
+    g.practice_active = 0u8
+    g.multi_active = 0u8
+    gh.game.menu_to_tutorial(mut g, charts)
+    if g.tut_kind.to_u32() == KIND_WAIL {
+        // tutorial_24: player0.fill_star_power at lesson start.
+        g.sp_energy = 1000u32
+    }
+    begin_intro_step(mut g)
+}
+
+/// Leave the lesson back to the training lessons list (phase 1),
+/// stopping VO; the training screen owns the next selection.
+pub fn exit_to_training(mut g: gh.Game) {
+    gh.audio_events.trigger(mut g, gh.audio_events.SFX_TUTORIAL_STOP)
+    gh.audio_events.stop_all_loops(mut g)
+    let les = g.tut_lesson.to_u32()
+    g.tut_active = 0u8
+    g.phase = 1u8
+    g.menu_screen = gh.ui_flow.SCREEN_TRAINING
+    g.tut_detail = 1u8
+    g.menu_focus = les.to_u8()
+}
+
+// ---- per-frame tick (called from gh.game.update_play) -----------------------------
+
+fn note_in_phrase(g: gh.Game, start_ms: u32) -> bool {
+    let p = 0u64
+    while p < g.phrase_count.to_u64() {
+        if start_ms >= g.phrases[p].start_ms && start_ms <= g.phrases[p].end_ms { return true }
+        p += 1u64
+    }
+    false
+}
+
+fn group_leader(g: gh.Game, idx: u64) -> bool {
+    idx == 0u64 || g.notes[idx - 1u64].start_ms != g.notes[idx].start_ms
+}
+
+/// Convert fresh note events into the script task counter + feedback.
+/// Note state is consumed via notes[i].pad (0 fresh, 1 counted,
+/// 2 processed-miss/sustain) so each event fires exactly once.
+fn scan_counts(mut g: gh.Game, play_ms: u32, input: u32) {
+    let kind = g.tut_kind.to_u32()
+    let whammy_now = (input & IN_WHAMMY) != 0u32
+    // A note hit on a frame carrying a strum edge was strummed (the
+    // judge tries strum before HOPO on the same input snapshot);
+    // anything else reaching state 1 landed hammer-on style.
+    let strummed = (input & IN_STRUM_EDGE) != 0u32
+    let i = 0u64
+    while i < g.note_count.to_u64() {
+        let nt = g.notes[i]
+        if nt.pad == 0u8 && nt.state == 1u8 && kind != KIND_SUSTAINS && kind != KIND_WHAMMY {
+            g.notes[i].pad = 1u8
+            let _c = count_hit(mut g, i, kind, play_ms, strummed)
+        } else if nt.pad == 0u8 && nt.state == 3u8 && nt.tail_ticks > 0u16 {
+            g.notes[i].pad = 1u8
+            let completed = play_ms >= nt.end_ms
+            sustain_resolved(mut g, i, kind, completed, whammy_now)
+        } else if nt.pad == 0u8 && nt.state == 2u8 {
+            g.notes[i].pad = 2u8
+            note_missed(mut g, i, kind, play_ms, input)
+            g.tut_flags &= ~FLAG_PERFECT
+            if kind == KIND_NOTES {
+                g.tut_miss_pass += 1u32
+                encourage_check(mut g)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Count one freshly-hit note; returns true when it advanced the task.
+fn count_hit(mut g: gh.Game, idx: u64, kind: u32, play_ms: u32, strummed: bool) -> bool {
+    let nt = g.notes[idx]
+    if kind == KIND_NOTES {
+        g.tut_count += 1u32
+        play_bank(mut g, "hit_vo")
+        return true
+    }
+    if kind == KIND_DIFF_NOTES {
+        // tut_13 gem_hit_callback: every hit counts; the same-note
+        // tracking and perfect-flag clearing live in gem_miss/gem_pass
+        // (note_missed), not here.
+        g.tut_count += 1u32
+        return true
+    }
+    if kind == KIND_CHORDS {
+        if group_leader(g, idx) {
+            g.tut_count += 1u32
+            play_bank(mut g, "hit_vo")
+        }
+        return true
+    }
+    if kind == KIND_HOPO_REAL || kind == KIND_PULLOFF {
+        if hopo_hit_counts((nt.flags & 1u8) != 0u8, strummed) {
+            g.tut_count += 1u32
+            play_bank(mut g, "hit_vo")
+            return true
+        }
+        return false
+    }
+    if kind == KIND_WAIL {
+        if g.sp_timer > 0u32 {
+            g.tut_count += 1u32
+            play_bank(mut g, "great_hit_vo")
+            return true
+        }
+        // tut_24 gem_hit_callback else-branch: a hit while Star Power
+        // is not deployed plays wail_no_wail_1 + button_error and
+        // counts toward the missed-gem warnings.
+        register_wail_missed(mut g, true)
+        return false
+    }
+    if kind == KIND_STAR_PHRASE {
+        if (g.tut_flags & FLAG_PHRASE_ACTIVE) != 0u32 && note_in_phrase(g, nt.start_ms) {
+            g.tut_lane_rep += 1u32
+        }
+        return false
+    }
+    let _ = play_ms
+    false
+}
+
+/// tutorial_24 num_gems_missed++/check_wail_warning (gem_miss,
+/// gem_pass and not-deployed gem_hit paths): warnings at 8
+/// (wail_no_wail_1) and 16 (wail_no_wail_2) until the first deploy.
+fn register_wail_missed(mut g: gh.Game, hit_not_deployed: bool) {
+    g.tut_miss_pass += 1u32
+    if hit_not_deployed {
+        gh.audio_events.trigger(mut g, gh.audio_events.SFX_MENU_ERROR)
+        play_feedback_vo(mut g, "wail_no_wail_1")
+    }
+    if (g.tut_flags & FLAG_WAILED) == 0u32 {
+        if g.tut_miss_pass == 8u32 {
+            play_feedback_vo(mut g, "wail_no_wail_1")
+        } else if g.tut_miss_pass == 16u32 {
+            play_feedback_vo(mut g, "wail_no_wail_2")
+        }
+    }
+}
+
+fn note_missed(mut g: gh.Game, idx: u64, kind: u32, play_ms: u32, input: u32) {
+    let nt = g.notes[idx]
+    let err = if play_ms >= nt.start_ms { play_ms - nt.start_ms } else { 0u32 }
+    if kind == KIND_DIFF_NOTES {
+        // tut_13 gem_miss_callback(slot_hit, real_slot, timing_error):
+        // slot_hit is the lane being attempted when the note expired.
+        let attempted = gh.orig.lowest_fret_index((input & IN_FRET_MASK).to_u8())
+        let played = (g.tut_flags & FLAG_SAME_NOTE_VO) != 0u32
+        let (near, same, nlast, nrep, nplayed) = diff_miss_outcome(attempted, nt.lane.to_u32(), err, g.tut_last_lane, g.tut_lane_rep, played)
+        g.tut_last_lane = nlast
+        g.tut_lane_rep = nrep
+        if nplayed { g.tut_flags |= FLAG_SAME_NOTE_VO }
+        if near { play_bank(mut g, "near_miss_vo") }
+        if same { play_feedback_vo(mut g, "diff_notes_same_note") }
+        return
+    }
+    if kind == KIND_SUSTAINS {
+        // tut_14 gem_miss_callback: near miss within 500ms timing error.
+        if err < 500u32 {
+            play_bank(mut g, "near_miss_vo")
+        }
+        return
+    }
+    if kind == KIND_WAIL {
+        register_wail_missed(mut g, false)
+    }
+}
+
+fn encourage_check(mut g: gh.Game) {
+    // tutorial_12 check_give_encouragement thresholds 5 / 15.
+    if g.tut_miss_pass == 5u32 {
+        play_feedback_vo(mut g, "playing_notes_miss_a_lot")
+    } else if g.tut_miss_pass == 15u32 {
+        play_feedback_vo(mut g, "playing_notes_miss_a_ton")
+    }
+}
+
+fn sustain_resolved(mut g: gh.Game, idx: u64, kind: u32, completed: bool, whammy_now: bool) {
+    let _ = idx
+    if kind == KIND_SUSTAINS {
+        if completed {
+            // tut_14 held_note_released_callback fraction == 1.
+            g.tut_count += 1u32
+        } else {
+            // fraction < 1: player0.empty_star_power + the released
+            // line (latched once per lesson, feedback_1_played).
+            g.sp_energy = 0u32
+            if (g.tut_flags & FLAG_RELEASED_VO) == 0u32 {
+                g.tut_flags |= FLAG_RELEASED_VO
+                play_feedback_vo(mut g, "held_notes_released")
+            }
+        }
+        return
+    }
+    if kind == KIND_WHAMMY {
+        let whammied = (g.tut_flags & FLAG_WHAMMY_HELD) != 0u32
+        if completed {
+            if !whammied && (g.tut_flags & FLAG_NO_WHAMMY_VO) == 0u32 && g.sp_energy < 500u32 {
+                g.tut_flags |= FLAG_NO_WHAMMY_VO
+                play_feedback_vo(mut g, "whammy_no_whammy")
+            }
+        } else {
+            if !whammied && (g.tut_flags & FLAG_NO_WHAMMY_VO) == 0u32 && g.sp_energy < 500u32 {
+                g.tut_flags |= FLAG_NO_WHAMMY_VO
+                play_feedback_vo(mut g, "whammy_no_whammy")
+            }
+            if g.sp_energy < 500u32 && (g.tut_flags & FLAG_LETGO_VO) == 0u32 {
+                g.tut_flags |= FLAG_LETGO_VO
+                play_feedback_vo(mut g, "whammy_let_go")
+            }
+        }
+        g.tut_flags &= ~FLAG_WHAMMY_HELD
+        let _ = whammy_now
+        return
+    }
+    // Tap-counted kinds already counted the head in scan_counts.
+    let _ = completed
+}
+
+fn phrase_scan(mut g: gh.Game) {
+    if g.tut_kind.to_u32() != KIND_STAR_PHRASE { return }
+    let p = 0u64
+    let any_active = false
+    while p < g.phrase_count.to_u64() {
+        if g.phrases[p].done == 1u8 {
+            if (g.tut_flags & FLAG_PHRASE_ACTIVE) == 0u32 {
+                g.tut_lane_rep = 0u32
+            }
+            any_active = true
+        } else if g.phrases[p].done == 2u8 && (g.tut_flags & FLAG_PHRASE_ACTIVE) != 0u32 {
+            if g.tut_lane_rep > 6u32 {
+                play_bank(mut g, "near_miss_vo")
+            }
+            g.tut_lane_rep = 0u32
+        }
+        p += 1u64
+    }
+    if any_active {
+        g.tut_flags |= FLAG_PHRASE_ACTIVE
+    } else {
+        g.tut_flags &= ~FLAG_PHRASE_ACTIVE
+    }
+}
+
+fn all_notes_resolved(g: gh.Game) -> bool {
+    let i = 0u64
+    while i < g.note_count.to_u64() {
+        if g.notes[i].state == 0u8 { return false }
+        i += 1u64
+    }
+    g.note_count > 0u32
+}
+
+/// One trainer-frame input step. Tuning: strum with a fret held plays
+/// that fret (locale task: each note 3 times). HOPO / pull-off trainers
+/// run the exact TutorialHopoTrain model (trainer_step) on the highest
+/// held fret, with fret_played flashes on every processed fret.
+fn tick_trainer(mut g: gh.Game, input: u32) {
+    let kind = g.tut_kind.to_u32()
+    let held = input & IN_FRET_MASK
+    let strum = (input & IN_STRUM_EDGE) != 0u32
+    g.tut_prev_held = held
+    if g.anim_ms >= g.tut_deadline_ms && g.tut_count < g.tut_target {
+        to_retry(mut g)
+        return
+    }
+    if kind == KIND_TUNING {
+        if strum && held != 0u32 {
+            let lane = gh.orig.lowest_fret_index(held.to_u8())
+            if lane >= 0i32 && lane < 5i32 {
+                let l = lane.to_u32()
+                if g.tut_lane_hits[l.to_u64()] < 255u32 {
+                    g.tut_lane_hits[l.to_u64()] += 1u32
+                }
+                g.lane_flash[l.to_u64()] = 140u16
+                g.strum_flash = 110u16
+                play_bank(mut g, "tuning_hit_vo")
+                if tuning_all_tuned(g.tut_lane_hits, 3u32) {
+                    complete_lesson(mut g)
+                }
+            }
+        }
+        return
+    }
+    let mode = if kind == KIND_PULLOFF { TRAINER_MODE_PULLOFF } else { TRAINER_MODE_HAMMER }
+    let valid = (g.tut_flags & FLAG_TRAINER_VALID) != 0u32
+    let elapsed = if valid && g.anim_ms >= g.tut_seq_start_ms { g.anim_ms - g.tut_seq_start_ms } else { 0u32 }
+    // prev_highest is the last PROCESSED lane (tut_last_lane), not last
+    // frame's held lane: FUN_0014e518 only updates it when a fret is
+    // processed, so releasing all frets between steps keeps the seq.
+    let (nidx, nvalid, done, processed) = trainer_step(mode, g.tut_seq.to_u32(), valid, g.tut_last_lane, highest_lane(held), strum, elapsed)
+    if processed >= 0i32 {
+        g.tut_last_lane = processed
+    }
+    if strum && processed >= 0i32 {
+        g.tut_seq_start_ms = g.anim_ms
+    }
+    g.tut_seq = nidx.to_u8()
+    if nvalid {
+        g.tut_flags |= FLAG_TRAINER_VALID
+    } else {
+        g.tut_flags &= ~FLAG_TRAINER_VALID
+    }
+    // fret_played callback flashes the processed fret's view even on a
+    // wrong lane (FUN_0014e448 emits before the sequence check).
+    if processed >= 0i32 {
+        g.lane_flash[processed.to_u64()] = 140u16
+        if strum { g.strum_flash = 110u16 }
+    }
+    if done {
+        g.tut_count += 1u32
+        play_bank(mut g, "hit_vo")
+        if g.tut_count >= g.tut_target {
+            if kind == KIND_PULLOFF {
+                // Demo done (tut3_4_done banner + pulloff_done VO),
+                // then the real pull-off segment on the same chart:
+                // FLAG_SEG2_INTRO_PENDING makes the INTRO tick begin
+                // pulloff_real_intro once the done line ends.
+                play_vo(mut g, "pulloff_done", 0u32, GAP_LONG_MS)
+                g.tut_flags |= FLAG_SEG2 | FLAG_SEG2_INTRO_PENDING
+                g.tut_phase = PHASE_INTRO.to_u8()
+                g.tut_step = 0u8
+                g.tut_count = 0u32
+                g.tut_target = 8u32
+            } else {
+                complete_lesson(mut g)
+            }
+        }
+    }
+}
+
+/// Frame tick for tutorial lessons (post-judging). Handles intro
+/// sequencing, trainer input, task counting/feedback, completion and
+/// timeout panels. Returns nothing; panel CONTINUE may restart the
+/// chart (phase 5) which the hosts then load as usual.
+pub fn tick_tutorial(mut g: gh.Game, charts: [u8], dt_ms: u32, input: u32, play_ms: u32) {
+    if g.tut_active == 0u8 { return }
+    let phase = g.tut_phase.to_u32()
+    let kind = g.tut_kind.to_u32()
+    if phase == PHASE_INTRO {
+        if (input & IN_ENTER) != 0u32 {
+            gh.audio_events.trigger(mut g, gh.audio_events.SFX_TUTORIAL_STOP)
+            g.tut_vo_until_ms = g.anim_ms
+            g.tut_deadline_ms = g.anim_ms
+        }
+        // Pull-off demo -> real segment: begin the seg2 intro line
+        // (pulloff_real_intro) once the pulloff_done line has ended.
+        if (g.tut_flags & FLAG_SEG2_INTRO_PENDING) != 0u32 && !vo_busy(g) {
+            g.tut_flags &= ~FLAG_SEG2_INTRO_PENDING
+            begin_intro_step(mut g)
+            return
+        }
+        flush_pending_vo(mut g)
+        if !vo_busy(g) && g.anim_ms >= g.tut_deadline_ms {
+            g.tut_step += 1u8
+            begin_intro_step(mut g)
+        }
+        // keep prev markers fresh so stale events don't fire on ACTIVE
+        g.tut_prev_hits = g.hit_notes
+        g.tut_prev_miss = g.miss_notes
+        g.tut_prev_combo = g.combo
+        g.tut_prev_sp_timer = g.sp_timer
+        g.tut_prev_sp_energy = g.sp_energy
+        return
+    }
+    if phase == PHASE_TRAINER {
+        flush_pending_vo(mut g)
+        tick_trainer(mut g, input)
+        return
+    }
+    if phase == PHASE_DONE {
+        // ENTER skips the done/wrapup VO hold straight to the panel
+        // (the wrapup scripts sleep 15-20s under the banner; the port
+        // keeps the control rather than the full hold).
+        if (input & IN_ENTER) != 0u32 {
+            gh.audio_events.trigger(mut g, gh.audio_events.SFX_TUTORIAL_STOP)
+            g.tut_pending_vo = VO_PENDING_NONE
+            g.tut_phase = PHASE_PANEL.to_u8()
+            return
+        }
+        flush_pending_vo(mut g)
+        if !vo_busy(g) {
+            let k2 = done_vo2_key(g.tut_flat.to_u32())
+            if k2 != "" && (g.tut_flags & FLAG_DONE2_PLAYED) == 0u32 {
+                g.tut_flags |= FLAG_DONE2_PLAYED
+                if is_group_final(g.tut_flat.to_u32()) {
+                    // lets_rock sting as the wrapup VO starts (tut19/
+                    // 24/33 show t1_lets_rock with s19902 at wrapup end;
+                    // the port compresses the 15-20s banner hold).
+                    gh.audio_events.trigger(mut g, gh.audio_events.SFX_TUT_LETSROCK_STING)
+                }
+                play_vo(mut g, k2, 0u32, GAP_LONG_MS)
+            } else {
+                g.tut_phase = PHASE_PANEL.to_u8()
+            }
+        }
+        return
+    }
+    if phase == PHASE_PANEL || phase == PHASE_RETRY {
+        panel_input(mut g, charts, input, phase == PHASE_RETRY)
+        return
+    }
+    // PHASE_ACTIVE: count, feedback, completion, timeout.
+    flush_pending_vo(mut g)
+    scan_counts(mut g, play_ms, input)
+    phrase_scan(mut g)
+    // whammy lesson progress reads the live meter
+    if kind == KIND_WHAMMY {
+        let wh_now = (input & IN_WHAMMY) != 0u32
+        if wh_now {
+            g.tut_flags |= FLAG_WHAMMY_HELD
+        }
+        // whammy_end before the meter is ready: keep moving (latch
+        // once per lesson, feedback_keepmoving_played in tutorial_23).
+        let wh_prev = (g.tut_flags & FLAG_WH_HELD_PREV) != 0u32
+        if wh_prev && !wh_now && (g.tut_flags & FLAG_KEEPMOVING_VO) == 0u32 && g.sp_energy < 500u32 {
+            g.tut_flags |= FLAG_KEEPMOVING_VO
+            play_feedback_vo(mut g, "whammy_keepmoving")
+        }
+        if wh_now {
+            g.tut_flags |= FLAG_WH_HELD_PREV
+        } else {
+            g.tut_flags &= ~FLAG_WH_HELD_PREV
+        }
+        g.tut_count = g.sp_energy
+    }
+    if kind == KIND_STAR_PHRASE {
+        g.tut_count = g.sp_phrases_hit
+    }
+    // wail deploy transition -> wail_first (star_power_start latch)
+    if kind == KIND_WAIL {
+        if g.tut_prev_sp_timer == 0u32 && g.sp_timer > 0u32 {
+            g.tut_flags |= FLAG_WAILED
+            if (g.tut_flags & FLAG_WAIL_FIRST_VO) == 0u32 {
+                g.tut_flags |= FLAG_WAIL_FIRST_VO
+                play_feedback_vo(mut g, "wail_first")
+            }
+        }
+    }
+    // HOPO swing feedback: strumming at a still-pending hopoable note
+    // inside the slop window (scripts play hammeron_strum /
+    // pulloff_real_strum on swingAtHopo; a strummed hit is not a swing).
+    if (kind == KIND_HOPO_REAL || kind == KIND_PULLOFF) && (input & IN_STRUM_EDGE) != 0u32 {
+        let i = 0u64
+        while i < g.note_count.to_u64() {
+            if g.notes[i].state == 0u8 {
+                let err = if play_ms >= g.notes[i].start_ms { play_ms - g.notes[i].start_ms } else { g.notes[i].start_ms - play_ms }
+                if swing_vo_allowed((g.notes[i].flags & 1u8) != 0u8, err, true) {
+                    play_feedback_vo(mut g, if kind == KIND_PULLOFF { "pulloff_real_strum" } else { "hammeron_strum" })
+                }
+                break
+            }
+            i += 1u64
+        }
+    }
+    g.tut_prev_hits = g.hit_notes
+    g.tut_prev_miss = g.miss_notes
+    g.tut_prev_combo = g.combo
+    g.tut_prev_sp_timer = g.sp_timer
+    g.tut_prev_sp_energy = g.sp_energy
+    if g.tut_count >= g.tut_target && g.tut_target > 0u32 {
+        complete_lesson(mut g)
+        return
+    }
+    if timeout_reached(play_ms, g.song_len_ms) || all_notes_resolved(g) {
+        to_retry(mut g)
+    }
+}
+
+fn panel_input(mut g: gh.Game, charts: [u8], input: u32, is_retry: bool) {
+    if (input & IN_R_LOCAL) != 0u32 {
+        let grp = group_of_flat(g.tut_flat.to_u32())
+        let idx = idx_of_flat(g.tut_flat.to_u32())
+        start_lesson(mut g, charts, grp, idx)
+        return
+    }
+    if gh.ui_flow.want_back(input) && (input & IN_ENTER) == 0u32 {
+        // Q/Backspace/ESC handled by update_play quit path too; treat
+        // fret2-edge (want_back via ui_flow) as back here.
+        if (input & IN_Q_LOCAL) != 0u32 || (input & IN_BACKSPACE) != 0u32 {
+            exit_to_training(mut g)
+        }
+        return
+    }
+    if (input & IN_ENTER) == 0u32 && (input & IN_CLICK) == 0u32 { return }
+    if is_retry {
+        let grp = group_of_flat(g.tut_flat.to_u32())
+        let idx = idx_of_flat(g.tut_flat.to_u32())
+        start_lesson(mut g, charts, grp, idx)
+        return
+    }
+    // CONTINUE: next lesson in the group chain, else training menu.
+    let flat = g.tut_flat.to_u32()
+    let group_end = if group_of_flat(flat) == 0u32 { 5u32 } else if group_of_flat(flat) == 1u32 { 9u32 } else { 13u32 }
+    if flat >= group_end {
+        exit_to_training(mut g)
+        return
+    }
+    let nfs = flat + 1u32
+    start_lesson(mut g, charts, group_of_flat(nfs), idx_of_flat(nfs))
+}
+
+/// Advance VO/trainer deadlines while paused (phase 3 owns the frame;
+/// hosts stop the stems and the tutorial SFX is stopped on pause
+/// entry by the caller path in game.blood tick).
+pub fn shift_deadlines(mut g: gh.Game, dt_ms: u32) {
+    if g.tut_active == 0u8 { return }
+    if g.tut_vo_until_ms > g.anim_ms { g.tut_vo_until_ms += dt_ms }
+    if g.tut_phase.to_u32() == PHASE_TRAINER {
+        if g.tut_deadline_ms > g.anim_ms { g.tut_deadline_ms += dt_ms }
+    }
+}
+
+// ---- tut_pause (phase 3) ---------------------------------------------------------
+
+pub const PAUSE_COUNT: u32 = 3u32
+
+pub fn pause_label(idx: u32) -> str {
+    if idx == 1u32 { return "RESTART LESSON" }
+    if idx == 2u32 { return "QUIT TO TRAINING" }
+    "RESUME"
+}
+
+pub fn update_pause(mut g: gh.Game, charts: [u8], input: u32, mx: i32, my: i32) {
+    if (input & IN_ESC) != 0u32 {
+        g.phase = 2u8
+        gh.audio_events.trigger(mut g, gh.audio_events.SFX_PAUSE_RESUME)
+        return
+    }
+    if gh.ui_flow.want_up(input) {
+        g.tut_pause_focus = gh.ui_flow.move_focus(g.tut_pause_focus.to_u32(), PAUSE_COUNT, -1i32).to_u8()
+        gh.audio_events.trigger(mut g, gh.audio_events.SFX_MENU_MOVE)
+        return
+    }
+    if gh.ui_flow.want_down(input) {
+        g.tut_pause_focus = gh.ui_flow.move_focus(g.tut_pause_focus.to_u32(), PAUSE_COUNT, 1i32).to_u8()
+        gh.audio_events.trigger(mut g, gh.audio_events.SFX_MENU_MOVE)
+        return
+    }
+    if (input & IN_CLICK) != 0u32 {
+        let idx = gh.ui_practice.practice_pause_button_at(mx, my)
+        if idx >= 0i32 && idx.to_u32() < PAUSE_COUNT {
+            g.tut_pause_focus = idx.to_u8()
+            pause_activate(mut g, charts, idx.to_u32())
+        }
+        return
+    }
+    if (input & IN_ENTER) != 0u32 {
+        pause_activate(mut g, charts, g.tut_pause_focus.to_u32())
+    }
+}
+
+fn pause_activate(mut g: gh.Game, charts: [u8], idx: u32) {
+    if idx == 0u32 {
+        g.phase = 2u8
+        gh.audio_events.trigger(mut g, gh.audio_events.SFX_PAUSE_RESUME)
+    } else if idx == 1u32 {
+        let grp = group_of_flat(g.tut_flat.to_u32())
+        let les = idx_of_flat(g.tut_flat.to_u32())
+        start_lesson(mut g, charts, grp, les)
+    } else {
+        gh.audio_events.trigger(mut g, gh.audio_events.SFX_MENU_BACK)
+        exit_to_training(mut g)
+    }
+}
+
+pub fn draw_pause_panel(mut g: gh.Game) {
+    gh.game.draw_black_sheet(mut g)
+    gh.game.pause_heading(mut g, "TUTORIAL", gh.ui_practice.tut_lesson_name(g.tut_group.to_u32(), g.tut_lesson.to_u32()))
+    let i = 0u32
+    while i < PAUSE_COUNT {
+        let cy = gh.ui_practice.PRACT_PAUSE_BTN_Y0 + i.to_i32() * gh.ui_practice.PRACT_PAUSE_BTN_STRIDE + gh.ui_practice.PRACT_PAUSE_BTN_H / 2
+        gh.game.pause_word(mut g, pause_label(i), cy, g.tut_pause_focus.to_u32() == i)
+        i += 1u32
+    }
+}
+
+// ---- HUD ---------------------------------------------------------------------------
+
+fn lane_rgb(lane: u32) -> u32 {
+    if lane == 0u32 { return gh.draw.rgb(46u32, 204u32, 80u32) }
+    if lane == 1u32 { return gh.draw.rgb(232u32, 48u32, 48u32) }
+    if lane == 2u32 { return gh.draw.rgb(245u32, 196u32, 32u32) }
+    if lane == 3u32 { return gh.draw.rgb(52u32, 132u32, 235u32) }
+    gh.draw.rgb(243u32, 128u32, 32u32)
+}
+
+fn lane_word(lane: u32) -> str {
+    if lane == 0u32 { return "GREEN" }
+    if lane == 1u32 { return "RED" }
+    if lane == 2u32 { return "YELLOW" }
+    if lane == 3u32 { return "BLUE" }
+    "ORANGE"
+}
+
+fn trainer_expect_text(g: gh.Game) -> str {
+    let seq = g.tut_seq.to_u32()
+    let mode = if g.tut_kind.to_u32() == KIND_PULLOFF { TRAINER_MODE_PULLOFF } else { TRAINER_MODE_HAMMER }
+    let exp = trainer_expected_lane(mode, seq).to_u32()
+    if mode == TRAINER_MODE_PULLOFF {
+        if seq == 0u32 { return "STRUM + HOLD ${lane_word(exp)} (HIGHEST)" }
+        return "LET GO UNTIL ${lane_word(exp)} IS HIGHEST"
+    }
+    if seq == 0u32 { return "STRUM + HOLD ${lane_word(exp)} ONLY" }
+    "PRESS ${lane_word(exp)} - NO STRUM (HAMMER-ON)"
+}
+
+fn progress_text(g: gh.Game) -> str {
+    if g.tut_kind.to_u32() == KIND_TUNING {
+        return "TUNE EACH FRET x3"
+    }
+    if g.tut_kind.to_u32() == KIND_WHAMMY {
+        let pct = if g.tut_target > 0u32 { g.tut_count * 100u32 / g.tut_target } else { 0u32 }
+        return "STAR POWER ${g.tut_count}/${g.tut_target} (${pct}%) WHAMMY ON A SUSTAIN"
+    }
+    if g.tut_kind.to_u32() == KIND_STAR_PHRASE {
+        return "CATCH A STAR COMBO"
+    }
+    "${g.tut_count}/${g.tut_target}"
+}
+
+// ---- intro highlights & demo frames (tut_script.milo) -------------------------
+// The scripts drive tut_script highlight views (tut_arrow meshes with
+// pulse TransAnims) and demo MatAnims (t1_demo_1/2/3, t1_hopo_1/3,
+// t2_whammy_right/wrong) per VO line; build_tutorial_data.py extracts
+// the events per script into docs/tutorial_lesson_map.md. The mapping
+// below is that extraction, resolved against tut_script.milo_ps2:
+// highlight meshes use tut_arrow.tex (packed xloc_tut_script_tutorial_arrow),
+// demo frames use the packed xlocz_ hands/pick/hammer textures. The
+// lefty milo (tut_script_lefty.milo_ps2) mirrors the guitar-panel mesh
+// X positions only (star/rock/score/now highlights keep their bounds);
+// the port mirrors the whole HUD panel + demo art for lefty instead.
+pub const HL_NONE: u32 = 0u32
+pub const HL_FRET: u32 = 1u32
+pub const HL_STRUM: u32 = 2u32
+pub const HL_NOTE: u32 = 3u32
+pub const HL_NOW: u32 = 4u32
+pub const HL_LONG_NOTE: u32 = 5u32
+pub const HL_CHORD: u32 = 6u32
+pub const HL_ROCK: u32 = 7u32
+pub const HL_STAR: u32 = 8u32
+pub const HL_SCORE: u32 = 9u32
+pub const HL_GUITAR: u32 = 10u32
+pub const HL_WHAmMY_WRONG: u32 = 11u32
+pub const HL_WHAmMY_RIGHT: u32 = 12u32
+pub const HL_WAIL_GUITAR: u32 = 13u32
+pub const HL_HOPO_DEMO: u32 = 14u32
+pub const HL_PULLOFF_DEMO: u32 = 15u32
+
+/// tut_script highlight active during intro (flat, step) per the
+/// script's `*_highlight.view set_showing TRUE` events.
+pub fn intro_highlight(flat: u32, step: u32, seg2: bool) -> u32 {
+    if seg2 { return HL_NONE }
+    if flat == 0u32 {
+        if step == 1u32 || step == 5u32 { return HL_GUITAR }
+        if step == 2u32 { return HL_FRET }
+        if step == 3u32 { return HL_STRUM }
+        return HL_NONE
+    }
+    if flat == 1u32 {
+        if step == 0u32 { return HL_NOTE }
+        return HL_NONE
+    }
+    if flat == 3u32 {
+        if step == 0u32 { return HL_LONG_NOTE }
+        return HL_NONE
+    }
+    if flat == 4u32 {
+        if step == 0u32 { return HL_CHORD }
+        return HL_NONE
+    }
+    if flat == 5u32 {
+        if step == 1u32 { return HL_ROCK }
+        if step == 6u32 { return HL_STAR }
+        if step == 7u32 { return HL_SCORE }
+        return HL_NONE
+    }
+    if flat == 6u32 {
+        if step == 1u32 { return HL_STAR }
+        return HL_NONE
+    }
+    if flat == 7u32 {
+        if step == 1u32 { return HL_STAR }
+        return HL_NONE
+    }
+    if flat == 8u32 {
+        if step == 0u32 { return HL_GUITAR }
+        if step == 1u32 { return HL_WHAmMY_WRONG }
+        if step == 2u32 { return HL_WHAmMY_RIGHT }
+        return HL_NONE
+    }
+    if flat == 9u32 {
+        if step == 0u32 { return HL_STAR }
+        if step == 1u32 || step == 4u32 { return HL_WAIL_GUITAR }
+        return HL_NONE
+    }
+    if flat == 11u32 {
+        if step == 0u32 { return HL_GUITAR }
+        if step >= 1u32 && step <= 4u32 { return HL_HOPO_DEMO }
+        return HL_NONE
+    }
+    if flat == 13u32 {
+        if step >= 2u32 && step <= 6u32 { return HL_PULLOFF_DEMO }
+        return HL_NONE
+    }
+    HL_NONE
+}
+
+/// Highlight with sub-step timing: tutorial_12 shows t1_note_highlight
+/// for playing_notes_1's first 5.5s (sleep 5.5) then t1_now_highlight
+/// for the remaining 3.5s (the step's 9s extra sleep in
+/// intro_step_sleep_ms covers both).
+pub fn intro_highlight_at(flat: u32, step: u32, seg2: bool, elapsed_ms: u32) -> u32 {
+    let hl = intro_highlight(flat, step, seg2)
+    if hl == HL_NOTE && elapsed_ms >= 5500u32 { return HL_NOW }
+    hl
+}
+
+pub fn highlight_label(hl: u32) -> str {
+    if hl == HL_FRET { return "HIGHLIGHT: FRET BUTTONS" }
+    if hl == HL_STRUM { return "HIGHLIGHT: STRUM BAR" }
+    if hl == HL_NOTE { return "HIGHLIGHT: NOTES" }
+    if hl == HL_NOW { return "HIGHLIGHT: THE LINE" }
+    if hl == HL_LONG_NOTE { return "HIGHLIGHT: LONG NOTE" }
+    if hl == HL_CHORD { return "HIGHLIGHT: CHORDS" }
+    if hl == HL_ROCK { return "HIGHLIGHT: ROCK METER" }
+    if hl == HL_STAR { return "HIGHLIGHT: STAR POWER METER" }
+    if hl == HL_SCORE { return "HIGHLIGHT: SCORE" }
+    if hl == HL_WHAmMY_WRONG { return "WRONG WAY: ROCK THE BAR SIDE TO SIDE" }
+    if hl == HL_WHAmMY_RIGHT { return "RIGHT WAY: PUSH IN AND PULL OUT" }
+    if hl == HL_WAIL_GUITAR { return "TILT THE GUITAR UPRIGHT" }
+    if hl == HL_HOPO_DEMO { return "WATCH: HAMMER-ON DEMO" }
+    if hl == HL_PULLOFF_DEMO { return "WATCH: PULL-OFF DEMO" }
+    ""
+}
+
+/// t3_hopo_anim frame for the hammer-on demo intro (tutorial_31:
+/// demo_1 frame1 sleep2 -> frame2 with strum highlight sleep2;
+/// demo_2 frame3; demo_3 frame4; invite resets frame0).
+pub fn hopo_demo_frame(step: u32, elapsed_ms: u32) -> u32 {
+    if step == 1u32 {
+        if elapsed_ms < 2000u32 { return 1u32 }
+        return 2u32
+    }
+    if step == 2u32 { return 3u32 }
+    if step == 3u32 { return 4u32 }
+    0u32
+}
+
+/// t3_hopo_anim frame for the pull-off demo intro (tutorial_33:
+/// demo_1 frame11 sleep3 -> frame12 with strum highlight sleep2;
+/// demo_2 frame13; demo_3 frame14; demo_4 frame5 sleep3 -> frame6
+/// sleep1 -> frame7 strum sleep1.5 -> frame8 sleep1.5 -> frame9;
+/// invite resets frame5).
+pub fn pulloff_demo_frame(step: u32, elapsed_ms: u32) -> u32 {
+    if step == 2u32 {
+        if elapsed_ms < 3000u32 { return 11u32 }
+        return 12u32
+    }
+    if step == 3u32 { return 13u32 }
+    if step == 4u32 { return 14u32 }
+    if step == 5u32 {
+        if elapsed_ms < 3000u32 { return 5u32 }
+        if elapsed_ms < 4000u32 { return 6u32 }
+        if elapsed_ms < 5500u32 { return 7u32 }
+        if elapsed_ms < 7000u32 { return 8u32 }
+        return 9u32
+    }
+    5u32
+}
+
+/// Packed texture for a t3_hopo_anim demo frame (t1_hopo_3.mnm tex_keys
+/// resolved per frame; frames 0/5 are the hands_none reset frames and
+/// 2/7/12 are the strum moments, shown via the pick panel texture).
+pub fn demo_frame_art(flat: u32, frame: u32) -> str {
+    if flat == 13u32 {
+        if frame == 11u32 { return "xlocz_tut_script_tutorial_guitar_hands_yellow" }
+        if frame == 13u32 { return "xlocz_tut_script_tutorial_guitar_hands_red" }
+        if frame == 14u32 || frame == 9u32 { return "xlocz_tut_script_tutorial_guitar_hands_green" }
+        if frame == 6u32 { return "xlocz_tut_script_tutorial_hammer_01" }
+        if frame == 8u32 { return "xlocz_tut_script_tutorial_hammer_02" }
+        if frame == 12u32 || frame == 7u32 { return "xlocz_tut_script_tutorial_pick_down" }
+        return "xlocz_tut_script_tutorial_guitar_hands_none"
+    }
+    if frame == 1u32 { return "xlocz_tut_script_tutorial_guitar_hands_green" }
+    if frame == 2u32 { return "xlocz_tut_script_tutorial_pick_down" }
+    if frame == 3u32 { return "xlocz_tut_script_tutorial_hammer_02" }
+    if frame == 4u32 { return "xlocz_tut_script_tutorial_hammer_01" }
+    "xlocz_tut_script_tutorial_guitar_hands_none"
+}
+
+/// Player-1 lefty flip (options.get_lefty 0 in tutorials.dtb selects
+/// tut_script_lefty.milo): the lesson panel mirrors to the right side
+/// and demo art is flipped horizontally.
+pub fn tutorial_lefty(g: gh.Game) -> bool {
+    g.options.lefty0
+}
+
+/// HUD lesson panel x (lefty mirrors to the right edge).
+pub fn hud_panel_x(lefty: bool) -> i32 {
+    if lefty { 604 } else { 12 }
+}
+
+/// Seconds-scale pulse alpha 150..255 for highlight arrows (the
+/// scripts animate the highlight views in a loop).
+pub fn highlight_alpha(anim_ms: u32) -> u32 {
+    let p = (anim_ms / 250u32) % 4u32
+    if p == 0u32 { return 255u32 }
+    if p == 1u32 { return 210u32 }
+    if p == 2u32 { return 165u32 }
+    210u32
+}
+
+/// In-game tutorial overlay (tut_script frame art + tut_info/task/score
+/// labels): left panel with lesson, task, progress and current line,
+/// plus trainer diagrams and done/retry panels. Called from
+/// gh.game.draw_gameplay.
+pub fn draw_tutorial_hud(mut g: gh.Game) {
+    if g.tut_active == 0u8 { return }
+    let grp = g.tut_group.to_u32()
+    let les = g.tut_lesson.to_u32()
+    let flat = g.tut_flat.to_u32()
+    let dim = gh.draw.rgb(176u32, 152u32, 146u32)
+    let white = gh.draw.rgb(245u32, 238u32, 228u32)
+    let gold = gh.draw.rgb(255u32, 196u32, 72u32)
+    let phase = g.tut_phase.to_u32()
+    // Lefty (tut_script_lefty.milo): panel mirrors to the right edge.
+    let lefty = tutorial_lefty(g)
+    let px = hud_panel_x(lefty)
+    let tx = px + 12
+    gh.draw.fill_rect_a(mut g, px, 8, 344, 168, gh.draw.rgb(10u32, 6u32, 12u32), 215u32)
+    if g.milo_art_loaded != 0u8 {
+        // Lefty flip: tut_script_lefty still, mirrored sampling.
+        let art = gh.ui_practice.tut_detail_art_id_lr(grp, les, g.options.lefty0)
+        if g.options.lefty0 {
+            gh.ui_flow.draw_art_flip(mut g, art, 262, 14, 84, 84, 200u32)
+        } else {
+            gh.ui_flow.draw_art(mut g, art, 262, 14, 84, 84, 200u32)
+        }
+    }
+    gh.draw.fill_rect(mut g, px, 8, 344, 3, gold)
+    gh.draw.draw_text(mut g, "TUTORIAL", tx, 16, 2u32, gold)
+    gh.draw.draw_text(mut g, gh.ui_practice.tut_lesson_name(grp, les), tx, 52, 0u32, white)
+    gh.draw.draw_text(mut g, "TASK: ${gh.ui_practice.tut_lesson_task(grp, les)}", tx, 72, 0u32, gold)
+    gh.draw.draw_text(mut g, progress_text(g), tx, 92, 1u32, white)
+    // Progress bar (tut_score): count/target fill under the progress text.
+    let bar_w = 200i32
+    let frac = if g.tut_kind.to_u32() == KIND_TUNING {
+        let tot = g.tut_lane_hits[0u64] + g.tut_lane_hits[1u64] + g.tut_lane_hits[2u64] + g.tut_lane_hits[3u64] + g.tut_lane_hits[4u64]
+        if tot > 15u32 { 15u32 } else { tot }
+    } else if g.tut_target > 0u32 {
+        let c = if g.tut_count > g.tut_target { g.tut_target } else { g.tut_count }
+        c * 15u32 / g.tut_target
+    } else {
+        0u32
+    }
+    gh.draw.fill_rect(mut g, tx, 110, bar_w, 6, gh.draw.rgb(52u32, 36u32, 44u32))
+    if frac > 0u32 {
+        gh.draw.fill_rect(mut g, tx, 110, bar_w * frac.to_i32() / 15, 6, gold)
+    }
+    if phase == PHASE_INTRO {
+        let _uy = gh.draw.draw_text_wrap(mut g, gh.ui_practice.tut_lesson_info(grp, les), tx, 122, 320, 0u32, white)
+        // tut_script intro highlight / demo frame for this VO step.
+        let sleep_ms = intro_step_sleep_ms(flat, g.tut_step.to_u32())
+        let elapsed = if g.tut_deadline_ms >= g.anim_ms && sleep_ms >= g.tut_deadline_ms - g.anim_ms { sleep_ms - (g.tut_deadline_ms - g.anim_ms) } else if g.anim_ms >= g.tut_deadline_ms { sleep_ms } else { 0u32 }
+        let seg2 = (g.tut_flags & FLAG_SEG2) != 0u32
+        let hl = intro_highlight_at(flat, g.tut_step.to_u32(), seg2, elapsed)
+        if hl != HL_NONE {
+            let lbl = highlight_label(hl)
+            if lbl != "" {
+                gh.draw.draw_text(mut g, lbl, tx, 150, 0u32, gold)
+            }
+            draw_intro_highlight_art(mut g, grp, les, flat, g.tut_step.to_u32(), hl, elapsed, px, lefty)
+        } else {
+            gh.draw.draw_text(mut g, "ENTER: NEXT LINE", tx, 158, 0u32, dim)
+        }
+    } else if phase == PHASE_TRAINER {
+        gh.draw.draw_text(mut g, trainer_expect_text(g), tx, 122, 0u32, white)
+        gh.draw.draw_text(mut g, "ESC PAUSE - 60S LIMIT", tx, 158, 0u32, dim)
+    } else {
+        let _uy = gh.draw.draw_text_wrap(mut g, gh.ui_practice.tut_lesson_info(grp, les), tx, 122, 320, 0u32, white)
+        gh.draw.draw_text(mut g, "ESC PAUSE - R RESTART", tx, 158, 0u32, dim)
+    }
+    if phase == PHASE_TRAINER {
+        draw_trainer_panel(mut g)
+    }
+    if phase == PHASE_DONE {
+        gh.draw.fill_rect_a(mut g, 180, 210, 600, 90, gh.draw.rgb(10u32, 6u32, 12u32), 225u32)
+        gh.draw.draw_text_center(mut g, lesson_done_text(g.tut_flat.to_u32()), 480, 240, 2u32, gold)
+        if is_group_final(flat) && g.milo_art_loaded != 0u8 {
+            // Wrapup scripts show t1_lets_rock over the banner.
+            gh.ui_flow.draw_art(mut g, "xlocz_tut_script_lets_rock", 330, 300, 300, 150, 235u32)
+        }
+        gh.draw.draw_text_center(mut g, "ENTER: CONTINUE", 480, 282, 0u32, dim)
+    }
+    if phase == PHASE_PANEL {
+        gh.draw.fill_rect_a(mut g, 180, 210, 600, 130, gh.draw.rgb(10u32, 6u32, 12u32), 230u32)
+        gh.draw.draw_text_center(mut g, lesson_done_text(g.tut_flat.to_u32()), 480, 228, 2u32, gold)
+        if is_group_final(flat) {
+            gh.draw.draw_text_center(mut g, "GROUP COMPLETE!", 480, 258, 1u32, gold)
+        }
+        let cont = if g.tut_flat.to_u32() >= 5u32 && group_of_flat(g.tut_flat.to_u32()) == 0u32 { "CONTINUE TO TRAINING MENU" } else if (group_of_flat(g.tut_flat.to_u32()) == 1u32 && g.tut_flat.to_u32() >= 9u32) || (group_of_flat(g.tut_flat.to_u32()) == 2u32 && g.tut_flat.to_u32() >= 13u32) { "CONTINUE TO TRAINING MENU" } else { "CONTINUE: NEXT LESSON" }
+        gh.draw.draw_text_center(mut g, cont, 480, 272, 1u32, white)
+        gh.draw.draw_text_center(mut g, "R: REPLAY   Q/BACKSPACE: TRAINING MENU", 480, 304, 0u32, dim)
+    }
+    if phase == PHASE_RETRY {
+        gh.draw.fill_rect_a(mut g, 180, 210, 600, 130, gh.draw.rgb(24u32, 8u32, 10u32), 235u32)
+        gh.draw.draw_text_center(mut g, "LESSON TIMED OUT!", 480, 228, 2u32, gh.draw.rgb(255u32, 90u32, 80u32))
+        if g.tut_phase == PHASE_TRAINER.to_u8() {
+            gh.draw.draw_text_center(mut g, "THE 60 SECOND TRAINER LIMIT RAN OUT", 480, 262, 0u32, white)
+        }
+        gh.draw.draw_text_center(mut g, "ENTER/R: TRY AGAIN", 480, 284, 1u32, white)
+        gh.draw.draw_text_center(mut g, "Q/BACKSPACE: TRAINING MENU", 480, 306, 0u32, dim)
+    }
+}
+
+/// tut_script intro art for the active highlight: demo-frame textures
+/// for the guitar/demo steps, the pulsing tut_arrow for the HUD-element
+/// highlights. Lefty's tut_script_lefty mirrors the guitar panels, so
+/// demo art flips horizontally (HUD-element arrows keep their side).
+fn draw_intro_highlight_art(mut g: gh.Game, grp: u32, les: u32, flat: u32, step: u32, hl: u32, elapsed_ms: u32, px: i32, lefty: bool) {
+    if g.milo_art_loaded == 0u8 { return }
+    let alpha = highlight_alpha(g.anim_ms)
+    let tex = ""
+    if hl == HL_HOPO_DEMO {
+        tex = demo_frame_art(11u32, hopo_demo_frame(step, elapsed_ms))
+    } else if hl == HL_PULLOFF_DEMO {
+        tex = demo_frame_art(13u32, pulloff_demo_frame(step, elapsed_ms))
+    } else if hl == HL_WHAmMY_WRONG {
+        tex = gh.ui_practice.tut_frame_id(1u32, 2u32, 5u32 + (g.anim_ms / 700u32) % 4u32)
+    } else if hl == HL_WHAmMY_RIGHT {
+        tex = gh.ui_practice.tut_frame_id(1u32, 2u32, 1u32 + (g.anim_ms / 700u32) % 4u32)
+    } else if hl == HL_WAIL_GUITAR {
+        tex = "xloc_tut_script_tutorial_guitar"
+    } else if hl == HL_GUITAR && flat == 8u32 {
+        tex = "xlocz_tut_script_tutorial_whammy_01_normal"
+    } else if hl == HL_GUITAR && flat == 11u32 {
+        tex = demo_frame_art(11u32, 0u32)
+    } else if hl == HL_GUITAR {
+        tex = gh.ui_practice.tut_frame_id(grp, les, gh.ui_practice.tut_frame_index(g.anim_ms, gh.ui_practice.tut_frame_count(grp, les)))
+    }
+    if tex != "" {
+        let fidx = gh.ui_flow.tex_idx(tex)
+        let (raw_w, raw_h) = gh.ui_practice.tut_art_size(gh.miloart.tex_width(fidx), gh.miloart.tex_height(fidx))
+        let fh = if raw_h > 150 { 150 } else { raw_h }
+        let fw0 = if raw_h > 150 && raw_h > 0 { raw_w * 150 / raw_h } else { raw_w }
+        let fw = if fw0 < 8 { 8 } else { fw0 }
+        let ax = px + 338 - fw
+        if lefty {
+            gh.miloart.draw_tex_flip(mut g, fidx, ax, 12, fw, fh, 240u32)
+        } else {
+            gh.miloart.draw_tex(mut g, fidx, ax, 12, fw, fh, 240u32)
+        }
+        return
+    }
+    // Arrow highlight over the panel's right edge, pulsing like the
+    // original TransAnim loops on the highlight views.
+    if lefty {
+        gh.ui_flow.draw_art_flip(mut g, "xloc_tut_script_tutorial_arrow", px + 8, 92, 48, 96, alpha)
+    } else {
+        gh.ui_flow.draw_art(mut g, "xloc_tut_script_tutorial_arrow", px + 288, 92, 48, 96, alpha)
+    }
+}
+
+fn draw_trainer_panel(mut g: gh.Game) {
+    let gold = gh.draw.rgb(255u32, 196u32, 72u32)
+    let white = gh.draw.rgb(245u32, 238u32, 228u32)
+    gh.draw.fill_rect_a(mut g, 290, 330, 380, 130, gh.draw.rgb(10u32, 6u32, 12u32), 220u32)
+    gh.draw.fill_rect(mut g, 290, 330, 380, 3, gold)
+    // Lefty mirrors the fret positions (tut_script_lefty fret meshes
+    // are X-mirrored): lane L draws at display slot 4-L.
+    let lefty = tutorial_lefty(g)
+    let lane = 0u32
+    while lane < 5u32 {
+        let disp = gh.orig.track_lane_slot(lane, lefty)
+        let cx = 340 + disp.to_i32() * 68
+        let cy = 392
+        let col = lane_rgb(lane)
+        let held = ((g.held_frets.to_u32() >> lane) & 1u32) != 0u32
+        if held || g.lane_flash[lane.to_u64()] > 0u16 {
+            gh.draw.fill_ellipse(mut g, cx, cy, 24, 16, col)
+        } else {
+            gh.draw.fill_ellipse_ring(mut g, cx, cy, 24, 16, 3, col)
+        }
+        gh.draw.draw_text_center(mut g, lane_word(lane), cx, cy + 22, 0u32, white)
+        if g.tut_kind.to_u32() == KIND_TUNING {
+            gh.draw.draw_text_center(mut g, "${g.tut_lane_hits[lane.to_u64()]}/3", cx, cy - 34, 1u32, gold)
+        }
+        lane += 1u32
+    }
+    let seq = g.tut_seq.to_u32()
+    let mode = if g.tut_kind.to_u32() == KIND_PULLOFF { TRAINER_MODE_PULLOFF } else { TRAINER_MODE_HAMMER }
+    let expect_lane = trainer_expected_lane(mode, seq).to_u32()
+    let expect_disp = gh.orig.track_lane_slot(expect_lane, lefty)
+    gh.draw.fill_ellipse_ring(mut g, 340 + expect_disp.to_i32() * 68, 392, 30, 21, 2, white)
+    gh.draw.draw_text_center(mut g, "${g.tut_count}/${g.tut_target}", 480, 342, 1u32, gold)
+}
+
+// ---- tests ------------------------------------------------------------------------
+
+test "tutorial lesson table matches ui_practice inventory" {
+    assert group_of_flat(0u32) == 0u32 && idx_of_flat(0u32) == 0u32
+    assert group_of_flat(5u32) == 0u32 && idx_of_flat(5u32) == 5u32
+    assert group_of_flat(6u32) == 1u32 && idx_of_flat(9u32) == 3u32
+    assert group_of_flat(10u32) == 2u32 && idx_of_flat(13u32) == 3u32
+    // Script task constants (docs/tutorial_lesson_map.md).
+    assert lesson_target(1u32) == 6u32
+    assert lesson_target(2u32) == 8u32
+    assert lesson_target(3u32) == 6u32
+    assert lesson_target(4u32) == 6u32
+    assert lesson_target(9u32) == 8u32
+    assert lesson_target(11u32) == 3u32
+    assert lesson_target(12u32) == 8u32
+    assert lesson_target(13u32) == 3u32
+    // Backing songs follow the scripts' switch_to_song chain.
+    assert backing_slot(1u32) == 0u32 && backing_slot(2u32) == 1u32
+    assert backing_slot(4u32) == 3u32 && backing_slot(7u32) == 4u32
+    assert backing_slot(8u32) == 5u32 && backing_slot(9u32) == 6u32
+    assert backing_slot(12u32) == 7u32 && backing_slot(13u32) == 8u32
+    assert gh.tutorial_meta.TUT_BACKING_IDS[backing_slot(13u32).to_u64()] == "tutorial206"
+    assert gh.tutorial_meta.chart_index_of_backing(8u32) == 72i32
+    // Names/scripts stay aligned with the training screen.
+    assert gh.ui_practice.tut_lesson_script(2u32, 2u32) == "tutorial_32_sustain.dtb"
+    assert gh.ui_practice.tut_lesson_script(0u32, 5u32) == "tutorial_16_interface.dtb"
+}
+
+test "tutorial intro VO sequences terminate and resolve" {
+    let flat = 0u32
+    while flat < 14u32 {
+        let step = 0u32
+        let last = ""
+        while step < 10u32 {
+            let k = intro_vo_key(flat, step, false)
+            if k == "" { break }
+            assert gh.audio_events.tutorial_vo_key_index(k) >= 0i32
+            last = k
+            step += 1u32
+        }
+        assert intro_vo_key(flat, 12u32, false) == ""
+        let _ = last
+        flat += 1u32
+    }
+    assert intro_vo_key(0u32, 0u32, false) == "main_intro"
+    assert intro_vo_key(0u32, 5u32, false) == "intro_5"
+    assert intro_vo_key(9u32, 4u32, false) == "wail_6"
+    assert intro_vo_key(13u32, 6u32, false) == "pulloff_invite"
+    assert intro_vo_key(13u32, 0u32, true) == "pulloff_real_intro"
+    assert intro_vo_key(13u32, 1u32, true) == ""
+    assert done_vo_key(1u32, true) == "playing_notes_done_perfect"
+    assert done_vo_key(1u32, false) == "playing_notes_done"
+    assert done_vo_key(5u32, false) == "wrapup1_1"
+    assert done_vo2_key(9u32) == "wrapup1_2"
+    assert done_vo2_key(13u32) == "wrapup1_3"
+}
+
+test "tutorial trainer sequences hopo and pulloff" {
+    // Exact TutorialHopoTrain lanes (FUN_0014dd48): hammer [0,1,2],
+    // pull-off [2,1,0]; processed frets are the HIGHEST held lane.
+    assert trainer_expected_lane(TRAINER_MODE_HAMMER, 0u32) == 0i32
+    assert trainer_expected_lane(TRAINER_MODE_HAMMER, 2u32) == 2i32
+    assert trainer_expected_lane(TRAINER_MODE_PULLOFF, 0u32) == 2i32
+    assert trainer_expected_lane(TRAINER_MODE_PULLOFF, 1u32) == 1i32
+    assert trainer_expected_lane(TRAINER_MODE_PULLOFF, 2u32) == 0i32
+    assert highest_lane(0u32) == -1i32
+    assert highest_lane(0b00101u32) == 2i32
+    assert highest_lane(0b10000u32) == 4i32
+    // Hammer-on: strum with green highest, press red, press yellow.
+    let (s1, v1, d1, pr1) = trainer_step(TRAINER_MODE_HAMMER, 0u32, false, -1i32, 0i32, true, 0u32)
+    assert s1 == 1u32 && v1 && !d1 && pr1 == 0i32
+    let (s2, v2, d2, pr2) = trainer_step(TRAINER_MODE_HAMMER, s1, v1, 0i32, 1i32, false, 300u32)
+    assert s2 == 2u32 && v2 && !d2 && pr2 == 1i32
+    let (s3, v3, d3, pr3) = trainer_step(TRAINER_MODE_HAMMER, s2, v2, 1i32, 2i32, false, 600u32)
+    assert s3 == 0u32 && !v3 && d3 && pr3 == 2i32
+    // Strum with red ALSO held (highest=1) does not start hammer-on.
+    let (sw, vw, _dw, pw) = trainer_step(TRAINER_MODE_HAMMER, 0u32, false, -1i32, 1i32, true, 0u32)
+    assert sw == 0u32 && !vw && pw == 1i32
+    // Skipping red (highest 0 -> 2) invalidates; later correct presses
+    // do not revive the sequence without a fresh strum.
+    let (sr, vr, _dr, _pr) = trainer_step(TRAINER_MODE_HAMMER, 1u32, true, 0i32, 2i32, false, 200u32)
+    assert !vr
+    let (_sr2, vr2, _dr2, prr) = trainer_step(TRAINER_MODE_HAMMER, sr, vr, 2i32, 2i32, false, 300u32)
+    assert !vr2 && prr == -1i32
+    // A highest decrease mid hammer-on is ignored, not processed.
+    let (sd, vd, _dd, pd) = trainer_step(TRAINER_MODE_HAMMER, 2u32, true, 2i32, 1i32, false, 200u32)
+    assert sd == 2u32 && vd && pd == -1i32
+    // Releasing every fret between steps keeps the sequence: the
+    // comparison lane is the last PROCESSED lane (+0x70), unchanged
+    // by no-fret frames.
+    let (sg1, vg1, _dg1, pg1) = trainer_step(TRAINER_MODE_HAMMER, 1u32, true, 0i32, -1i32, false, 200u32)
+    assert sg1 == 1u32 && vg1 && pg1 == -1i32
+    let (sg2, vg2, _dg2, pg2) = trainer_step(TRAINER_MODE_HAMMER, sg1, vg1, 0i32, 1i32, false, 400u32)
+    assert sg2 == 2u32 && vg2 && pg2 == 1i32
+    // Pull-off: strum with yellow highest, let go to red, let go to green.
+    let (p1, pv1, _pd1, pp1) = trainer_step(TRAINER_MODE_PULLOFF, 0u32, false, -1i32, 2i32, true, 0u32)
+    assert p1 == 1u32 && pv1 && pp1 == 2i32
+    let (p2, pv2, _pd2, pp2) = trainer_step(TRAINER_MODE_PULLOFF, p1, pv1, 2i32, 1i32, false, 300u32)
+    assert p2 == 2u32 && pv2 && pp2 == 1i32
+    let (p3, pv3, pd3, pp3) = trainer_step(TRAINER_MODE_PULLOFF, p2, pv2, 1i32, 0i32, false, 600u32)
+    assert p3 == 0u32 && !pv3 && pd3 && pp3 == 0i32
+    // Pull-off: releasing yellow with only green held (highest 2 -> 0)
+    // skips red and invalidates; an increase mid-sequence invalidates.
+    let (_px, pvx, _pdx, _ppx) = trainer_step(TRAINER_MODE_PULLOFF, 1u32, true, 2i32, 0i32, false, 200u32)
+    assert !pvx
+    let (_py, pvy, _pdy, ppy) = trainer_step(TRAINER_MODE_PULLOFF, 1u32, true, 1i32, 2i32, false, 200u32)
+    assert !pvy && ppy == -1i32
+    // Strum with nothing held resets; strum restarts mid-sequence.
+    let (sz, vz, _dz, pz) = trainer_step(TRAINER_MODE_PULLOFF, 1u32, true, 2i32, -1i32, true, 100u32)
+    assert sz == 0u32 && !vz && pz == -1i32
+    // 1000ms sequence window (FUN_0014e518): >1000ms invalidates.
+    let (_st, vt, _dt, pt) = trainer_step(TRAINER_MODE_HAMMER, 1u32, true, 0i32, 1i32, false, 1001u32)
+    assert !vt && pt == -1i32
+    let (st2, vt2, _dt2, _pt2) = trainer_step(TRAINER_MODE_HAMMER, 1u32, true, 0i32, 1i32, false, 1000u32)
+    assert vt2 && st2 == 2u32
+    // Tuning: each fret 3x.
+    assert !tuning_all_tuned([3u32, 3u32, 3u32, 3u32, 2u32], 3u32)
+    assert tuning_all_tuned([3u32, 3u32, 3u32, 3u32, 3u32], 3u32)
+    assert tuning_all_tuned([9u32, 3u32, 4u32, 3u32, 5u32], 3u32)
+}
+
+test "tutorial grading alignment diff held hopo swing wail" {
+    // hopo_callback counts only unstrummed hopoable hits.
+    assert hopo_hit_counts(true, false)
+    assert !hopo_hit_counts(true, true)
+    assert !hopo_hit_counts(false, false)
+    // swingAtHopo: pending hopoable note inside the 100ms slop.
+    assert swing_vo_allowed(true, 100u32, true)
+    assert !swing_vo_allowed(true, 101u32, true)
+    assert !swing_vo_allowed(true, 0u32, false)
+    assert !swing_vo_allowed(false, 0u32, true)
+    // tut_13 gem_miss: correct-lane miss within 500ms = near miss;
+    // same-note fires on the 4th consecutive correct-lane miss, once.
+    let (n1, s1, l1, r1, f1) = diff_miss_outcome(1i32, 1u32, 300u32, -1i32, 1u32, false)
+    assert n1 && !s1 && l1 == 1i32 && r1 == 1u32 && !f1
+    let (_n2, _s2, _l2, r2, _f2) = diff_miss_outcome(1i32, 1u32, 300u32, l1, r1, f1)
+    assert r2 == 2u32
+    let (_n3, _s3, _l3, r3, _f3) = diff_miss_outcome(1i32, 1u32, 900u32, l1, r2, f1)
+    assert r3 == 3u32
+    let (n4, s4, _l4, r4, f4) = diff_miss_outcome(1i32, 1u32, 300u32, l1, r3, f1)
+    assert n4 && s4 && r4 == 4u32 && f4
+    let (_n5, s5, _l5, _r5, f5) = diff_miss_outcome(1i32, 1u32, 300u32, l1, r4, f4)
+    assert !s5 && f5
+    // Wrong lane or no lane attempted: no near miss, no rep tracking.
+    let (nw, _sw, lw, rw, _fw) = diff_miss_outcome(2i32, 1u32, 100u32, l1, r4, f4)
+    assert !nw && lw == l1 && rw == r4
+    let (nn, _sn, _ln, _rn, _fn) = diff_miss_outcome(-1i32, 1u32, 100u32, -1i32, 1u32, false)
+    assert !nn
+    // Wrong timing (>=500ms) on the right lane: no near miss, but the
+    // rep counter still advances (the script's cond is lane-only).
+    let (nt, _st, _lt, rt, _ft) = diff_miss_outcome(1i32, 1u32, 500u32, 1i32, 1u32, false)
+    assert !nt && rt == 2u32
+    // Wail deploy: 0.01 rate => 100 beats full (50000ms at 500ms/beat),
+    // half meter 25000ms; normal 0.125 rate matches deploy_on_input.
+    assert gh.tutorial_meta.WAIL_DEPLOY_RATE_MILLI == 10u32
+    assert deploy_ms_for_rate(1000u32, 125u32) == 4000u32
+    assert deploy_ms_for_rate(500u32, 125u32) == 2000u32
+    assert wail_deploy_ms(1000u32) == 50000u32
+    assert wail_deploy_ms(500u32) == 25000u32
+    assert wail_deploy_ms(0u32) == 0u32
+    assert deploy_ms_for_rate(1000u32, 0u32) == 0u32
+}
+
+test "tutorial group gating from tutorials_done" {
+    let m0 = 0u32
+    assert tutorials_done_groups(m0) == 0u32
+    assert group_unlocked_mask(m0, false, 0u32)
+    assert !group_unlocked_mask(m0, false, 1u32)
+    assert !group_unlocked_mask(m0, false, 2u32)
+    // Lockout opt-out unlocks everything (port fallback).
+    assert group_unlocked_mask(m0, true, 2u32)
+    // Completing the basic group (flats 0..5) unlocks tut_2 only.
+    let m1 = 0b111111u32
+    assert group_done_mask(m1, 0u32) && !group_done_mask(m1, 1u32)
+    assert tutorials_done_groups(m1) == 1u32
+    assert group_unlocked_mask(m1, false, 1u32)
+    assert !group_unlocked_mask(m1, false, 2u32)
+    // + star group (flats 6..9) unlocks tut_3.
+    let m2 = m1 | 0b1111u32 << 6u32
+    assert tutorials_done_groups(m2) == 2u32
+    assert group_unlocked_mask(m2, false, 2u32)
+    // A missing basic lesson keeps tut_2 locked even with later bits.
+    let m3 = m2 & ~(1u32 << 3u32)
+    assert tutorials_done_groups(m3) == 0u32
+    assert !group_unlocked_mask(m3, false, 1u32)
+    assert gh.tutorial_meta.TUT_GROUP2_DONE_MIN == 1u32
+    assert gh.tutorial_meta.TUT_GROUP3_DONE_MIN == 2u32
+    assert is_group_final(5u32) && is_group_final(9u32) && is_group_final(13u32)
+    assert !is_group_final(0u32) && !is_group_final(12u32)
+}
+
+test "tutorial intro highlights and demo frames" {
+    // Script highlight views per VO step (docs/tutorial_lesson_map.md).
+    assert intro_highlight(0u32, 2u32, false) == HL_FRET
+    assert intro_highlight(0u32, 3u32, false) == HL_STRUM
+    assert intro_highlight(1u32, 0u32, false) == HL_NOTE
+    assert intro_highlight_at(1u32, 0u32, false, 5499u32) == HL_NOTE
+    assert intro_highlight_at(1u32, 0u32, false, 5500u32) == HL_NOW
+    assert intro_highlight(3u32, 0u32, false) == HL_LONG_NOTE
+    assert intro_highlight(4u32, 0u32, false) == HL_CHORD
+    assert intro_highlight(5u32, 1u32, false) == HL_ROCK
+    assert intro_highlight(5u32, 6u32, false) == HL_STAR
+    assert intro_highlight(5u32, 7u32, false) == HL_SCORE
+    assert intro_highlight(6u32, 1u32, false) == HL_STAR
+    assert intro_highlight(8u32, 1u32, false) == HL_WHAmMY_WRONG
+    assert intro_highlight(8u32, 2u32, false) == HL_WHAmMY_RIGHT
+    assert intro_highlight(9u32, 0u32, false) == HL_STAR
+    assert intro_highlight(9u32, 1u32, false) == HL_WAIL_GUITAR
+    assert intro_highlight(13u32, 2u32, false) == HL_PULLOFF_DEMO
+    assert intro_highlight(13u32, 0u32, true) == HL_NONE
+    assert intro_highlight(12u32, 0u32, false) == HL_NONE
+    // t3_hopo_anim set_frame sequences from tutorial_31/33.
+    assert hopo_demo_frame(1u32, 0u32) == 1u32 && hopo_demo_frame(1u32, 1999u32) == 1u32
+    assert hopo_demo_frame(1u32, 2000u32) == 2u32
+    assert hopo_demo_frame(2u32, 0u32) == 3u32 && hopo_demo_frame(3u32, 0u32) == 4u32
+    assert hopo_demo_frame(4u32, 0u32) == 0u32
+    assert pulloff_demo_frame(2u32, 0u32) == 11u32 && pulloff_demo_frame(2u32, 3000u32) == 12u32
+    assert pulloff_demo_frame(3u32, 0u32) == 13u32 && pulloff_demo_frame(4u32, 0u32) == 14u32
+    assert pulloff_demo_frame(5u32, 0u32) == 5u32 && pulloff_demo_frame(5u32, 3000u32) == 6u32
+    assert pulloff_demo_frame(5u32, 4000u32) == 7u32 && pulloff_demo_frame(5u32, 5500u32) == 8u32
+    assert pulloff_demo_frame(5u32, 7000u32) == 9u32 && pulloff_demo_frame(6u32, 0u32) == 5u32
+    // Demo frame textures resolve in the packed milo art.
+    assert gh.miloart.tex_index(demo_frame_art(11u32, 1u32)) >= 0i32
+    assert gh.miloart.tex_index(demo_frame_art(11u32, 3u32)) >= 0i32
+    assert gh.miloart.tex_index(demo_frame_art(13u32, 11u32)) >= 0i32
+    assert gh.miloart.tex_index(demo_frame_art(13u32, 13u32)) >= 0i32
+    assert gh.miloart.tex_index(demo_frame_art(13u32, 12u32)) >= 0i32
+    assert gh.miloart.tex_index("xlocz_tut_script_lets_rock") >= 0i32
+    assert gh.miloart.tex_index("xloc_tut_script_tutorial_arrow") >= 0i32
+    // Lefty panel mirrors to the right edge (tut_script_lefty).
+    assert hud_panel_x(false) == 12 && hud_panel_x(true) == 604
+}
+
+test "tutorial feedback VO pending queue codes" {
+    assert pending_bank_code("hit_vo") == VO_PENDING_BANK_HIT
+    assert pending_bank_code("great_hit_vo") == VO_PENDING_BANK_GREAT
+    assert pending_bank_code("near_miss_vo") == VO_PENDING_BANK_NEAR
+    assert pending_bank_code("tuning_hit_vo") == VO_PENDING_BANK_TUNING
+    assert pending_bank_code("timeout_vo") == VO_PENDING_NONE
+    assert pending_bank_key(VO_PENDING_BANK_GREAT) == "great_hit_vo"
+    assert pending_bank_key(VO_PENDING_ONESHOT_BASE) == ""
+    assert vo_pending_is_bank(1u32) && vo_pending_is_bank(4u32)
+    assert !vo_pending_is_bank(0u32) && !vo_pending_is_bank(100u32)
+    let c = pending_oneshot_code("diff_notes_same_note")
+    assert c >= VO_PENDING_ONESHOT_BASE
+    assert pending_oneshot_code("no_such_key") == VO_PENDING_NONE
+    assert bank_stream_for("hit_vo", 0u32) >= 0i32
+}
+
+test "tutorial VO durations and feedback bank rotation" {
+    // intro_1 is VO key index 1; its decoded VGS duration drives the
+    // WAIT_FOR_VO pacing in play_vo (dur + gap).
+    let st = gh.audio_events.tutorial_vo_key_stream(1u32, 0u32)
+    assert st >= 0i32
+    assert vo_key_dur_ms("intro_1", 0u32) == gh.tutorial_meta.vo_dur_ms(st.to_u32())
+    assert vo_key_dur_ms("intro_1", 0u32) > 1000u32
+    // Feedback banks rotate through their streams (hit_vo vgood1..10).
+    assert bank_stream_count("hit_vo") == 10u32
+    assert bank_stream_count("great_hit_vo") == 12u32
+    assert bank_stream_count("near_miss_vo") == 9u32
+    assert bank_stream_count("timeout_vo") == 3u32
+    assert bank_stream_count("tuning_hit_vo") == 5u32
+    assert bank_stream_for("hit_vo", 0u32) == bank_stream_for("hit_vo", 10u32)
+    assert bank_stream_for("hit_vo", 0u32) != bank_stream_for("hit_vo", 1u32)
+    assert bank_stream_for("no_such_key", 0u32) == -1i32
+    assert bank_stream_count("no_such_key") == 0u32
+    // Placeholder streams pace by their bleep duration but queue no
+    // playable event (hosts stay silent for placeholder_bleep);
+    // unknown keys fall back to 800ms pacing.
+    assert vo_key_dur_ms("no_such_key", 0u32) == 800u32
+    let ph = gh.audio_events.tutorial_vo_key_stream(gh.audio_events.tutorial_vo_key_index("diff_notes_4").to_u32(), 0u32)
+    assert ph >= 0i32
+    assert vo_key_dur_ms("diff_notes_4", 0u32) == gh.tutorial_meta.vo_dur_ms(ph.to_u32())
+    assert gh.audio_events.tutorial_vo_event_id(ph.to_u32()) == gh.audio_events.SFX_NONE
+    assert gh.audio_events.tutorial_vo_stream_name(ph.to_u32()) == ""
+    // Dynamic VO range resolves real streams by index.
+    let ev = gh.audio_events.tutorial_vo_event_id(st.to_u32())
+    assert ev == gh.audio_events.SFX_TUTORIAL_VO_BASE + st.to_u32()
+    assert gh.audio_events.sfx_name(ev) == gh.audio_events.tutorial_vo_stream_name(st.to_u32())
+    assert gh.audio_events.sfx_gain_milli(ev) == gh.audio_events.GAIN_TUTORIAL_VO_MILLI
+}
+
+test "tutorial timeout clock-held and done mask helpers" {
+    // END_OF_SONG_PERCENT = 97 backstop.
+    assert timeout_reached(9700u32, 10000u32)
+    assert !timeout_reached(9699u32, 10000u32)
+    assert !timeout_reached(999999u32, 0u32)
+    // Virtual clock held during intro/trainer/done/retry phases and
+    // for the VO-only kinds; free during an active chart task.
+    assert phase_clock_held(PHASE_INTRO, KIND_NOTES)
+    assert phase_clock_held(PHASE_TRAINER, KIND_TUNING)
+    assert phase_clock_held(PHASE_DONE, KIND_NOTES)
+    assert phase_clock_held(PHASE_RETRY, KIND_NOTES)
+    assert phase_clock_held(PHASE_ACTIVE, KIND_INTERFACE)
+    assert phase_clock_held(PHASE_ACTIVE, KIND_INTRO_ONLY)
+    assert !phase_clock_held(PHASE_ACTIVE, KIND_NOTES)
+    assert !phase_clock_held(PHASE_ACTIVE, KIND_WAIL)
+    // Done bitmask (persisted in career save v2 tut_done).
+    let m = done_mask_add(done_mask_add(0u32, 0u32), 13u32)
+    assert done_mask_has(m, 0u32) && done_mask_has(m, 13u32)
+    assert !done_mask_has(m, 5u32)
+    assert !done_mask_has(m, 14u32)
+    assert done_mask_add(m, 14u32) == m
+    assert done_mask_add(m, 0u32) == m
+}

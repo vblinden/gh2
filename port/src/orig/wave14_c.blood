@@ -1,0 +1,1386 @@
+namespace gh.orig
+
+// Wave 14-C: dedicated faithful translations of eight previously
+// comment/callee-only originals. Pointer-heavy originals run on explicit
+// word storage: allocators bump through arenas, freed handles go on free
+// lists, vtable dispatches go through handler-id tables that write the
+// target object's fields, and lookups search entry tables. Control flow
+// and data movement mirror the originals.
+
+// ---------------------------------------------------------------------
+// FUN_001a2568: rebuild the display list at +0x2d0 from the node chain
+// at +0x110 (only when +0x1e8 is non-zero). Each strip holds at most
+// 127 nodes (0x7f): an 8-word zeroed header (word3 = count word,
+// word4 = count), then one 8-word vertex per node copying words
+// 0,1,2,3,8,9,10 and word24 converted to f32 and halved, a terminator
+// word (0x140005cc for the first strip, 0x17000000 later) and three
+// zero words. Node "next" is node word 0x1b, kept as a next index
+// (-1 = null). The old +0x2d0 handle is freed first (onto freed_handles)
+// and cleared.
+@repr(C) @derive(Copy)
+pub struct W14cNode2568 {
+    pub w0: i32 = 0i32,
+    pub w1: i32 = 0i32,
+    pub w2: i32 = 0i32,
+    pub w3: i32 = 0i32,
+    pub w8: i32 = 0i32,
+    pub w9: i32 = 0i32,
+    pub w10: i32 = 0i32,
+    pub w24: i32 = 0i32,
+    pub next: i32 = -1i32,
+}
+
+@repr(C) @derive(Copy)
+pub struct W14cDisp2568 {
+    pub nodes: [W14cNode2568; 256] = [W14cNode2568 {}; 256],
+    pub out: [i32; 4096] = [0i32; 4096],
+    pub self_id: i32 = 0i32,
+    pub head: i32 = -1i32,
+    pub field_1e8: i32 = 0i32,
+    pub field_2d0: i32 = 0i32,
+    pub field_2d4: i32 = 0i32,
+    pub adj_50: i32 = 0i32,
+    pub next_handle: i32 = 0x30001i32,
+    pub context_value: i32 = 0i32,
+    pub global_adc0: i32 = 0i32,
+    pub global_adc4: bool = false,
+    pub freed_handles: [i32; 8] = [0i32; 8],
+    pub freed_len: u32 = 0u32,
+    pub context_active: bool = false,
+    pub writing: bool = false,
+    pub handle_bytes: i32 = 0i32,
+    pub flush_end: i32 = 0i32,
+    pub vt_slot54_handler: i32 = 0i32,
+    pub target_handle: i32 = 0i32,
+    pub target_units: i32 = 0i32,
+}
+
+fn w14c_dispatch_slot54(mut s: W14cDisp2568) {
+    if s.vt_slot54_handler == 1i32 {
+        s.target_handle = s.field_2d0
+        s.target_units = s.field_2d4
+    }
+}
+
+/// FUN_001a2568: free old +0x2d0, then (when the +0x110 chain and
+/// +0x1e8 are both present) lazily create the global context, allocate
+/// a 0x30000 handle (bumped from next_handle), emit strips of at most
+/// 127 nodes as described on W14cDisp2568, store the unit count at
+/// +0x2d4, size/flush/unlock (handle_bytes/flush_end, writing cleared),
+/// and dispatch through *(self+0xc) slot+0x54 with the +0x50 adjustment:
+/// handler 1 stores the handle and unit count into the target object
+/// (target_handle/target_units).
+pub fn disp_list_build_001a2568(mut s: W14cDisp2568) {
+    if s.freed_len < 8u32 {
+        s.freed_handles[s.freed_len.to_u64()] = s.field_2d0
+        s.freed_len += 1u32
+    }
+    s.field_2d0 = 0i32
+    if s.head >= 0i32 && s.field_1e8 != 0i32 {
+        if !s.global_adc4 {
+            s.global_adc0 = s.context_value
+            s.global_adc4 = true
+        }
+        let first = true
+        s.context_active = true
+        s.field_2d0 = s.next_handle
+        s.next_handle += 0x30000i32
+        s.writing = true
+        let out_pos = 0i32
+        let cur = s.head
+        while true {
+            let strip = out_pos
+            let z = 0i32
+            while z < 8i32 {
+                s.out[(strip + z).to_u64()] = 0i32
+                z += 1i32
+            }
+            let count = 0i32
+            let dst = strip + 8i32
+            if cur >= 0i32 {
+                while true {
+                    if cur < 0i32 || cur >= 256i32 { break }
+                    let node = s.nodes[cur.to_u64()]
+                    count += 1i32
+                    s.out[dst.to_u64()] = node.w0
+                    s.out[(dst + 1i32).to_u64()] = node.w1
+                    s.out[(dst + 2i32).to_u64()] = node.w2
+                    s.out[(dst + 3i32).to_u64()] = node.w3
+                    s.out[(dst + 4i32).to_u64()] = node.w8
+                    s.out[(dst + 5i32).to_u64()] = node.w9
+                    s.out[(dst + 6i32).to_u64()] = node.w10
+                    s.out[(dst + 7i32).to_u64()] = std.f32.to_bits(node.w24.to_f32() * 0.5f32).to_i32()
+                    dst += 8i32
+                    cur = node.next
+                    if count > 0x7ei32 || cur < 0i32 { break }
+                }
+            }
+            s.out[(strip + 4i32).to_u64()] = count
+            s.out[(strip + 3i32).to_u64()] = (((count.to_u32() * 2u32 + 1u32) << 16u32) | 0x6c008000u32).to_i32()
+            if first {
+                s.out[dst.to_u64()] = 0x140005cci32
+                first = false
+            } else {
+                s.out[dst.to_u64()] = 0x17000000i32
+            }
+            s.out[(dst + 1i32).to_u64()] = 0i32
+            s.out[(dst + 2i32).to_u64()] = 0i32
+            s.out[(dst + 3i32).to_u64()] = 0i32
+            out_pos = dst + 4i32
+            if cur < 0i32 { break }
+        }
+        let units = out_pos / 4i32
+        let bytes = units * 0x10i32
+        s.field_2d4 = units
+        s.handle_bytes = bytes
+        s.flush_end = bytes - 1i32
+        s.writing = false
+        w14c_dispatch_slot54(mut s)
+    }
+}
+
+test "wave14c FUN_001a2568 two-node strip, terminator and sizes" {
+    let s = W14cDisp2568 {}
+    s.head = 0i32
+    s.field_1e8 = 7i32
+    s.field_2d0 = 555i32
+    s.context_value = 0x41i32
+    s.self_id = 1000i32
+    s.adj_50 = 32i32
+    s.vt_slot54_handler = 1i32
+    s.nodes[0].w0 = 10i32
+    s.nodes[0].w1 = 11i32
+    s.nodes[0].w2 = 12i32
+    s.nodes[0].w3 = 13i32
+    s.nodes[0].w8 = 18i32
+    s.nodes[0].w9 = 19i32
+    s.nodes[0].w10 = 20i32
+    s.nodes[0].w24 = 24i32
+    s.nodes[0].next = 1i32
+    s.nodes[1].w0 = 30i32
+    s.nodes[1].w1 = 31i32
+    s.nodes[1].w2 = 32i32
+    s.nodes[1].w3 = 33i32
+    s.nodes[1].w8 = 38i32
+    s.nodes[1].w9 = 39i32
+    s.nodes[1].w10 = 40i32
+    s.nodes[1].w24 = 10i32
+    s.nodes[1].next = -1i32
+    s.out[0] = 999i32
+    disp_list_build_001a2568(mut s)
+    assert s.freed_len == 1u32 && s.freed_handles[0] == 555i32 && s.field_2d0 == 0x30001i32 && s.next_handle == 0x30001i32 + 0x30000i32
+    assert s.global_adc0 == 0x41i32 && s.context_active == true && s.writing == false
+    assert s.out[0] == 0i32 && s.out[1] == 0i32 && s.out[2] == 0i32 && s.out[4] == 2i32 && s.out[5] == 0i32
+    assert s.out[3] == (0x6c058000u32).to_i32()
+    assert s.out[8] == 10i32 && s.out[9] == 11i32 && s.out[12] == 18i32 && s.out[14] == 20i32
+    assert s.out[15] == std.f32.to_bits(12.0f32).to_i32()
+    assert s.out[16] == 30i32 && s.out[23] == std.f32.to_bits(5.0f32).to_i32()
+    assert s.out[24] == 0x140005cci32 && s.out[25] == 0i32 && s.out[26] == 0i32 && s.out[27] == 0i32
+    assert s.field_2d4 == 7i32 && s.handle_bytes == 112i32 && s.flush_end == 111i32
+    assert s.target_handle == 0x30001i32 && s.target_units == 7i32
+}
+
+test "wave14c FUN_001a2568 inactive branches only free the old handle" {
+    let a = W14cDisp2568 {}
+    a.field_2d0 = 88i32
+    a.field_1e8 = 3i32
+    disp_list_build_001a2568(mut a)
+    assert a.freed_len == 1u32 && a.freed_handles[0] == 88i32 && a.field_2d0 == 0i32 && a.field_2d4 == 0i32 && a.next_handle == 0x30001i32
+    let b = W14cDisp2568 {}
+    b.head = 0i32
+    b.field_2d0 = 9i32
+    disp_list_build_001a2568(mut b)
+    assert b.freed_len == 1u32 && b.freed_handles[0] == 9i32 && b.target_handle == 0i32 && b.out[8] == 0i32
+}
+
+test "wave14c FUN_001a2568 strip cap of 127 spills into a second strip" {
+    let s = W14cDisp2568 {}
+    s.head = 0i32
+    s.field_1e8 = 1i32
+    s.next_handle = 42i32
+    let i = 0i32
+    while i < 130i32 {
+        s.nodes[i.to_u64()].w0 = 5000i32 + i
+        s.nodes[i.to_u64()].w24 = 2i32
+        if i < 129i32 { s.nodes[i.to_u64()].next = i + 1i32 }
+        i += 1i32
+    }
+    disp_list_build_001a2568(mut s)
+    assert s.out[4] == 127i32 && s.out[3] == (0x6c008000u32 | (255u32 << 16u32)).to_i32()
+    assert s.out[1024] == 0x140005cci32
+    assert s.out[(1028i32 + 4i32).to_u64()] == 3i32
+    assert s.out[(1028i32 + 3i32).to_u64()] == (0x6c008000u32 | (7u32 << 16u32)).to_i32()
+    assert s.out[1060] == 0x17000000i32 && s.out[1036] == 5127i32
+    assert s.field_2d4 == 266i32 && s.handle_bytes == 4256i32 && s.flush_end == 4255i32 && s.field_2d0 == 42i32
+}
+
+// ---------------------------------------------------------------------
+// FUN_0022ac40: object initializer for a 0x180-byte object. With a
+// non-zero flag it self-links the internal nodes at word offsets
+// 0x30/0x40/0x54/0x5e, copies the 0x80-byte template table to a stack
+// buffer, repoints the node at word 0x31 to that copy, derives the
+// +8 template adjustment, then (both paths) copies the second
+// template, writes the +0x41/+0/+1 template pointers, and finishes
+// with the fixed suffix assignments (several fields written twice;
+// only the last write survives, kept here in original order).
+// Pointer stores are u64 stores into the object word array when the
+// target is object-internal, otherwise into the sparse external memory
+// ext_ptrs/ext_vals.
+@repr(C) @derive(Copy)
+pub struct W14cObj2ac40 {
+    pub words: [i32; 96] = [0i32; 96],
+    pub obj_id: i32 = 4096i32,
+    pub tmpl_a: [i32; 32] = [0i32; 32],
+    pub tmpl_b: [i32; 32] = [0i32; 32],
+    pub tmpl_c: [i32; 32] = [0i32; 32],
+    pub stack_a: [i32; 32] = [0i32; 32],
+    pub stack_b: [i32; 32] = [0i32; 32],
+    pub stack_c: [i32; 32] = [0i32; 32],
+    pub stack_a_addr: i32 = 0x7a0000i32,
+    pub stack_b_addr: i32 = 0x7b0000i32,
+    pub stack_c_addr: i32 = 0x7c0000i32,
+    pub stack_d_addr: i32 = 0x7d0000i32,
+    pub dat_15b8: i32 = 0i32,
+    pub adj_15b8: i32 = 0i32,
+    pub ext_ptrs: [i32; 8] = [0i32; 8],
+    pub ext_vals: [i32; 8] = [0i32; 8],
+    pub ext_len: u32 = 0u32,
+}
+
+fn w14c_i16_of_2ac40(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffffu32
+    if u >= 0x8000u32 { u.to_i32() - 0x10000i32 } else { u.to_i32() }
+}
+
+fn w14c_store_u64_2ac40(mut s: W14cObj2ac40, ptr: i32, value: i32) {
+    if ptr >= s.obj_id && ptr < s.obj_id + 0x180i32 {
+        let idx = (ptr - s.obj_id) / 4i32
+        if idx >= 0i32 && idx < 96i32 {
+            s.words[idx.to_u64()] = value
+            if idx + 1i32 < 96i32 { s.words[(idx + 1i32).to_u64()] = 0i32 }
+            return
+        }
+    }
+    let i = 0u32
+    while i < s.ext_len {
+        if s.ext_ptrs[i.to_u64()] == ptr {
+            s.ext_vals[i.to_u64()] = value
+            return
+        }
+        i += 1u32
+    }
+    if s.ext_len < 8u32 {
+        s.ext_ptrs[s.ext_len.to_u64()] = ptr
+        s.ext_vals[s.ext_len.to_u64()] = value
+        s.ext_len += 1u32
+    }
+}
+
+/// FUN_0022ac40: initialise the object (see W14cObj2ac40). A zero flag
+/// skips the self-link/template-A block and instead copies the third
+/// template for the *word0 store. Returns the object id.
+pub fn obj_init_0022ac40(mut s: W14cObj2ac40, flag: i32) -> i32 {
+    let node54 = s.obj_id + 0x54i32 * 4i32
+    let node5e = s.obj_id + 0x5ei32 * 4i32
+    if flag != 0i32 {
+        s.words[1] = node5e
+        s.words[0x31] = node5e
+        s.words[0x40] = node54
+        s.words[0x30] = node54
+        s.words[0x5e] = node54
+        s.words[0] = node54
+        let p31 = s.words[0x31]
+        w14c_store_u64_2ac40(mut s, p31, 0x3e15b0i32)
+        let i = 0i32
+        while i < 32i32 {
+            s.stack_a[i.to_u64()] = s.tmpl_a[i.to_u64()]
+            i += 1i32
+        }
+        w14c_store_u64_2ac40(mut s, p31, s.stack_a_addr)
+        let first_word = s.words[((p31 - s.obj_id) / 4i32).to_u64()]
+        s.adj_15b8 = s.dat_15b8 + (w14c_i16_of_2ac40(p31) - (w14c_i16_of_2ac40(first_word) - 8i32))
+        if p31 >= s.obj_id && p31 < s.obj_id + 0x180i32 {
+            let idx = (p31 - s.obj_id) / 4i32
+            if idx + 1i32 >= 0i32 && idx + 1i32 < 96i32 { s.words[(idx + 1i32).to_u64()] = 0x3e1598i32 }
+        }
+    }
+    let p40 = s.words[0x40]
+    w14c_store_u64_2ac40(mut s, p40, 0x3e8828i32)
+    let j = 0i32
+    while j < 32i32 {
+        s.stack_b[j.to_u64()] = s.tmpl_b[j.to_u64()]
+        j += 1i32
+    }
+    w14c_store_u64_2ac40(mut s, p40, s.stack_b_addr)
+    s.words[0x41] = 0x3e87f8i32
+    w14c_store_u64_2ac40(mut s, s.words[0], 0x3ec8d8i32)
+    w14c_store_u64_2ac40(mut s, s.words[1] + 4i32, 0x3ec8c0i32)
+    if flag == 0i32 {
+        let k = 0i32
+        while k < 32i32 {
+            s.stack_c[k.to_u64()] = s.tmpl_c[k.to_u64()]
+            k += 1i32
+        }
+        w14c_store_u64_2ac40(mut s, s.words[0], s.stack_c_addr)
+        w14c_store_u64_2ac40(mut s, s.words[1] + 4i32, s.stack_d_addr)
+    }
+    s.words[0x44] = 0x3ec108i32
+    s.words[0x3d] = 0x3ec858i32
+    s.words[0x41] = 0x3ec828i32
+    s.words[0x2e] = 0x3ec8a8i32
+    s.words[0x45] = s.words[0]
+    s.words[0x46] = 0i32
+    s.words[0x47] = 0x3ebbe8i32
+    s.words[0x44] = 0x3ec0e0i32
+    s.words[0x48] = s.words[0]
+    s.words[0x49] = 0i32
+    s.words[0x4a] = 0x3e3b98i32
+    s.words[0x47] = 0x3ebbc0i32
+    s.words[0x4b] = s.words[0]
+    s.words[0x4c] = 0i32
+    s.words[0x4a] = 0x3e3b70i32
+    s.words[0x4d] = 1i32
+    s.words[0x4e] = 0x41200000i32
+    s.words[0x4f] = 0x42c80000i32
+    s.words[0x51] = (0xc2200000u32).to_i32()
+    s.words[0x50] = 0i32
+    s.obj_id
+}
+
+test "wave14c FUN_0022ac40 construct path links, copies and suffix writes" {
+    let s = W14cObj2ac40 {}
+    let i = 0i32
+    while i < 32i32 {
+        s.tmpl_a[i.to_u64()] = 1000i32 + i
+        s.tmpl_b[i.to_u64()] = 2000i32 + i
+        s.tmpl_c[i.to_u64()] = 3000i32 + i
+        i += 1i32
+    }
+    s.dat_15b8 = 100i32
+    let r = obj_init_0022ac40(mut s, 1i32)
+    assert r == 4096i32 && s.ext_len == 0u32
+    assert s.words[1] == 4472i32 && s.words[0x31] == 4472i32 && s.words[0x40] == 4432i32
+    assert s.words[0x30] == 4432i32 && s.words[0] == 4432i32 && s.words[0x5e] == s.stack_a_addr
+    assert s.stack_a[0] == 1000i32 && s.stack_a[31] == 1031i32 && s.stack_b[5] == 2005i32 && s.stack_c[0] == 0i32
+    assert s.adj_15b8 == 4580i32
+    assert s.words[84] == 0x3ec8d8i32 && s.words[85] == 0i32 && s.words[95] == 0x3ec8c0i32
+    assert s.words[0x44] == 0x3ec0e0i32 && s.words[0x3d] == 0x3ec858i32 && s.words[0x41] == 0x3ec828i32
+    assert s.words[0x2e] == 0x3ec8a8i32 && s.words[0x45] == 4432i32 && s.words[0x46] == 0i32
+    assert s.words[0x47] == 0x3ebbc0i32 && s.words[0x48] == 4432i32 && s.words[0x49] == 0i32
+    assert s.words[0x4a] == 0x3e3b70i32 && s.words[0x4b] == 4432i32 && s.words[0x4c] == 0i32
+    assert s.words[0x4d] == 1i32 && s.words[0x4e] == 0x41200000i32 && s.words[0x4f] == 0x42c80000i32
+    assert s.words[0x51] == (0xc2200000u32).to_i32() && s.words[0x50] == 0i32
+}
+
+test "wave14c FUN_0022ac40 zero flag uses preset pointers and third template" {
+    let s = W14cObj2ac40 {}
+    s.words[0] = 4432i32
+    s.words[1] = 4472i32
+    s.words[0x40] = 4432i32
+    let i = 0i32
+    while i < 32i32 {
+        s.tmpl_c[i.to_u64()] = 3000i32 + i
+        i += 1i32
+    }
+    let r = obj_init_0022ac40(mut s, 0i32)
+    assert r == 4096i32 && s.adj_15b8 == 0i32 && s.stack_a[0] == 0i32
+    assert s.stack_c[31] == 3031i32 && s.words[84] == s.stack_c_addr && s.words[95] == s.stack_d_addr
+    assert s.words[0x44] == 0x3ec0e0i32 && s.words[0x4d] == 1i32
+    // a word0 pointing outside the object sends its stores to the
+    // sparse external memory instead of the word array
+    let u = W14cObj2ac40 {}
+    u.words[0] = 9000i32
+    u.words[1] = 4472i32
+    u.words[0x40] = 4432i32
+    let r2 = obj_init_0022ac40(mut u, 0i32)
+    assert r2 == 4096i32 && u.ext_len == 1u32 && u.ext_ptrs[0] == 9000i32 && u.ext_vals[0] == u.stack_c_addr
+}
+
+// ---------------------------------------------------------------------
+// FUN_001e9420: build the 8 corners of the box param2 (words
+// 0,1,2 = min x/y/z and 4,5,6 = max x/y/z; word3 unused), transform
+// each corner (x,y,z,1) by the 4x4 matrix param1 as
+// out = row0*x + row1*y + row2*z + row3*1 over 8 unrolled iterations,
+// then emit the 12 cube edges through the renderer vtable slot.
+// Corner order: 0:min, 1:(x0,y1,z0), 2:(x1,y1,z0), 3:(x1,y0,z0),
+// 4:(x0,y0,z1), 5:(x0,y1,z1), 6:(x1,y1,z1), 7:(x1,y0,z1).
+@repr(C) @derive(Copy)
+pub struct W14cBox9420 {
+    pub mat: [f32; 16] = [0.0f32; 16],
+    pub bbox: [f32; 7] = [0.0f32; 7],
+    pub pre: [f32; 32] = [0.0f32; 32],
+    pub out: [f32; 32] = [0.0f32; 32],
+    pub edge_a: [i32; 12] = [0i32; 12],
+    pub edge_b: [i32; 12] = [0i32; 12],
+    pub draw_pts: [f32; 96] = [0.0f32; 96],
+    pub draw_p3s: [i32; 12] = [0i32; 12],
+    pub draw_p4s: [i32; 12] = [0i32; 12],
+}
+
+/// FUN_001e9420: transform the 8 box corners by mat and dispatch the
+/// 12 cube edges (0-1,1-2,2-3,3-0,0-4,1-5,2-6,3-7,4-5,5-6,6-7,7-4)
+/// through the renderer slot at +0xac, passing param3/param4 to every
+/// edge.  The dispatch handler appends the two transformed endpoints
+/// and the arguments to the draw list (draw_pts/draw_p3s/draw_p4s).
+pub fn box_edges_001e9420(mut s: W14cBox9420, param3: i32, param4: i32) {
+    let x0 = s.bbox[0]
+    let y0 = s.bbox[1]
+    let z0 = s.bbox[2]
+    let x1 = s.bbox[4]
+    let y1 = s.bbox[5]
+    let z1 = s.bbox[6]
+    let xs: [f32; 8] = [x0, x0, x1, x1, x0, x0, x1, x1]
+    let ys: [f32; 8] = [y0, y1, y1, y0, y0, y1, y1, y0]
+    let zs: [f32; 8] = [z0, z0, z0, z0, z1, z1, z1, z1]
+    let c = 0i32
+    while c < 8i32 {
+        let x = xs[c.to_u64()]
+        let y = ys[c.to_u64()]
+        let z = zs[c.to_u64()]
+        s.pre[(c * 4i32).to_u64()] = x
+        s.pre[(c * 4i32 + 1i32).to_u64()] = y
+        s.pre[(c * 4i32 + 2i32).to_u64()] = z
+        s.pre[(c * 4i32 + 3i32).to_u64()] = 1.0f32
+        let r = 0i32
+        while r < 4i32 {
+            let b = r * 4i32
+            s.out[(c * 4i32 + r).to_u64()] = s.mat[b.to_u64()] * x + s.mat[(b + 1i32).to_u64()] * y + s.mat[(b + 2i32).to_u64()] * z + s.mat[(b + 3i32).to_u64()]
+            r += 1i32
+        }
+        c += 1i32
+    }
+    let ea: [i32; 12] = [0i32, 1i32, 2i32, 3i32, 0i32, 1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32]
+    let eb: [i32; 12] = [1i32, 2i32, 3i32, 0i32, 4i32, 5i32, 6i32, 7i32, 5i32, 6i32, 7i32, 4i32]
+    let e = 0i32
+    while e < 12i32 {
+        let a = ea[e.to_u64()]
+        let b = eb[e.to_u64()]
+        s.edge_a[e.to_u64()] = a
+        s.edge_b[e.to_u64()] = b
+        let w = 0i32
+        while w < 4i32 {
+            s.draw_pts[(e * 8i32 + w).to_u64()] = s.out[(a * 4i32 + w).to_u64()]
+            s.draw_pts[(e * 8i32 + 4i32 + w).to_u64()] = s.out[(b * 4i32 + w).to_u64()]
+            w += 1i32
+        }
+        s.draw_p3s[e.to_u64()] = param3
+        s.draw_p4s[e.to_u64()] = param4
+        e += 1i32
+    }
+}
+
+test "wave14c FUN_001e9420 identity corners and 12 cube edges" {
+    let s = W14cBox9420 {}
+    let i = 0i32
+    while i < 16i32 {
+        s.mat[i.to_u64()] = 0.0f32
+        i += 1i32
+    }
+    s.mat[0] = 1.0f32
+    s.mat[5] = 1.0f32
+    s.mat[10] = 1.0f32
+    s.mat[15] = 1.0f32
+    s.bbox[0] = -1.0f32
+    s.bbox[1] = -2.0f32
+    s.bbox[2] = 3.0f32
+    s.bbox[3] = 777.0f32
+    s.bbox[4] = 4.0f32
+    s.bbox[5] = 5.0f32
+    s.bbox[6] = 6.0f32
+    box_edges_001e9420(mut s, 55i32, 1i32)
+    assert s.draw_p3s[11] == 55i32 && s.draw_p4s[0] == 1i32 && s.draw_p3s[0] == 55i32
+    // edge 0 runs corner0 -> corner1: (-1,-2,3,1) -> (-1,5,3,1)
+    assert s.draw_pts[0] == -1.0f32 && s.draw_pts[1] == -2.0f32 && s.draw_pts[4] == -1.0f32 && s.draw_pts[5] == 5.0f32
+    // edge 11 runs corner7 -> corner4: (4,-2,6,1) -> (-1,-2,6,1)
+    assert s.draw_pts[88] == 4.0f32 && s.draw_pts[92] == -1.0f32 && s.draw_pts[94] == 6.0f32
+    assert s.out[0] == -1.0f32 && s.out[1] == -2.0f32 && s.out[2] == 3.0f32 && s.out[3] == 1.0f32
+    assert s.out[24] == 4.0f32 && s.out[25] == 5.0f32 && s.out[26] == 6.0f32
+    assert s.edge_a[0] == 0i32 && s.edge_b[0] == 1i32 && s.edge_a[3] == 3i32 && s.edge_b[3] == 0i32
+    assert s.edge_a[4] == 0i32 && s.edge_b[4] == 4i32 && s.edge_a[11] == 7i32 && s.edge_b[11] == 4i32
+    assert s.pre[5] == 5.0f32 && s.pre[19] == 1.0f32 && s.pre[31] == 1.0f32
+}
+
+test "wave14c FUN_001e9420 scaled translated matrix" {
+    let s = W14cBox9420 {}
+    s.mat[0] = 2.0f32
+    s.mat[3] = 10.0f32
+    s.mat[5] = 3.0f32
+    s.mat[7] = 20.0f32
+    s.mat[10] = 4.0f32
+    s.mat[11] = 30.0f32
+    s.mat[15] = 1.0f32
+    s.bbox[0] = -1.0f32
+    s.bbox[1] = -2.0f32
+    s.bbox[2] = 3.0f32
+    s.bbox[4] = 4.0f32
+    s.bbox[5] = 5.0f32
+    s.bbox[6] = 6.0f32
+    box_edges_001e9420(mut s, 0i32, 0i32)
+    assert s.out[0] == 8.0f32 && s.out[1] == 14.0f32 && s.out[2] == 42.0f32 && s.out[3] == 1.0f32
+    assert s.out[24] == 18.0f32 && s.out[25] == 35.0f32 && s.out[26] == 54.0f32
+    assert s.out[12] == 18.0f32 && s.out[13] == 14.0f32 && s.out[14] == 42.0f32
+}
+
+// ---------------------------------------------------------------------
+// FUN_002f3368: semaphore-guarded RPC open. Polls the semaphore; on
+// acquire sets the busy flag, runs setup (non-zero aborts with a
+// signal), waits (note the outer/inner poll structure) when the
+// not-ready flag is negative, copies the name into the 256-byte
+// global buffer (truncating with a NUL at index 255), fills the
+// 300-byte param block, issues the RPC, and on a non-negative result
+// copies the five return fields to the caller and returns the return
+// block word; every acquired path signals exactly once.
+@repr(C) @derive(Copy)
+pub struct W14cRpc3368 {
+    pub sema_id: i32 = 4660i32,
+    pub sema_count: i32 = 1i32,
+    pub sema_created: bool = false,
+    pub sema_available: bool = true,
+    pub device_present: bool = true,
+    pub sif_init_done: bool = false,
+    pub flag_1dc: bool = false,
+    pub flag_20c: i32 = 0i32,
+    pub debug_level: i32 = 0i32,
+    pub connect_ready_at: i32 = 0i32,
+    pub ready_at: i32 = 0i32,
+    pub spin_cycles: i64 = 0i64,
+    pub wait_failed: bool = false,
+    pub name_in: [u8; 256] = [0u8; 256],
+    pub name_buf: [u8; 256] = [0u8; 256],
+    pub name_i: i32 = 0i32,
+    pub ptr_b24: i32 = 0i32,
+    pub word_b28: i32 = 0i32,
+    pub param_flushed: bool = false,
+    pub server_reject_by_param: [bool; 128] = [false; 128],
+    pub ret_00: i64 = 0i64,
+    pub ret_08: i64 = 0i64,
+    pub ret_10: i64 = 0i64,
+    pub ret_18: i64 = 0i64,
+    pub ret_20: i32 = 0i32,
+    pub return_word: i32 = 0i32,
+    pub out0: i64 = 0i64,
+    pub out1: i64 = 0i64,
+    pub out2: i64 = 0i64,
+    pub out3: i64 = 0i64,
+    pub out4: i32 = 0i32,
+    pub log_codes: [i32; 16] = [0i32; 16],
+    pub log_count: i32 = 0i32,
+}
+
+fn w14c_rpc_log_3368(mut s: W14cRpc3368, code: i32) {
+    if s.log_count < 16i32 { s.log_codes[s.log_count.to_u64()] = code }
+    s.log_count += 1i32
+}
+
+/// FUN_002f3368: guarded RPC open as described on W14cRpc3368.  The
+/// semaphore is created by the init (sema_created, count 1) and polled
+/// once: it is acquired (count 0, flag_1dc set) only when
+/// sema_available.  Setup (FUN_002f3878) succeeds only with the device
+/// present; on success FUN_002f8370 marks sif_init_done.  While
+/// flag_20c is negative the bind/ready wait polls device ticks: each
+/// bind attempt advances the connect tick, binds succeed once it
+/// reaches connect_ready_at, and the ready word is seen once the ready
+/// poll count reaches ready_at; failed polls accumulate spin_cycles.
+/// The RPC fills the ret_* reply block unless the server rejects this
+/// param3 (server_reject_by_param).  Every acquired path signals the
+/// semaphore exactly once (sema_count back to 1).
+pub fn rpc_open_002f3368(mut s: W14cRpc3368, param3: i32) -> i32 {
+    s.sema_created = true
+    if s.sema_available {
+        s.sema_count = 0i32
+        s.flag_1dc = true
+        if s.device_present {
+            s.sif_init_done = true
+            if s.flag_20c < 0i32 {
+                let connect_tick = 0i32
+                let ready_polls = 0i32
+                let failed = false
+                while !failed {
+                    let inner_done = false
+                    while !inner_done {
+                        if connect_tick >= s.connect_ready_at {
+                            inner_done = true
+                        } else {
+                            if s.debug_level > 0i32 { w14c_rpc_log_3368(mut s, 0x4601b0i32) }
+                            s.spin_cycles += 0x100001i64
+                            connect_tick += 1i32
+                        }
+                    }
+                    if ready_polls >= s.ready_at { break }
+                    ready_polls += 1i32
+                    s.spin_cycles += 0x100001i64
+                }
+                s.wait_failed = failed
+                if failed {
+                    s.sema_count += 1i32
+                    return 0i32
+                }
+                s.flag_20c = 0i32
+            }
+            s.name_buf[0] = s.name_in[0]
+            let i = 0i32
+            if s.name_buf[0] != 0u8 {
+                i = 1i32
+                while i < 0x100i32 {
+                    let c = s.name_in[i.to_u64()]
+                    s.name_buf[i.to_u64()] = c
+                    if c == 0u8 { break }
+                    i += 1i32
+                }
+            }
+            s.name_i = i
+            if i == 0x100i32 { s.name_buf[255] = 0u8 }
+            if s.debug_level > 0i32 { w14c_rpc_log_3368(mut s, 0x4601d0i32) }
+            s.ptr_b24 = 0x525a00i32
+            s.word_b28 = param3
+            s.param_flushed = true
+            let rejected = param3 >= 0i32 && param3 < 128i32 && s.server_reject_by_param[param3.to_u64()]
+            if !rejected {
+                s.out0 = s.ret_00
+                s.out1 = s.ret_08
+                s.out2 = s.ret_10
+                s.out3 = s.ret_18
+                s.out4 = s.ret_20
+                if s.debug_level > 0i32 {
+                    w14c_rpc_log_3368(mut s, 0x4601e8i32)
+                    if s.debug_level > 0i32 {
+                        w14c_rpc_log_3368(mut s, 0x4601f8i32)
+                        if s.debug_level > 0i32 { w14c_rpc_log_3368(mut s, 0x460208i32) }
+                    }
+                }
+                let rv = s.return_word
+                s.sema_count += 1i32
+                return rv
+            }
+        }
+        s.sema_count += 1i32
+    }
+    0i32
+}
+
+test "wave14c FUN_002f3368 success copies name, outputs and return word" {
+    let s = W14cRpc3368 {}
+    s.name_in[0] = 116u8
+    s.name_in[1] = 101u8
+    s.name_in[2] = 115u8
+    s.name_in[3] = 116u8
+    s.ret_00 = 1000i64
+    s.ret_08 = 2000i64
+    s.ret_10 = 3000i64
+    s.ret_18 = 4000i64
+    s.ret_20 = 5000i32
+    s.return_word = 777i32
+    let r = rpc_open_002f3368(mut s, 99i32)
+    assert r == 777i32 && s.sema_count == 1i32 && s.flag_1dc == true && s.sema_created == true && s.sif_init_done == true
+    assert s.out0 == 1000i64 && s.out1 == 2000i64 && s.out2 == 3000i64 && s.out3 == 4000i64 && s.out4 == 5000i32
+    assert s.name_buf[0] == 116u8 && s.name_buf[3] == 116u8 && s.name_buf[4] == 0u8 && s.name_i == 4i32
+    assert s.ptr_b24 == 0x525a00i32 && s.word_b28 == 99i32 && s.param_flushed == true
+    assert s.log_count == 0i32
+}
+
+test "wave14c FUN_002f3368 poll miss, setup fail and rpc fail all return zero" {
+    let a = W14cRpc3368 {}
+    a.sema_available = false
+    let ra = rpc_open_002f3368(mut a, 5i32)
+    assert ra == 0i32 && a.sema_count == 1i32 && a.sif_init_done == false && a.flag_1dc == false && a.param_flushed == false
+    let b = W14cRpc3368 {}
+    b.device_present = false
+    let rb = rpc_open_002f3368(mut b, 5i32)
+    assert rb == 0i32 && b.sema_count == 1i32 && b.param_flushed == false && b.sif_init_done == false && b.out0 == 0i64
+    let c = W14cRpc3368 {}
+    c.server_reject_by_param[5] = true
+    c.ret_00 = 1234i64
+    let rc = rpc_open_002f3368(mut c, 5i32)
+    assert rc == 0i32 && c.sema_count == 1i32 && c.param_flushed == true && c.out0 == 0i64 && c.word_b28 == 5i32
+}
+
+test "wave14c FUN_002f3368 wait loop, name truncation and debug logs" {
+    let s = W14cRpc3368 {}
+    s.flag_20c = -1i32
+    s.debug_level = 1i32
+    s.connect_ready_at = 1i32
+    s.ready_at = 1i32
+    s.return_word = 9i32
+    let i = 0i32
+    while i < 256i32 {
+        s.name_in[i.to_u64()] = 65u8
+        i += 1i32
+    }
+    let r = rpc_open_002f3368(mut s, 7i32)
+    assert r == 9i32 && s.flag_20c == 0i32 && s.sema_count == 1i32
+    assert s.spin_cycles == 0x200002i64
+    assert s.name_buf[254] == 65u8 && s.name_buf[255] == 0u8 && s.name_i == 256i32
+    assert s.log_count == 5i32 && s.log_codes[0] == 0x4601b0i32 && s.log_codes[1] == 0x4601d0i32
+    assert s.log_codes[2] == 0x4601e8i32 && s.log_codes[3] == 0x4601f8i32 && s.log_codes[4] == 0x460208i32
+}
+
+// ---------------------------------------------------------------------
+// FUN_00250518: store the resource at +0xc, clear container +0x50 and
+// +0x5c, init the +0x18 subobject with the resource, and when the
+// resource is non-zero: register self at resource+0x54, insert the
+// first value from the resource+0x24 lookup into +0x50, walk the
+// lookup iterator inserting each found value tagged 0xcf000000, then
+// reserve +0x5c to the resource+0x5c count and process each of its
+// elements (count re-read every iteration).
+@repr(C) @derive(Copy)
+pub struct W14cRebuild518 {
+    pub self_id: i32 = 20480i32,
+    pub resource_id: i32 = 0i32,
+    pub global_8f0: i32 = 0i32,
+    pub global_init_id: i32 = 0i32,
+    pub sub_resource: i32 = 0i32,
+    pub registered_self: i32 = 0i32,
+    pub parent_registered: bool = false,
+    pub first_val: i32 = 0i32,
+    pub range_begin: i32 = 0i32,
+    pub iter_begin: i32 = 0i32,
+    pub range_end: i32 = 0i32,
+    pub iter_end: i32 = 0i32,
+    pub iter_vals: [i32; 16] = [0i32; 16],
+    pub find_keys: [i32; 16] = [0i32; 16],
+    pub find_vals: [i32; 16] = [0i32; 16],
+    pub iter_count: i32 = 0i32,
+    pub a_vals: [i32; 32] = [0i32; 32],
+    pub a_tags: [u32; 32] = [0u32; 32],
+    pub a_len: i32 = 0i32,
+    pub b_count: i32 = 0i32,
+    pub b_reserved: i32 = 0i32,
+    pub b_elems: [i32; 16] = [0i32; 16],
+    pub processed: [i32; 16] = [0i32; 16],
+    pub processed_len: i32 = 0i32,
+}
+
+fn w14c_lazy_global_518(mut s: W14cRebuild518) {
+    if s.global_8f0 == 0i32 {
+        s.global_8f0 = s.global_init_id
+    }
+}
+
+/// FUN_00250518: rebuild containers +0x50/+0x5c from the resource as
+/// described on W14cRebuild518. The global at +0x8f0 is lazily
+/// initialised before each of its three lookup uses.
+pub fn container_rebuild_00250518(mut s: W14cRebuild518, resource: i32) {
+    s.resource_id = resource
+    s.a_len = 0i32
+    s.processed_len = 0i32
+    s.sub_resource = resource
+    s.parent_registered = false
+    s.registered_self = 0i32
+    if s.resource_id != 0i32 {
+        s.parent_registered = true
+        s.registered_self = s.self_id
+        w14c_lazy_global_518(mut s)
+        let fv = s.first_val
+        if s.a_len < 32i32 {
+            s.a_vals[s.a_len.to_u64()] = fv
+            s.a_tags[s.a_len.to_u64()] = 0u32
+            s.a_len += 1i32
+        }
+        w14c_lazy_global_518(mut s)
+        s.iter_begin = s.range_begin
+        w14c_lazy_global_518(mut s)
+        s.iter_end = s.range_end
+        let idx = 0i32
+        while true {
+            if idx >= s.iter_count { break }
+            let v = s.iter_vals[idx.to_u64()]
+            let found = 0i32
+            let fi = 0i32
+            while fi < 16i32 {
+                if found == 0i32 && s.find_keys[fi.to_u64()] == v { found = s.find_vals[fi.to_u64()] }
+                fi += 1i32
+            }
+            if found != 0i32 {
+                if s.a_len < 32i32 {
+                    s.a_vals[s.a_len.to_u64()] = found
+                    s.a_tags[s.a_len.to_u64()] = 0xcf000000u32
+                    s.a_len += 1i32
+                }
+            }
+            idx += 1i32
+        }
+        let cnt = s.b_count
+        s.b_reserved = cnt
+        let j = 0i32
+        while true {
+            if !(j < s.b_count) { break }
+            let e = s.b_elems[j.to_u64()]
+            if s.processed_len < 16i32 {
+                s.processed[s.processed_len.to_u64()] = e
+                s.processed_len += 1i32
+            }
+            j += 1i32
+        }
+    }
+}
+
+test "wave14c FUN_00250518 zero resource only clears and inits subobject" {
+    let s = W14cRebuild518 {}
+    s.a_len = 5i32
+    s.processed_len = 4i32
+    container_rebuild_00250518(mut s, 0i32)
+    assert s.resource_id == 0i32 && s.a_len == 0i32 && s.processed_len == 0i32
+    assert s.sub_resource == 0i32 && s.parent_registered == false && s.registered_self == 0i32 && s.b_reserved == 0i32
+}
+
+test "wave14c FUN_00250518 iterator inserts tagged values and processes B" {
+    let s = W14cRebuild518 {}
+    s.global_init_id = 0x8f01i32
+    s.first_val = 4242i32
+    s.range_begin = 1111i32
+    s.range_end = 2222i32
+    s.iter_count = 3i32
+    s.iter_vals[0] = 10i32
+    s.iter_vals[1] = 20i32
+    s.iter_vals[2] = 30i32
+    s.find_keys[0] = 10i32
+    s.find_keys[1] = 20i32
+    s.find_keys[2] = 30i32
+    s.find_vals[0] = 101i32
+    s.find_vals[1] = 0i32
+    s.find_vals[2] = 303i32
+    s.b_count = 3i32
+    s.b_elems[0] = 7i32
+    s.b_elems[1] = 8i32
+    s.b_elems[2] = 9i32
+    container_rebuild_00250518(mut s, 9000i32)
+    assert s.global_8f0 == 0x8f01i32
+    assert s.parent_registered == true && s.registered_self == 20480i32 && s.sub_resource == 9000i32
+    assert s.a_len == 3i32 && s.a_vals[0] == 4242i32 && s.a_vals[1] == 101i32 && s.a_vals[2] == 303i32
+    assert s.a_tags[0] == 0u32 && s.a_tags[1] == 0xcf000000u32 && s.a_tags[2] == 0xcf000000u32
+    assert s.b_reserved == 3i32
+    assert s.processed_len == 3i32 && s.processed[0] == 7i32 && s.processed[1] == 8i32 && s.processed[2] == 9i32
+    assert s.iter_begin == 1111i32 && s.iter_end == 2222i32
+}
+
+test "wave14c FUN_00250518 lazy global retries when init value stays zero" {
+    let s = W14cRebuild518 {}
+    s.global_init_id = 0i32
+    s.first_val = 77i32
+    container_rebuild_00250518(mut s, 5i32)
+    assert s.global_8f0 == 0i32 && s.a_len == 1i32 && s.a_vals[0] == 77i32 && s.parent_registered == true
+}
+
+// ---------------------------------------------------------------------
+// FUN_002aa8c8: build the 8-byte request pack (u16 0xfed4, bytes
+// 1,1,select,0x50,1,0), lazily registering six string ids, map the
+// input id to a select code (its own in 0, the +0xb0/+0xb8/+0xa0 ids
+// in 2/3/4, the +0xa8 id in 5, everything else -- including +0x98 --
+// in 1), submit the pack, and map the result code back to an id.
+@repr(C) @derive(Copy)
+pub struct W14cIdMap8c8 {
+    pub g90: i32 = 10i32,
+    pub g98: i32 = 11i32,
+    pub ga0: i32 = 12i32,
+    pub ga8: i32 = 13i32,
+    pub gb0: i32 = 14i32,
+    pub gb8: i32 = 15i32,
+    pub f94: bool = false,
+    pub f9c: bool = false,
+    pub fa4: bool = false,
+    pub fac: bool = false,
+    pub fb4: bool = false,
+    pub fbc: bool = false,
+    pub reg_vals: [i32; 6] = [10i32, 11i32, 12i32, 13i32, 14i32, 15i32],
+    pub reg_dst: [i32; 6] = [0i32; 6],
+    pub reg_src: [i32; 6] = [0i32; 6],
+    pub reg_len: i32 = 0i32,
+    pub pack: [u8; 8] = [0u8; 8],
+    pub pack_code: i32 = 0i32,
+    pub reply_by_select: [i32; 6] = [0i32; 6],
+}
+
+fn w14c_set_global_8c8(mut s: W14cIdMap8c8, idx: i32, v: i32) {
+    if idx == 0i32 { s.g90 = v }
+    if idx == 1i32 { s.g98 = v }
+    if idx == 2i32 { s.ga0 = v }
+    if idx == 3i32 { s.ga8 = v }
+    if idx == 4i32 { s.gb0 = v }
+    if idx == 5i32 { s.gb8 = v }
+}
+
+fn w14c_lazy_reg_8c8(mut s: W14cIdMap8c8, idx: i32, flag: bool) -> bool {
+    if !flag {
+        let dsts: [i32; 6] = [0x496890i32, 0x496898i32, 0x4968a0i32, 0x4968a8i32, 0x4968b0i32, 0x4968b8i32]
+        let srcs: [i32; 6] = [0x44caa8i32, 0x44cab0i32, 0x44cab8i32, 0x44cac0i32, 0x44cac8i32, 0x44cad0i32]
+        if s.reg_len < 6i32 {
+            s.reg_dst[s.reg_len.to_u64()] = dsts[idx.to_u64()]
+            s.reg_src[s.reg_len.to_u64()] = srcs[idx.to_u64()]
+            s.reg_len += 1i32
+        }
+        let v = s.reg_vals[idx.to_u64()]
+        w14c_set_global_8c8(mut s, idx, v)
+        return true
+    }
+    flag
+}
+
+/// FUN_002aa8c8: register lazily, pack, map input id to select code,
+/// submit (the server reply code is reply_by_select[select]), then map
+/// the reply code back (0/2/3/4/5 to their ids, anything else,
+/// including 1, to the +0x98 id).
+pub fn id_map_002aa8c8(mut s: W14cIdMap8c8, param1: i32) -> i32 {
+    s.pack[0] = 0xd4u8
+    s.pack[1] = 0xfeu8
+    s.pack[2] = 1u8
+    s.pack[3] = 1u8
+    s.pack[5] = 0x50u8
+    s.pack[6] = 1u8
+    s.pack[7] = 0u8
+    s.f94 = w14c_lazy_reg_8c8(mut s, 0i32, s.f94)
+    s.f9c = w14c_lazy_reg_8c8(mut s, 1i32, s.f9c)
+    s.fa4 = w14c_lazy_reg_8c8(mut s, 2i32, s.fa4)
+    s.fac = w14c_lazy_reg_8c8(mut s, 3i32, s.fac)
+    s.fb4 = w14c_lazy_reg_8c8(mut s, 4i32, s.fb4)
+    s.fbc = w14c_lazy_reg_8c8(mut s, 5i32, s.fbc)
+    let code = 1i32
+    if param1 == s.g90 {
+        code = 0i32
+    } else if param1 == s.gb0 {
+        code = 2i32
+    } else if param1 == s.gb8 {
+        code = 3i32
+    } else if param1 == s.ga0 {
+        code = 4i32
+    } else {
+        code = 1i32
+        if param1 == s.ga8 { code = 5i32 }
+    }
+    s.pack[4] = code.to_u8()
+    s.pack_code = code
+    let ridx = if code >= 0i32 && code < 6i32 { code } else { 1i32 }
+    let r = s.reply_by_select[ridx.to_u64()]
+    if r == 0i32 { s.g90 } else if r == 2i32 { s.gb0 } else if r == 3i32 { s.gb8 } else if r == 4i32 { s.ga0 } else if r == 5i32 { s.ga8 } else { s.g98 }
+}
+
+test "wave14c FUN_002aa8c8 pack, lazy registration and code mapping" {
+    let s = W14cIdMap8c8 {}
+    s.reply_by_select[2] = 3i32
+    let r = id_map_002aa8c8(mut s, 14i32)
+    assert r == 15i32 && s.pack_code == 2i32
+    assert s.pack[0] == 0xd4u8 && s.pack[1] == 0xfeu8 && s.pack[2] == 1u8 && s.pack[3] == 1u8
+    assert s.pack[4] == 2u8 && s.pack[5] == 0x50u8 && s.pack[6] == 1u8 && s.pack[7] == 0u8
+    assert s.reg_len == 6i32
+    assert s.reg_dst[0] == 0x496890i32 && s.reg_src[0] == 0x44caa8i32 && s.reg_dst[5] == 0x4968b8i32 && s.reg_src[5] == 0x44cad0i32
+    assert s.f94 == true && s.f9c == true && s.fa4 == true && s.fac == true && s.fb4 == true && s.fbc == true
+    let r2 = id_map_002aa8c8(mut s, 11i32)
+    assert r2 == 10i32 && s.reg_len == 6i32 && s.pack_code == 1i32 && s.pack[4] == 1u8
+}
+
+test "wave14c FUN_002aa8c8 default branch and result fallthrough" {
+    let a = W14cIdMap8c8 {}
+    a.reply_by_select[1] = 99i32
+    let ra = id_map_002aa8c8(mut a, 11i32)
+    assert ra == 11i32 && a.pack_code == 1i32
+    let b = W14cIdMap8c8 {}
+    let rb = id_map_002aa8c8(mut b, 13i32)
+    assert rb == 10i32 && b.pack_code == 5i32 && b.pack[4] == 5u8
+    let c = W14cIdMap8c8 {}
+    c.reply_by_select[0] = 1i32
+    let rc = id_map_002aa8c8(mut c, 10i32)
+    assert rc == 11i32 && c.pack_code == 0i32
+}
+
+// ---------------------------------------------------------------------
+// FUN_003a0ae0: vector insert for 272-byte (0x110) elements. When the
+// value pointer aliases the vector storage it is first copied to a
+// stack temp and the insert recurses with the temp, then two temp
+// destructors run in mode 2. Otherwise the remaining count from pos
+// (via the -0xf0f0f0f>>4 magic divide) selects the in-place shift
+// path (count < remaining) or the construct-then-assign path.
+@repr(C) @derive(Copy)
+pub struct W14cVecA0ae0 {
+    pub words: [i32; 1088] = [0i32; 1088],
+    pub begin: i32 = 65536i32,
+    pub end: i32 = 65536i32,
+    pub value_words: [i32; 68] = [0i32; 68],
+    pub temp_words: [i32; 68] = [0i32; 68],
+    pub temps_destroyed: bool = false,
+    pub overflow: bool = false,
+}
+
+fn w14c_magic_a_0ae0(diff: i32) -> i32 {
+    let p = (diff.to_i64() * -252645135i64).to_i32()
+    p >> 4i32
+}
+
+fn w14c_copy_elem_a(mut s: W14cVecA0ae0, dst: i32, src: i32) {
+    let src_off = 0i32
+    let from_value = false
+    let from_temp = false
+    if src == 0x60000000i32 {
+        from_value = true
+    } else if src == 0x61000000i32 {
+        from_temp = true
+    } else {
+        src_off = (src - s.begin) / 4i32
+    }
+    if dst == 0x61000000i32 {
+        let i = 0i32
+        while i < 68i32 {
+            if from_value {
+                s.temp_words[i.to_u64()] = s.value_words[i.to_u64()]
+            } else if from_temp {
+                s.temp_words[i.to_u64()] = s.temp_words[i.to_u64()]
+            } else if src_off >= 0i32 && src_off + i < 1088i32 {
+                s.temp_words[i.to_u64()] = s.words[(src_off + i).to_u64()]
+            } else {
+                s.overflow = true
+            }
+            i += 1i32
+        }
+        return
+    }
+    let dst_off = (dst - s.begin) / 4i32
+    let i = 0i32
+    while i < 68i32 {
+        let v = 0i32
+        if from_value {
+            v = s.value_words[i.to_u64()]
+        } else if from_temp {
+            v = s.temp_words[i.to_u64()]
+        } else if src_off >= 0i32 && src_off + i < 1088i32 {
+            v = s.words[(src_off + i).to_u64()]
+        } else {
+            s.overflow = true
+        }
+        if dst_off >= 0i32 && dst_off + i < 1088i32 {
+            s.words[(dst_off + i).to_u64()] = v
+        } else {
+            s.overflow = true
+        }
+        i += 1i32
+    }
+}
+
+fn w14c_cc_a_0ae0(mut s: W14cVecA0ae0, dst: i32, src: i32) {
+    w14c_copy_elem_a(mut s, dst, src)
+}
+
+fn w14c_ma_a_0ae0(mut s: W14cVecA0ae0, dst: i32, src: i32) {
+    w14c_copy_elem_a(mut s, dst, src)
+}
+
+/// FUN_003a0ae0: insert count copies of the value at pos (272-byte
+/// elements), handling self-aliasing through a stack temp as
+/// described on W14cVecA0ae0.
+pub fn vec_insert_003a0ae0(mut s: W14cVecA0ae0, pos: i32, count: i32, value_addr: i32) {
+    let alias = s.begin <= value_addr && value_addr < s.end
+    if alias {
+        w14c_cc_a_0ae0(mut s, 0x61000000i32, value_addr)
+        vec_insert_003a0ae0(mut s, pos, count, 0x61000000i32)
+        s.temps_destroyed = true
+        return
+    }
+    let end_orig = s.end
+    let remaining = w14c_magic_a_0ae0(end_orig - pos)
+    if count < remaining {
+        let dst = end_orig
+        let src = end_orig + count * -272i32
+        while src != end_orig {
+            if dst != 0i32 { w14c_cc_a_0ae0(mut s, dst, src) }
+            dst += 272i32
+            src += 272i32
+        }
+        let shift_src = end_orig + count * -272i32
+        s.end = s.end + count * 272i32
+        let n = w14c_magic_a_0ae0(shift_src - pos)
+        let dst2 = end_orig
+        while n > 0i32 {
+            dst2 -= 272i32
+            shift_src -= 272i32
+            w14c_ma_a_0ae0(mut s, dst2, shift_src)
+            n -= 1i32
+        }
+        let insert_end = pos + count * 272i32
+        let p = pos
+        if p != insert_end {
+            while true {
+                w14c_ma_a_0ae0(mut s, p, value_addr)
+                p += 272i32
+                if p == insert_end { break }
+            }
+        }
+    } else {
+        let dst = end_orig
+        let n = count - remaining
+        while n != 0i32 {
+            if dst != 0i32 { w14c_cc_a_0ae0(mut s, dst, value_addr) }
+            dst += 272i32
+            n -= 1i32
+        }
+        s.end = dst
+        let src_elem = pos
+        while src_elem != end_orig {
+            if dst != 0i32 { w14c_cc_a_0ae0(mut s, dst, src_elem) }
+            dst += 272i32
+            src_elem += 272i32
+        }
+        s.end = s.end + remaining * 272i32
+        let p = pos
+        if p != end_orig {
+            while true {
+                w14c_ma_a_0ae0(mut s, p, value_addr)
+                p += 272i32
+                if p == end_orig { break }
+            }
+        }
+    }
+}
+
+test "wave14c FUN_003a0ae0 in-place shift insert" {
+    let s = W14cVecA0ae0 {}
+    let i = 0i32
+    while i < 4i32 {
+        s.words[(i * 68i32).to_u64()] = 101i32 + i
+        s.words[(i * 68i32 + 1i32).to_u64()] = 1001i32 + i
+        i += 1i32
+    }
+    s.end = s.begin + 4i32 * 272i32
+    s.value_words[0] = 999i32
+    s.value_words[1] = 888i32
+    vec_insert_003a0ae0(mut s, s.begin + 272i32, 2i32, 0x60000000i32)
+    assert s.end == s.begin + 6i32 * 272i32 && s.overflow == false && s.temps_destroyed == false
+    assert s.words[0] == 101i32 && s.words[68] == 999i32 && s.words[69] == 888i32
+    assert s.words[136] == 999i32 && s.words[204] == 102i32 && s.words[272] == 103i32 && s.words[340] == 104i32
+}
+
+test "wave14c FUN_003a0ae0 construct path append and middle insert" {
+    let a = W14cVecA0ae0 {}
+    let i = 0i32
+    while i < 4i32 {
+        a.words[(i * 68i32).to_u64()] = 101i32 + i
+        i += 1i32
+    }
+    a.end = a.begin + 4i32 * 272i32
+    a.value_words[0] = 999i32
+    vec_insert_003a0ae0(mut a, a.end, 2i32, 0x60000000i32)
+    assert a.end == a.begin + 6i32 * 272i32 && a.words[272] == 999i32 && a.words[340] == 999i32 && a.temps_destroyed == false
+    let b = W14cVecA0ae0 {}
+    let j = 0i32
+    while j < 4i32 {
+        b.words[(j * 68i32).to_u64()] = 101i32 + j
+        j += 1i32
+    }
+    b.end = b.begin + 4i32 * 272i32
+    b.value_words[0] = 999i32
+    vec_insert_003a0ae0(mut b, b.begin + 3i32 * 272i32, 3i32, 0x60000000i32)
+    assert b.end == b.begin + 7i32 * 272i32
+    assert b.words[204] == 999i32 && b.words[272] == 999i32 && b.words[340] == 999i32 && b.words[408] == 104i32
+}
+
+test "wave14c FUN_003a0ae0 self-aliased value goes through the temp" {
+    let s = W14cVecA0ae0 {}
+    let i = 0i32
+    while i < 4i32 {
+        s.words[(i * 68i32).to_u64()] = 101i32 + i
+        i += 1i32
+    }
+    s.end = s.begin + 4i32 * 272i32
+    vec_insert_003a0ae0(mut s, s.begin + 272i32, 1i32, s.begin + 3i32 * 272i32)
+    assert s.temps_destroyed == true && s.temp_words[0] == 104i32
+    assert s.end == s.begin + 5i32 * 272i32
+    assert s.words[0] == 101i32 && s.words[68] == 104i32 && s.words[136] == 102i32 && s.words[204] == 103i32 && s.words[272] == 104i32
+}
+
+// ---------------------------------------------------------------------
+// FUN_003a64c0: vector insert for 20-byte (0x14) elements, identical
+// in structure to the 272-byte variant but with the
+// -0x33333333>>2 magic divide, a tag word (DAT_003e11f8) written at
+// element offset +8 after every copy-construct, and a single mode-2
+// temp destructor after the aliased recursion.
+@repr(C) @derive(Copy)
+pub struct W14cVecB64c0 {
+    pub words: [i32; 160] = [0i32; 160],
+    pub begin: i32 = 65536i32,
+    pub end: i32 = 65536i32,
+    pub value_words: [i32; 5] = [0i32; 5],
+    pub temp_words: [i32; 5] = [0i32; 5],
+    pub temp_destroyed: bool = false,
+    pub overflow: bool = false,
+}
+
+fn w14c_magic_b_64c0(diff: i32) -> i32 {
+    let p = (diff.to_i64() * -858993459i64).to_i32()
+    p >> 2i32
+}
+
+fn w14c_copy_elem_b(mut s: W14cVecB64c0, dst: i32, src: i32) {
+    let src_off = 0i32
+    let from_value = false
+    let from_temp = false
+    if src == 0x60000000i32 {
+        from_value = true
+    } else if src == 0x61000000i32 {
+        from_temp = true
+    } else {
+        src_off = (src - s.begin) / 4i32
+    }
+    if dst == 0x61000000i32 {
+        let i = 0i32
+        while i < 5i32 {
+            if from_value {
+                s.temp_words[i.to_u64()] = s.value_words[i.to_u64()]
+            } else if from_temp {
+                s.temp_words[i.to_u64()] = s.temp_words[i.to_u64()]
+            } else if src_off >= 0i32 && src_off + i < 160i32 {
+                s.temp_words[i.to_u64()] = s.words[(src_off + i).to_u64()]
+            } else {
+                s.overflow = true
+            }
+            i += 1i32
+        }
+        return
+    }
+    let dst_off = (dst - s.begin) / 4i32
+    let i = 0i32
+    while i < 5i32 {
+        let v = 0i32
+        if from_value {
+            v = s.value_words[i.to_u64()]
+        } else if from_temp {
+            v = s.temp_words[i.to_u64()]
+        } else if src_off >= 0i32 && src_off + i < 160i32 {
+            v = s.words[(src_off + i).to_u64()]
+        } else {
+            s.overflow = true
+        }
+        if dst_off >= 0i32 && dst_off + i < 160i32 {
+            s.words[(dst_off + i).to_u64()] = v
+        } else {
+            s.overflow = true
+        }
+        i += 1i32
+    }
+}
+
+fn w14c_cc_b_64c0(mut s: W14cVecB64c0, dst: i32, src: i32) {
+    w14c_copy_elem_b(mut s, dst, src)
+    if dst == 0x61000000i32 {
+        s.temp_words[2] = 0x3e11f8i32
+    } else if dst >= s.begin && dst < s.begin + 160i32 * 4i32 {
+        s.words[((dst - s.begin) / 4i32 + 2i32).to_u64()] = 0x3e11f8i32
+    }
+}
+
+fn w14c_ma_b_64c0(mut s: W14cVecB64c0, dst: i32, src: i32) {
+    w14c_copy_elem_b(mut s, dst, src)
+}
+
+/// FUN_003a64c0: insert count copies of the value at pos (20-byte
+/// elements, tag word written on copy-construct), handling
+/// self-aliasing through a stack temp as described on W14cVecB64c0.
+pub fn vec_insert_003a64c0(mut s: W14cVecB64c0, pos: i32, count: i32, value_addr: i32) {
+    let alias = s.begin <= value_addr && value_addr < s.end
+    if alias {
+        w14c_cc_b_64c0(mut s, 0x61000000i32, value_addr)
+        vec_insert_003a64c0(mut s, pos, count, 0x61000000i32)
+        s.temp_destroyed = true
+        return
+    }
+    let end_orig = s.end
+    let remaining = w14c_magic_b_64c0(end_orig - pos)
+    if count < remaining {
+        let dst = end_orig
+        let src = end_orig + count * -20i32
+        while src != end_orig {
+            if dst != 0i32 { w14c_cc_b_64c0(mut s, dst, src) }
+            dst += 20i32
+            src += 20i32
+        }
+        let shift_src = end_orig + count * -20i32
+        s.end = s.end + count * 20i32
+        let n = w14c_magic_b_64c0(shift_src - pos)
+        let dst2 = end_orig
+        while n > 0i32 {
+            dst2 -= 20i32
+            shift_src -= 20i32
+            w14c_ma_b_64c0(mut s, dst2, shift_src)
+            n -= 1i32
+        }
+        let insert_end = pos + count * 20i32
+        let p = pos
+        if p != insert_end {
+            while true {
+                w14c_ma_b_64c0(mut s, p, value_addr)
+                p += 20i32
+                if p == insert_end { break }
+            }
+        }
+    } else {
+        let dst = end_orig
+        let n = count - remaining
+        while n != 0i32 {
+            if dst != 0i32 { w14c_cc_b_64c0(mut s, dst, value_addr) }
+            dst += 20i32
+            n -= 1i32
+        }
+        s.end = dst
+        let src_elem = pos
+        while src_elem != end_orig {
+            if dst != 0i32 { w14c_cc_b_64c0(mut s, dst, src_elem) }
+            dst += 20i32
+            src_elem += 20i32
+        }
+        s.end = s.end + remaining * 20i32
+        let p = pos
+        if p != end_orig {
+            while true {
+                w14c_ma_b_64c0(mut s, p, value_addr)
+                p += 20i32
+                if p == end_orig { break }
+            }
+        }
+    }
+}
+
+test "wave14c FUN_003a64c0 in-place shift insert writes the tag on construct" {
+    let s = W14cVecB64c0 {}
+    let i = 0i32
+    while i < 4i32 {
+        s.words[(i * 5i32).to_u64()] = 201i32 + i
+        s.words[(i * 5i32 + 2i32).to_u64()] = 777i32
+        i += 1i32
+    }
+    s.end = s.begin + 4i32 * 20i32
+    s.value_words[0] = 999i32
+    s.value_words[1] = 998i32
+    s.value_words[2] = 888i32
+    vec_insert_003a64c0(mut s, s.begin + 20i32, 1i32, 0x60000000i32)
+    assert s.end == s.begin + 5i32 * 20i32 && s.overflow == false && s.temp_destroyed == false
+    assert s.words[0] == 201i32 && s.words[5] == 999i32 && s.words[6] == 998i32 && s.words[7] == 888i32
+    assert s.words[10] == 202i32 && s.words[15] == 203i32 && s.words[20] == 204i32
+    assert s.words[22] == 0x3e11f8i32
+}
+
+test "wave14c FUN_003a64c0 construct path append tags the new elements" {
+    let s = W14cVecB64c0 {}
+    let i = 0i32
+    while i < 2i32 {
+        s.words[(i * 5i32).to_u64()] = 201i32 + i
+        s.words[(i * 5i32 + 2i32).to_u64()] = 777i32
+        i += 1i32
+    }
+    s.end = s.begin + 2i32 * 20i32
+    s.value_words[0] = 999i32
+    s.value_words[2] = 888i32
+    vec_insert_003a64c0(mut s, s.end, 2i32, 0x60000000i32)
+    assert s.end == s.begin + 4i32 * 20i32
+    assert s.words[10] == 999i32 && s.words[15] == 999i32
+    assert s.words[12] == 0x3e11f8i32 && s.words[17] == 0x3e11f8i32
+}
+
+test "wave14c FUN_003a64c0 self-aliased value goes through the tagged temp" {
+    let s = W14cVecB64c0 {}
+    let i = 0i32
+    while i < 3i32 {
+        s.words[(i * 5i32).to_u64()] = 201i32 + i
+        s.words[(i * 5i32 + 2i32).to_u64()] = 777i32
+        i += 1i32
+    }
+    s.end = s.begin + 3i32 * 20i32
+    vec_insert_003a64c0(mut s, s.begin + 20i32, 1i32, s.begin + 2i32 * 20i32)
+    assert s.temp_destroyed == true && s.temp_words[0] == 203i32 && s.temp_words[2] == 0x3e11f8i32
+    assert s.end == s.begin + 4i32 * 20i32
+    assert s.words[0] == 201i32 && s.words[5] == 203i32 && s.words[10] == 202i32 && s.words[15] == 203i32
+}

@@ -1,0 +1,393 @@
+namespace gh.orig
+
+// Wave-30b dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the decompiled body on explicit storage words held in
+// its own struct: the header begin word and entry words for
+// FUN_002cd040, the caller-side pool header words for FUN_002d1140, the
+// inner interval block floats for FUN_002c61e8, and the caller object
+// words for FUN_00235d58. None of the four decompiled bodies calls
+// anything, so there are no callee record fields; constants (0x10 entry
+// stride, +1 then *4, inner offsets 0x28/0x34/0x38) are applied exactly
+// as written, with 32-bit wrap on the integer arithmetic. Where the
+// original would dereference a null pointer (FUN_002cd040's *param_1,
+// FUN_002c61e8's inner block), the struct's `overflow` flag is set and
+// a 0 return is stored instead of running on. FUN_00235d58's body is
+// a bare return, so its storage words must come through every value of
+// the caller argument bit-for-bit unchanged.
+
+pub fn w30b_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+pub fn w30b_wrap_add(a: i32, b: i32) -> i32 {
+    w30b_low32(a.to_i64() + b.to_i64())
+}
+
+pub fn w30b_wrap_mul(a: i32, b: i32) -> i32 {
+    w30b_low32(a.to_i64() * b.to_i64())
+}
+
+// ===========================================================================
+// FUN_002cd040: return *param_1 + param_2 * 0x10. The header at param_1
+// is the vector whose word0 is the begin address (its word1 is the end
+// address its sibling FUN_002cd028 subtracts: (end - begin) >> 4).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W30bEntry002cd040 {
+    // *param_1: begin byte address of the 0x10-byte entry array.
+    pub begin_addr: i32 = 20000i32,
+    // The entry array itself, four words per entry (flat index
+    // entry*4 + word). FUN_002cd040 only computes the address; the
+    // first two words of the addressed entry are stored here for the
+    // caller reads that follow (FUN_0015d6d0 dereferences word0,
+    // FUN_0015d738 reads the word at entry+4) when the index lands
+    // inside this eight-entry storage table.
+    pub entry_words: [i32; 32] = [0i32; 32],
+    pub last_param1: i32 = -999i32,
+    pub last_index: i32 = -999i32,
+    pub last_begin: i32 = -999i32,
+    pub last_offset: i32 = -999i32,
+    pub last_return: i32 = -999i32,
+    pub last_entry_word0: i32 = -999i32,
+    pub last_entry_word1: i32 = -999i32,
+    pub overflow: bool = false,
+}
+
+/// FUN_002cd040(param_1, param_2):
+///   return *param_1 + param_2 * 0x10, with 32-bit wrap on both the
+///   multiply and the add. param_1 is the header pointer (word0 =
+///   begin), param_2 the entry index; real callers keep the index
+///   below the (end - begin) >> 4 count from FUN_002cd028. A null
+///   param_1 would dereference null in the original overflows here
+///   and returns 0; an index outside the eight-entry storage table
+///   still returns the computed address but sets `overflow` and
+///   records no entry words.
+pub fn w30b_entry_addr_002cd040(mut s: W30bEntry002cd040, param_1: i32, param_2: i32) -> i32 {
+    s.last_param1 = param_1
+    s.last_index = param_2
+    if param_1 == 0i32 {
+        s.overflow = true
+        s.last_return = 0i32
+        return 0i32
+    }
+    let begin = s.begin_addr
+    s.last_begin = begin
+    let offset = w30b_wrap_mul(param_2, 0x10i32)
+    s.last_offset = offset
+    let ret = w30b_wrap_add(begin, offset)
+    s.last_return = ret
+    if param_2 >= 0i32 && param_2 < 8i32 {
+        let base = (param_2 * 4i32).to_u64()
+        s.last_entry_word0 = s.entry_words[base]
+        s.last_entry_word1 = s.entry_words[base + 1u64]
+    } else {
+        s.overflow = true
+    }
+    ret
+}
+
+test "FUN_002cd040 index zero one and three step by 0x10 and resolve entry words" {
+    let s = W30bEntry002cd040 {}
+    s.entry_words[0] = 111i32
+    s.entry_words[1] = 112i32
+    s.entry_words[4] = 211i32
+    s.entry_words[5] = 212i32
+    s.entry_words[12] = 411i32
+    s.entry_words[13] = 412i32
+    let r0 = w30b_entry_addr_002cd040(mut s, 90000i32, 0i32)
+    assert r0 == 20000i32 && s.last_return == 20000i32 && s.last_offset == 0i32 && !s.overflow
+    assert s.last_param1 == 90000i32 && s.last_index == 0i32 && s.last_begin == 20000i32
+    assert s.last_entry_word0 == 111i32 && s.last_entry_word1 == 112i32
+    let r1 = w30b_entry_addr_002cd040(mut s, 90001i32, 1i32)
+    // 20000 + 1 * 0x10 = 20016, entry 1 words at flat slots 4 and 5.
+    assert r1 == 20016i32 && s.last_return == 20016i32 && s.last_offset == 16i32 && !s.overflow
+    assert s.last_entry_word0 == 211i32 && s.last_entry_word1 == 212i32
+    let r3 = w30b_entry_addr_002cd040(mut s, 90002i32, 3i32)
+    // 20000 + 3 * 0x10 = 20048, entry 3 words at flat slots 12 and 13.
+    assert r3 == 20048i32 && s.last_return == 20048i32 && s.last_offset == 48i32 && !s.overflow
+    assert s.last_entry_word0 == 411i32 && s.last_entry_word1 == 412i32
+    assert s.begin_addr == 20000i32
+}
+
+test "FUN_002cd040 out-of-table and negative indexes keep the wrapped address and set overflow" {
+    let s = W30bEntry002cd040 {}
+    let r8 = w30b_entry_addr_002cd040(mut s, 90003i32, 8i32)
+    // 20000 + 8 * 0x10 = 20128; past the eight-entry storage table.
+    assert r8 == 20128i32 && s.last_return == 20128i32 && s.last_offset == 128i32 && s.overflow
+    assert s.last_entry_word0 == -999i32 && s.last_entry_word1 == -999i32
+    let t = W30bEntry002cd040 {}
+    let rm1 = w30b_entry_addr_002cd040(mut t, 90004i32, -1i32)
+    // 20000 + (-1) * 0x10 = 19984, and no entry is stored.
+    assert rm1 == 19984i32 && t.last_return == 19984i32 && t.last_offset == -16i32 && t.overflow
+    assert t.last_entry_word0 == -999i32 && t.last_entry_word1 == -999i32 && t.last_index == -1i32
+}
+
+test "FUN_002cd040 null header overflows to zero and a large begin wraps the sum" {
+    let s = W30bEntry002cd040 {}
+    let r = w30b_entry_addr_002cd040(mut s, 0i32, 2i32)
+    assert r == 0i32 && s.last_return == 0i32 && s.overflow
+    assert s.last_param1 == 0i32 && s.last_index == 2i32 && s.last_begin == -999i32 && s.last_offset == -999i32
+    assert s.last_entry_word0 == -999i32 && s.begin_addr == 20000i32
+    let t = W30bEntry002cd040 {}
+    t.begin_addr = 2147483640i32
+    t.entry_words[4] = 211i32
+    t.entry_words[5] = 212i32
+    let r1 = w30b_entry_addr_002cd040(mut t, 90005i32, 1i32)
+    // 2147483640 + 16 wraps to -2147483640 in 32 bits; entry 1 still resolves.
+    assert r1 == -2147483640i32 && t.last_return == -2147483640i32 && t.last_offset == 16i32 && !t.overflow
+    assert t.last_entry_word0 == 211i32 && t.last_entry_word1 == 212i32
+}
+
+// ===========================================================================
+// FUN_002d1140: return (param_1 + 1) * 4; pure arithmetic, no memory.
+// Its caller FUN_002d1450 passes loop indexes 0..0x1f and hands the
+// return to FUN_002d1298, which stores it at pool word0.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W30bPool002d1140 {
+    // Caller-side pool header words (FUN_002d1298 writes word0 = this
+    // function's return, word5 = 0x14, word6 = &DAT_003f1d58 and
+    // zeroes words 1..4). FUN_002d1140 itself reads and writes no
+    // memory, so every word here must keep its -777 sentinel.
+    pub pool_words: [i32; 8] = [-777i32; 8],
+    pub last_param1: i32 = -999i32,
+    pub last_plus1: i32 = -999i32,
+    pub last_return: i32 = -999i32,
+    pub overflow: bool = false,
+}
+
+/// FUN_002d1140(param_1):
+///   return (param_1 + 1) * 4, with 32-bit wrap on the increment and
+///   on the multiply. No memory is read or written and nothing
+///   branches: the caller-side pool words in the struct are untouched
+///   (the store into pool word0 belongs to FUN_002d1298, not to this
+///   function, and `overflow` is never set because wrap is the
+///   defined 32-bit behaviour).
+pub fn w30b_plus1_times4_002d1140(mut s: W30bPool002d1140, param_1: i32) -> i32 {
+    s.last_param1 = param_1
+    let plus1 = w30b_wrap_add(param_1, 1i32)
+    s.last_plus1 = plus1
+    let ret = w30b_wrap_mul(plus1, 4i32)
+    s.last_return = ret
+    ret
+}
+
+test "FUN_002d1140 zero one and the caller loop end 31 map to 4 8 and 128" {
+    let s = W30bPool002d1140 {}
+    let r0 = w30b_plus1_times4_002d1140(mut s, 0i32)
+    assert r0 == 4i32 && s.last_return == 4i32 && s.last_param1 == 0i32 && s.last_plus1 == 1i32 && !s.overflow
+    let r1 = w30b_plus1_times4_002d1140(mut s, 1i32)
+    assert r1 == 8i32 && s.last_return == 8i32 && s.last_param1 == 1i32 && s.last_plus1 == 2i32
+    let r31 = w30b_plus1_times4_002d1140(mut s, 31i32)
+    // FUN_002d1450's last loop index 0x1f: (31 + 1) * 4 = 128.
+    assert r31 == 128i32 && s.last_return == 128i32 && s.last_plus1 == 32i32 && !s.overflow
+    // The pool header words belong to the caller store; untouched here.
+    assert s.pool_words[0] == -777i32 && s.pool_words[1] == -777i32 && s.pool_words[5] == -777i32 && s.pool_words[6] == -777i32 && s.pool_words[7] == -777i32
+}
+
+test "FUN_002d1140 minus one maps to zero and minus two to minus four" {
+    let s = W30bPool002d1140 {}
+    let rm1 = w30b_plus1_times4_002d1140(mut s, -1i32)
+    assert rm1 == 0i32 && s.last_return == 0i32 && s.last_plus1 == 0i32 && !s.overflow
+    let rm2 = w30b_plus1_times4_002d1140(mut s, -2i32)
+    assert rm2 == -4i32 && s.last_return == -4i32 && s.last_plus1 == -1i32 && s.last_param1 == -2i32
+    assert s.pool_words[0] == -777i32 && s.pool_words[5] == -777i32 && s.pool_words[6] == -777i32
+}
+
+test "FUN_002d1140 increment and multiply wrap in 32 bits at the top of the range" {
+    let s = W30bPool002d1140 {}
+    let rmax = w30b_plus1_times4_002d1140(mut s, 2147483647i32)
+    // (2147483647 + 1) wraps to -2147483648, and that times 4 wraps to 0.
+    assert s.last_plus1 == -2147483648i32 && rmax == 0i32 && s.last_return == 0i32 && !s.overflow
+    let t = W30bPool002d1140 {}
+    let r = w30b_plus1_times4_002d1140(mut t, 1073741823i32)
+    // (1073741823 + 1) * 4 = 4294967296 wraps to 0.
+    assert t.last_plus1 == 1073741824i32 && r == 0i32 && t.last_return == 0i32 && !t.overflow
+    assert t.pool_words[0] == -777i32 && t.pool_words[1] == -777i32
+}
+
+// ===========================================================================
+// FUN_002c61e8: *(float *)(inner + 0x34) - *(float *)(inner + 0x38),
+// inner = *(param_1 + 0x28). Pair 2 of the interval block: the word at
+// +0x34 is the current value FUN_002c61c0 pushes and FUN_002c61d8
+// reads, the word at +0x38 is the previous one it shifts in.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W30bWidth002c61e8 {
+    // *(param_1 + 0x28): the inner interval-block pointer, loaded
+    // twice by the decompiled body from the same word.
+    pub inner_ptr: i32 = 60000i32,
+    // *(float *)(inner + 0x34) and *(float *)(inner + 0x38): the two
+    // floats subtracted, in that order.
+    pub cur34: f32 = 10.5f32,
+    pub prev38: f32 = 4.25f32,
+    // Neighbouring pair floats this function never reads: pair 0 at
+    // +0x0c/+0x10, pair 1 at +0x20/+0x24, pair 3 at +0x48/+0x4c.
+    pub pair0_cur: f32 = 100.0f32,
+    pub pair0_prev: f32 = 90.0f32,
+    pub pair1_cur: f32 = 80.0f32,
+    pub pair1_prev: f32 = 70.0f32,
+    pub pair3_cur: f32 = 60.0f32,
+    pub pair3_prev: f32 = 50.0f32,
+    pub last_param1: i32 = -999i32,
+    pub last_inner: i32 = -999i32,
+    pub last_addr34: i32 = -999i32,
+    pub last_addr38: i32 = -999i32,
+    pub last_cur: f32 = 999.0f32,
+    pub last_prev: f32 = 999.0f32,
+    pub last_return: f32 = 999.0f32,
+    pub overflow: bool = false,
+}
+
+/// FUN_002c61e8(param_1):
+///   inner = *(param_1 + 0x28); return *(float *)(inner + 0x34) -
+///   *(float *)(inner + 0x38). The subtraction order is current minus
+///   previous (negative when the value fell); callers scale the
+///   result (x30.0 at the 0x51c110 site, x1000.0 at the other). A
+///   null inner pointer overflows here and returns 0.0 instead of
+///   dereferencing null. No storage word is written.
+pub fn w30b_pair2_width_002c61e8(mut s: W30bWidth002c61e8, param_1: i32) -> f32 {
+    s.last_param1 = param_1
+    let inner = s.inner_ptr
+    s.last_inner = inner
+    if inner == 0i32 {
+        s.overflow = true
+        s.last_return = 0.0f32
+        return 0.0f32
+    }
+    s.last_addr34 = w30b_wrap_add(inner, 0x34i32)
+    s.last_addr38 = w30b_wrap_add(inner, 0x38i32)
+    let cur = s.cur34
+    let prev = s.prev38
+    s.last_cur = cur
+    s.last_prev = prev
+    let ret = cur - prev
+    s.last_return = ret
+    ret
+}
+
+test "FUN_002c61e8 subtracts prev38 from cur34 at inner plus 34 and 38" {
+    let s = W30bWidth002c61e8 {}
+    // 0x51c110 is the literal argument at two call sites.
+    let r = w30b_pair2_width_002c61e8(mut s, 0x51c110i32)
+    // 10.5 - 4.25 = 6.25; addresses 60000 + 0x34 and 60000 + 0x38.
+    assert r == 6.25f32 && s.last_return == 6.25f32 && !s.overflow
+    assert s.last_param1 == 0x51c110i32 && s.last_inner == 60000i32
+    assert s.last_addr34 == 60052i32 && s.last_addr38 == 60056i32
+    assert s.last_cur == 10.5f32 && s.last_prev == 4.25f32
+    // Neighbouring pairs are not read into the result or disturbed.
+    assert s.pair0_cur == 100.0f32 && s.pair0_prev == 90.0f32 && s.pair1_cur == 80.0f32
+    assert s.pair1_prev == 70.0f32 && s.pair3_cur == 60.0f32 && s.pair3_prev == 50.0f32
+    assert s.cur34 == 10.5f32 && s.prev38 == 4.25f32 && s.inner_ptr == 60000i32
+}
+
+test "FUN_002c61e8 keeps subtraction order for a falling value and zero for equal floats" {
+    let s = W30bWidth002c61e8 {}
+    s.cur34 = 4.25f32
+    s.prev38 = 10.5f32
+    let r = w30b_pair2_width_002c61e8(mut s, 12344i32)
+    assert r == -6.25f32 && s.last_return == -6.25f32 && !s.overflow
+    assert s.last_cur == 4.25f32 && s.last_prev == 10.5f32 && s.last_addr34 == 60052i32
+    let t = W30bWidth002c61e8 {}
+    t.cur34 = 7.5f32
+    t.prev38 = 7.5f32
+    t.inner_ptr = 70000i32
+    let r2 = w30b_pair2_width_002c61e8(mut t, 12345i32)
+    assert r2 == 0.0f32 && t.last_return == 0.0f32 && !t.overflow
+    // The inner address moves both stored addresses, not the result.
+    assert t.last_inner == 70000i32 && t.last_addr34 == 70052i32 && t.last_addr38 == 70056i32
+}
+
+test "FUN_002c61e8 null inner block overflows to zero without reading the floats" {
+    let s = W30bWidth002c61e8 {}
+    s.inner_ptr = 0i32
+    let r = w30b_pair2_width_002c61e8(mut s, 0x51c110i32)
+    assert r == 0.0f32 && s.last_return == 0.0f32 && s.overflow
+    assert s.last_inner == 0i32 && s.last_param1 == 0x51c110i32
+    assert s.last_addr34 == -999i32 && s.last_addr38 == -999i32
+    assert s.last_cur == 999.0f32 && s.last_prev == 999.0f32
+    assert s.cur34 == 10.5f32 && s.prev38 == 4.25f32
+}
+
+// ===========================================================================
+// FUN_00235d58: a bare return (size 8). Its sole caller FUN_00235310
+// passes its param_2 object after walking the +0x48 list and before
+// testing the +0x30 word; the callee declaration takes no parameters
+// and the body touches nothing.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W30bNoop00235d58 {
+    // Caller object words at the offsets FUN_00235310 uses around the
+    // call: +0x30 tested right after it returns, the +0x38/+0x3c and
+    // +0x48/+0x4c list bounds walked before it, and the +0xa4/+0xa8
+    // pair copied at its head. A bare return leaves all of them be.
+    pub word30: i32 = 111i32,
+    pub word34: i32 = 222i32,
+    pub list38_begin: i32 = 30000i32,
+    pub list3c_end: i32 = 30040i32,
+    pub list48_begin: i32 = 40000i32,
+    pub list4c_end: i32 = 40040i32,
+    pub word_a4: i32 = 50000i32,
+    pub word_a8: i32 = 50004i32,
+    pub word_cc: i32 = 777i32,
+    pub last_param1_raw: i64 = -999i64,
+    pub last_param1_low: i32 = -999i32,
+    pub entered: bool = false,
+    pub overflow: bool = false,
+}
+
+/// FUN_00235d58(param_2):
+///   The decompiled callee is `void FUN_00235d58(void) { return; }`
+///   with no parameters, no branches, no calls and no loads or
+///   stores. The sole call site, FUN_00235310, passes its param_2
+///   object argument anyway; that value is stored (raw and low
+///   32 bits) and otherwise ignored, and every caller-object word in
+///   the struct stays bit-for-bit unchanged for any argument value,
+///   including 0. Returns nothing.
+pub fn w30b_noop_00235d58(mut s: W30bNoop00235d58, param_1: i64) {
+    s.last_param1_raw = param_1
+    s.last_param1_low = w30b_low32(param_1)
+    s.entered = true
+}
+
+test "FUN_00235d58 leaves every caller object word unchanged for a nonzero argument" {
+    let s = W30bNoop00235d58 {}
+    w30b_noop_00235d58(mut s, 50000i64)
+    assert s.entered && !s.overflow
+    assert s.last_param1_raw == 50000i64 && s.last_param1_low == 50000i32
+    assert s.word30 == 111i32 && s.word34 == 222i32 && s.word_cc == 777i32
+    assert s.list38_begin == 30000i32 && s.list3c_end == 30040i32
+    assert s.list48_begin == 40000i32 && s.list4c_end == 40040i32
+    assert s.word_a4 == 50000i32 && s.word_a8 == 50004i32
+}
+
+test "FUN_00235d58 zero and negative arguments also change no storage word" {
+    let s = W30bNoop00235d58 {}
+    w30b_noop_00235d58(mut s, 0i64)
+    assert s.entered && !s.overflow && s.last_param1_raw == 0i64 && s.last_param1_low == 0i32
+    assert s.word30 == 111i32 && s.list38_begin == 30000i32 && s.list48_begin == 40000i32 && s.word_a4 == 50000i32
+    let t = W30bNoop00235d58 {}
+    w30b_noop_00235d58(mut t, -1i64)
+    assert t.entered && !t.overflow && t.last_param1_raw == -1i64 && t.last_param1_low == -1i32
+    assert t.word30 == 111i32 && t.word34 == 222i32 && t.list3c_end == 30040i32 && t.list4c_end == 40040i32 && t.word_cc == 777i32
+}
+
+test "FUN_00235d58 repeated calls with a wide argument truncate the record and touch nothing" {
+    let s = W30bNoop00235d58 {}
+    w30b_noop_00235d58(mut s, 0x100020000i64)
+    assert s.entered && !s.overflow
+    assert s.last_param1_raw == 0x100020000i64 && s.last_param1_low == 131072i32
+    w30b_noop_00235d58(mut s, 60000i64)
+    assert s.last_param1_raw == 60000i64 && s.last_param1_low == 60000i32 && !s.overflow
+    assert s.word30 == 111i32 && s.word34 == 222i32 && s.word_cc == 777i32
+    assert s.list38_begin == 30000i32 && s.list3c_end == 30040i32
+    assert s.list48_begin == 40000i32 && s.list4c_end == 40040i32
+    assert s.word_a4 == 50000i32 && s.word_a8 == 50004i32
+}

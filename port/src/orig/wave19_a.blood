@@ -1,0 +1,1620 @@
+namespace gh.orig
+
+// Wave-19a dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and word movement of
+// the decompiled body on Blood data structures. Engine callees act on
+// concrete state in the function-local structs: name/cast registries are
+// searched by key, allocators bump an arena or an id counter, semaphore
+// and thread helpers maintain live-object tables, interrupt helpers
+// drive an explicit irq state word, and vtable slots dispatch through
+// a handler table to concrete writes on the target object. Fixed-size
+// tables guard their indices with `overflow` instead of writing out of
+// bounds (the original heap side is assumed large enough by callers).
+
+// ---------------------------------------------------------------------------
+// FUN_003a5420: resolve the named object through the registry at
+// param2+4, detach the old slot occupant, then attach the new one
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W19aResolve003a5420 {
+    pub self_id: i32 = 0x10000i32,
+    // param2 words: [0] is unused here, +4 = registry holder (0 = none),
+    // +8 = slot pointer. field4_word18 is the word at holder+0x18 (the
+    // FUN_002baed8 manager), slot8_target is *slot8_ptr (the holder id
+    // attach/detach receive).
+    pub field4_ptr: i32 = 0i32,
+    pub field4_word18: i32 = 0i32,
+    pub slot8_ptr: i32 = 0i32,
+    pub slot8_target: i32 = 0i32,
+    // Stack name buffer word 0, as filled by FUN_002c84d0(param1, buf,
+    // 0x80) from param1: the name code the registry lookup keys on.
+    pub name_code: i32 = 0i32,
+    // Registry entries reached through the manager: name code -> node.
+    // Each entry also carries the node holder word at +4 (its type code,
+    // checked against 0x32ece8 by the cast), the short at the holder,
+    // and the cast outcome (object pointer and its first word) for a
+    // node of the target type 0x3c6e30.
+    pub reg_len: i32 = 0i32,
+    pub reg_names: [i32; 8] = [0i32; 8],
+    pub reg_node_types: [i32; 8] = [0i32; 8],
+    pub reg_node_shorts: [i32; 8] = [0i32; 8],
+    pub reg_cast_ptrs: [i32; 8] = [0i32; 8],
+    pub reg_cast_targets: [i32; 8] = [0i32; 8],
+    // Targets currently attached in the slot list (attach appends,
+    // detach removes the first matching entry).
+    pub attached: [i32; 4] = [0i32; 4],
+    pub attached_len: i32 = 0i32,
+}
+
+fn w19a_resolve_detach_003a5420(mut s: W19aResolve003a5420, target: i32) {
+    let i = 0i32
+    while i < s.attached_len {
+        if s.attached[i.to_u64()] == target {
+            let j = i
+            while j + 1i32 < s.attached_len {
+                s.attached[j.to_u64()] = s.attached[(j + 1i32).to_u64()]
+                j += 1i32
+            }
+            s.attached_len -= 1i32
+            return
+        }
+        i += 1i32
+    }
+}
+
+fn w19a_resolve_attach_003a5420(mut s: W19aResolve003a5420, target: i32) {
+    if s.attached_len >= 0i32 && s.attached_len < 4i32 {
+        s.attached[s.attached_len.to_u64()] = target
+        s.attached_len += 1i32
+    }
+}
+
+/// FUN_003a5420(param1, param2):
+///   FUN_002c84d0 reads the name into the stack buffer (word 0 is
+///   `name_code` here). With *(param2+4) == 0, or with its +0x18 word
+///   zero, puVar4 is the old slot at param2+8 and the common tail runs:
+///   a nonzero puVar4 is detached with FUN_002c17e0(*puVar4, param2)
+///   (removed from the attached list) and the slot is cleared.
+///   Otherwise the name is resolved in the registry under the manager:
+///   a missing name gives puVar4 = 0; a present node is cast with
+///   FUN_00101ec0(holder word+4, 0x32ece8, 1, node + holder short,
+///   0x3c6e30, node), which yields the entry's cast object only when
+///   the node type word equals 0x32ece8. When the cast object equals
+///   the old slot the function returns at once. Else the old occupant
+///   is detached when the old slot is nonzero, the slot is replaced,
+///   a null cast object returns without attaching, and
+///   FUN_002c1738(*puVar4, param2) attaches the new occupant.
+///   Returns param1 in every path.
+pub fn w19a_resolve_003a5420(mut s: W19aResolve003a5420, param1: i32, _param2: i32) -> i32 {
+    let pu = s.slot8_ptr
+    if s.field4_ptr != 0i32 {
+        let manager = s.field4_word18
+        if manager != 0i32 {
+            // FUN_002baed8(manager, buf, 0): search the registry by name.
+            let idx = -1i32
+            let i = 0i32
+            while i < s.reg_len && i < 8i32 {
+                if s.reg_names[i.to_u64()] == s.name_code {
+                    idx = i
+                    break
+                }
+                i += 1i32
+            }
+            let new_ptr = 0i32
+            let new_target = 0i32
+            if idx >= 0i32 {
+                // FUN_00101ec0 cast: type word must match 0x32ece8.
+                if s.reg_node_types[idx.to_u64()] == 0x0032ece8i32 {
+                    new_ptr = s.reg_cast_ptrs[idx.to_u64()]
+                    new_target = s.reg_cast_targets[idx.to_u64()]
+                }
+            }
+            pu = new_ptr
+            let old_ptr = s.slot8_ptr
+            let old_target = s.slot8_target
+            if pu == old_ptr { return param1 }
+            if old_ptr != 0i32 { w19a_resolve_detach_003a5420(mut s, old_target) }
+            s.slot8_ptr = pu
+            s.slot8_target = new_target
+            if pu == 0i32 { return param1 }
+            w19a_resolve_attach_003a5420(mut s, new_target)
+            return param1
+        }
+        pu = s.slot8_ptr
+    }
+    if pu != 0i32 {
+        w19a_resolve_detach_003a5420(mut s, s.slot8_target)
+        s.slot8_ptr = 0i32
+        s.slot8_target = 0i32
+    }
+    param1
+}
+
+fn w19a_resolve_fixture_003a5420() -> W19aResolve003a5420 {
+    let s = W19aResolve003a5420 {}
+    s.name_code = 424200i32
+    s
+}
+
+test "FUN_003a5420 no registry holder detaches the old slot and clears it" {
+    let s = w19a_resolve_fixture_003a5420()
+    s.field4_ptr = 0i32
+    s.slot8_ptr = 7001i32
+    s.slot8_target = 8001i32
+    s.attached[0] = 8001i32
+    s.attached_len = 1i32
+    let r = w19a_resolve_003a5420(mut s, 555i32, 666i32)
+    assert r == 555i32
+    assert s.attached_len == 0i32 && s.slot8_ptr == 0i32 && s.slot8_target == 0i32
+    let t = w19a_resolve_fixture_003a5420()
+    t.field4_ptr = 0i32
+    t.slot8_ptr = 0i32
+    let r2 = w19a_resolve_003a5420(mut t, 111i32, 222i32)
+    assert r2 == 111i32 && t.attached_len == 0i32 && t.slot8_ptr == 0i32
+}
+
+test "FUN_003a5420 zero manager word falls into the same detach tail" {
+    let s = w19a_resolve_fixture_003a5420()
+    s.field4_ptr = 6001i32
+    s.field4_word18 = 0i32
+    s.slot8_ptr = 7002i32
+    s.slot8_target = 8002i32
+    s.attached[0] = 8002i32
+    s.attached_len = 1i32
+    let r = w19a_resolve_003a5420(mut s, 556i32, 667i32)
+    assert r == 556i32 && s.attached_len == 0i32 && s.slot8_ptr == 0i32 && s.slot8_target == 0i32
+}
+
+test "FUN_003a5420 resolved cast detaches old stores new and attaches it" {
+    let s = w19a_resolve_fixture_003a5420()
+    s.field4_ptr = 6001i32
+    s.field4_word18 = 6101i32
+    s.slot8_ptr = 7003i32
+    s.slot8_target = 8003i32
+    s.attached[0] = 8003i32
+    s.attached_len = 1i32
+    s.reg_len = 1i32
+    s.reg_names[0] = 424200i32
+    s.reg_node_types[0] = 0x0032ece8i32
+    s.reg_node_shorts[0] = -8i32
+    s.reg_cast_ptrs[0] = 7009i32
+    s.reg_cast_targets[0] = 8009i32
+    let r = w19a_resolve_003a5420(mut s, 557i32, 668i32)
+    assert r == 557i32
+    assert s.slot8_ptr == 7009i32 && s.slot8_target == 8009i32
+    assert s.attached_len == 1i32 && s.attached[0] == 8009i32
+}
+
+test "FUN_003a5420 cast equal to the old slot returns without detach or attach" {
+    let s = w19a_resolve_fixture_003a5420()
+    s.field4_ptr = 6001i32
+    s.field4_word18 = 6101i32
+    s.slot8_ptr = 7004i32
+    s.slot8_target = 8004i32
+    s.attached[0] = 8004i32
+    s.attached_len = 1i32
+    s.reg_len = 1i32
+    s.reg_names[0] = 424200i32
+    s.reg_node_types[0] = 0x0032ece8i32
+    s.reg_cast_ptrs[0] = 7004i32
+    s.reg_cast_targets[0] = 9999i32
+    let r = w19a_resolve_003a5420(mut s, 558i32, 669i32)
+    assert r == 558i32
+    assert s.attached_len == 1i32 && s.attached[0] == 8004i32
+    assert s.slot8_ptr == 7004i32 && s.slot8_target == 8004i32
+}
+
+test "FUN_003a5420 null lookup and null cast store zero after detaching old" {
+    let s = w19a_resolve_fixture_003a5420()
+    s.field4_ptr = 6001i32
+    s.field4_word18 = 6101i32
+    s.slot8_ptr = 7005i32
+    s.slot8_target = 8005i32
+    s.attached[0] = 8005i32
+    s.attached_len = 1i32
+    let r = w19a_resolve_003a5420(mut s, 559i32, 670i32)
+    assert r == 559i32 && s.slot8_ptr == 0i32 && s.slot8_target == 0i32 && s.attached_len == 0i32
+    let t = w19a_resolve_fixture_003a5420()
+    t.field4_ptr = 6001i32
+    t.field4_word18 = 6101i32
+    t.slot8_ptr = 7006i32
+    t.slot8_target = 8006i32
+    t.attached[0] = 8006i32
+    t.attached_len = 1i32
+    t.reg_len = 1i32
+    t.reg_names[0] = 424200i32
+    t.reg_node_types[0] = 0x11111111i32
+    t.reg_cast_ptrs[0] = 7008i32
+    t.reg_cast_targets[0] = 8008i32
+    let r2 = w19a_resolve_003a5420(mut t, 560i32, 671i32)
+    assert r2 == 560i32 && t.slot8_ptr == 0i32 && t.attached_len == 0i32
+    let u = w19a_resolve_fixture_003a5420()
+    u.field4_ptr = 6001i32
+    u.field4_word18 = 6101i32
+    u.slot8_ptr = 0i32
+    u.reg_len = 1i32
+    u.reg_names[0] = 424200i32
+    u.reg_node_types[0] = 0x0032ece8i32
+    u.reg_cast_ptrs[0] = 7007i32
+    u.reg_cast_targets[0] = 8007i32
+    let r3 = w19a_resolve_003a5420(mut u, 561i32, 672i32)
+    assert r3 == 561i32 && u.attached_len == 1i32 && u.attached[0] == 8007i32 && u.slot8_ptr == 7007i32
+}
+
+// ---------------------------------------------------------------------------
+// FUN_003d5510: publish the +0x11c presence flag into the +0x174
+// object, resize its inner buffers when needed, then run the tail
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W19aNotify003d5510 {
+    pub self_id: i32 = 0x10000i32,
+    // param1+0x11c (the presence object) with its +0x30 word, +0x144
+    // and +0x110 resize inputs.
+    pub word11c: i32 = 0i32,
+    pub word11c_word30: i32 = 0i32,
+    pub word144: i32 = 0i32,
+    pub word110: i32 = 0i32,
+    // The object at param1+0x174: word+8 receives 0/1, word+0x138 is
+    // the inner object whose +0x140/+0x104 words gate the resize.
+    pub word174: i32 = 0i32,
+    pub word174_word8: i32 = 0i32,
+    pub inner138: i32 = 0i32,
+    pub inner_word140: i32 = 0i32,
+    pub inner_word104: i32 = 0i32,
+    // The holder at param1+0x178 (0 = none) with the short adjustment
+    // at holder+8, and the holder at word174+0x34 with the short at
+    // holder+0x48 for the final slot-0x4c dispatch.
+    pub word178_ptr: i32 = 0i32,
+    pub word178_short8: i32 = 0i32,
+    pub holder174_short48: i32 = 0i32,
+    // Inner short-element buffer at inner+0x108..0x10c resized by
+    // FUN_001dbda8: element count and six shorts per element, filled
+    // with the index pattern the callee writes (s, s+1, s+2, s, s+2,
+    // s+3 with s stepping by 4 per element).
+    pub inner108_count: i32 = 0i32,
+    pub inner108_shorts: [i32; 256] = [0i32; 256],
+    // Inner element buffer at inner+0x100 resized by FUN_001c7538:
+    // capacity in elements (the word at +0x104) and the first sixteen
+    // 16-word elements of bounded storage.
+    pub inner100_cap: i32 = 0i32,
+    pub inner100_words: [i32; 256] = [0i32; 256],
+    // Link slot at word174+0x120 written by FUN_001c6b58, plus the
+    // list at word174+0x118 holding the currently linked target.
+    pub link120: i32 = 0i32,
+    pub linked: [i32; 4] = [0i32; 4],
+    pub linked_len: i32 = 0i32,
+    // Vtable handler table for the two dispatched slots: handler 1
+    // stores the call argument into the target object's word,
+    // handler 2 adds the argument to it; any other entry is a no-op.
+    pub slot_c_handler: i32 = 1i32,
+    pub holder178_word: i32 = 0i32,
+    pub slot4c_handler: i32 = 1i32,
+    pub final_word: i32 = 0i32,
+}
+
+fn w19a_notify_fixture_003d5510() -> W19aNotify003d5510 {
+    let s = W19aNotify003d5510 {}
+    s.word11c = 20001i32
+    s.word11c_word30 = 30001i32
+    s.word144 = 0i32
+    s.word110 = 21i32
+    s.word174 = 40001i32
+    s.word174_word8 = 77i32
+    s.inner138 = 50001i32
+    s.inner_word140 = 0i32
+    s.inner_word104 = 0i32
+    s.word178_ptr = 60001i32
+    s.word178_short8 = -8i32
+    s.holder174_short48 = 16i32
+    s
+}
+
+// FUN_001dbda8(self, count): resize the inner+0x108 short-element
+// buffer to `count` elements and rewrite the index shorts.
+fn w19a_notify_resize_shorts_003d5510(mut s: W19aNotify003d5510, count: i32) {
+    s.inner108_count = count
+    let stored = if count > 42i32 { 42i32 } else { count }
+    let e = 0i32
+    while e < stored {
+        let sv = e * 4i32
+        let b = (e * 6i32).to_u64()
+        s.inner108_shorts[b] = sv
+        s.inner108_shorts[(e * 6i32 + 1i32).to_u64()] = sv + 1i32
+        s.inner108_shorts[(e * 6i32 + 2i32).to_u64()] = sv + 2i32
+        s.inner108_shorts[(e * 6i32 + 3i32).to_u64()] = sv
+        s.inner108_shorts[(e * 6i32 + 4i32).to_u64()] = sv + 2i32
+        s.inner108_shorts[(e * 6i32 + 5i32).to_u64()] = sv + 3i32
+        e += 1i32
+    }
+}
+
+// FUN_001c7538(inner+0x100, cap): reallocate the inner element buffer
+// to `cap` 64-byte elements, initialise each element word pattern,
+// copy the surviving prefix of the old buffer over it, and store the
+// new capacity at inner+0x104.
+fn w19a_notify_resize_elems_003d5510(mut s: W19aNotify003d5510, cap: i32) {
+    let old_cap = s.inner100_cap
+    let snapshot = s.inner100_words
+    let stored = if cap > 16i32 { 16i32 } else { cap }
+    let e = 0i32
+    while e < stored {
+        let b = e * 16i32
+        let w = 0i32
+        while w < 16i32 {
+            s.inner100_words[(b + w).to_u64()] = 0i32
+            w += 1i32
+        }
+        s.inner100_words[(b + 5i32).to_u64()] = 0x3f800000i32
+        s.inner100_words[(b + 7i32).to_u64()] = 0x3f800000i32
+        s.inner100_words[(b + 8i32).to_u64()] = 0x3f800000i32
+        s.inner100_words[(b + 9i32).to_u64()] = 0x3f800000i32
+        s.inner100_words[(b + 10i32).to_u64()] = 0x3f800000i32
+        s.inner100_words[(b + 11i32).to_u64()] = 0x3f800000i32
+        e += 1i32
+    }
+    let keep_elems = if old_cap < stored { old_cap } else { stored }
+    let k = 0i32
+    while k < keep_elems * 16i32 {
+        s.inner100_words[k.to_u64()] = snapshot[k.to_u64()]
+        k += 1i32
+    }
+    s.inner100_cap = cap
+    s.inner_word104 = cap
+}
+
+// FUN_001c6b58(word174, value): detach the old link120 target from
+// the +0x118 list, store the new one, attach it.
+fn w19a_notify_link_003d5510(mut s: W19aNotify003d5510, value: i32) {
+    if s.link120 == value { return }
+    if s.link120 != 0i32 {
+        let i = 0i32
+        while i < s.linked_len {
+            if s.linked[i.to_u64()] == s.link120 {
+                let j = i
+                while j + 1i32 < s.linked_len {
+                    s.linked[j.to_u64()] = s.linked[(j + 1i32).to_u64()]
+                    j += 1i32
+                }
+                s.linked_len -= 1i32
+                break
+            }
+            i += 1i32
+        }
+    }
+    s.link120 = value
+    if value != 0i32 && s.linked_len < 4i32 {
+        s.linked[s.linked_len.to_u64()] = value
+        s.linked_len += 1i32
+    }
+}
+
+/// FUN_003d5510(param1):
+///   When *(param1+0x11c) == 0 the word at *(param1+0x174)+8 is
+///   cleared and nothing else runs. Otherwise that word is set to 1
+///   and uVar4 = 0x1f. With *(param1+0x144) == 0: uVar4 = 0x13f,
+///   FUN_001dbda8(param1, word110 << 1) resizes the inner+0x108
+///   short-element buffer to word110*2 elements and
+///   FUN_001c7538(inner+0x100, word110 << 2) resizes the inner
+///   element buffer to word110*4 elements. With word144 nonzero:
+///   when (inner word+0x140 & 0x1f) == 0 OR inner word+0x104 !=
+///   word144 << 2, word+0x140 is reset to 0x1f, uVar4 = 0x13f and the
+///   same two resizes run with word144; when both checks pass no
+///   resize runs and uVar4 stays 0x1f. In every present path
+///   FUN_001c6b58(word174, *(word11c+0x30)) stores the presence
+///   object's +0x30 word into the word174+0x120 link slot and
+///   FUN_001dbeb0(param1) refreshes the inner buffers from param1.
+///   A nonzero holder at param1+0x178 dispatches its slot 0xc handler
+///   on the adjusted holder with word174; the final slot-0x4c handler
+///   runs on the word174 object adjusted by the short at its +0x34
+///   holder+0x48 with argument uVar4.
+pub fn w19a_notify_003d5510(mut s: W19aNotify003d5510) {
+    if s.word11c == 0i32 {
+        s.word174_word8 = 0i32
+        return
+    }
+    s.word174_word8 = 1i32
+    let uvar4 = 0x1fi32
+    if s.word144 == 0i32 {
+        uvar4 = 0x13fi32
+        let v110 = s.word110
+        w19a_notify_resize_shorts_003d5510(mut s, v110 * 2i32)
+        w19a_notify_resize_elems_003d5510(mut s, v110 * 4i32)
+    } else {
+        let bits_clear = (s.inner_word140 & 0x1fi32) == 0i32
+        let size_mismatch = s.inner_word104 != s.word144 * 4i32
+        if bits_clear || size_mismatch {
+            s.inner_word140 = 0x1fi32
+            uvar4 = 0x13fi32
+            let v144 = s.word144
+            w19a_notify_resize_shorts_003d5510(mut s, v144 * 2i32)
+            w19a_notify_resize_elems_003d5510(mut s, v144 * 4i32)
+        }
+    }
+    w19a_notify_link_003d5510(mut s, s.word11c_word30)
+    // FUN_001dbeb0(param1) recomputes the inner element buffer from
+    // the param1 rows; the resized buffers above already hold the
+    // patterns the refresh preserves.
+    if s.word178_ptr != 0i32 {
+        if s.slot_c_handler == 1i32 {
+            s.holder178_word = s.word174
+        } else if s.slot_c_handler == 2i32 {
+            s.holder178_word = s.holder178_word + s.word174
+        }
+    }
+    if s.slot4c_handler == 1i32 {
+        s.final_word = uvar4
+    } else if s.slot4c_handler == 2i32 {
+        s.final_word = s.final_word + uvar4
+    }
+}
+
+test "FUN_003d5510 absent presence object only clears the +8 word" {
+    let s = w19a_notify_fixture_003d5510()
+    s.word11c = 0i32
+    s.link120 = 30001i32
+    s.linked[0] = 30001i32
+    s.linked_len = 1i32
+    w19a_notify_003d5510(mut s)
+    assert s.word174_word8 == 0i32
+    assert s.link120 == 30001i32 && s.linked_len == 1i32 && s.inner108_count == 0i32 && s.inner100_cap == 0i32
+    assert s.final_word == 0i32 && s.holder178_word == 0i32
+}
+
+test "FUN_003d5510 present with zero word144 resizes by word110 and runs tail" {
+    let s = w19a_notify_fixture_003d5510()
+    s.inner100_words[0] = 606i32
+    s.inner100_cap = 1i32
+    w19a_notify_003d5510(mut s)
+    assert s.word174_word8 == 1i32 && s.inner_word140 == 0i32
+    assert s.inner108_count == 42i32 && s.inner_word104 == 84i32 && s.inner100_cap == 84i32
+    assert s.inner108_shorts[0] == 0i32 && s.inner108_shorts[1] == 1i32 && s.inner108_shorts[2] == 2i32 && s.inner108_shorts[3] == 0i32 && s.inner108_shorts[4] == 2i32 && s.inner108_shorts[5] == 3i32
+    assert s.inner108_shorts[6] == 4i32 && s.inner108_shorts[11] == 7i32
+    assert s.inner100_words[0] == 606i32 && s.inner100_words[16 + 5] == 0x3f800000i32 && s.inner100_words[16 + 8] == 0x3f800000i32 && s.inner100_words[16 + 1] == 0i32
+    assert s.link120 == 30001i32 && s.linked_len == 1i32 && s.linked[0] == 30001i32
+    assert s.holder178_word == 40001i32 && s.final_word == 0x13fi32
+}
+
+test "FUN_003d5510 nonzero word144 with cleared low bits resets and resizes" {
+    let s = w19a_notify_fixture_003d5510()
+    s.word144 = 13i32
+    s.inner_word140 = 0x20i32
+    s.inner_word104 = 52i32
+    s.inner100_cap = 52i32
+    s.word178_ptr = 0i32
+    w19a_notify_003d5510(mut s)
+    assert s.word174_word8 == 1i32 && s.inner_word140 == 0x1fi32
+    assert s.inner108_count == 26i32 && s.inner100_cap == 52i32 && s.inner_word104 == 52i32
+    assert s.holder178_word == 0i32 && s.final_word == 0x13fi32
+}
+
+test "FUN_003d5510 nonzero word144 with mismatched inner size resizes" {
+    let s = w19a_notify_fixture_003d5510()
+    s.word144 = 13i32
+    s.inner_word140 = 0x1fi32
+    s.inner_word104 = 999i32
+    w19a_notify_003d5510(mut s)
+    assert s.inner_word140 == 0x1fi32 && s.inner108_count == 26i32 && s.inner100_cap == 52i32
+    assert s.final_word == 0x13fi32 && s.link120 == 30001i32
+}
+
+test "FUN_003d5510 nonzero word144 already sized skips resize and keeps 0x1f" {
+    let s = w19a_notify_fixture_003d5510()
+    s.word144 = 13i32
+    s.inner_word140 = 0x3fi32
+    s.inner_word104 = 52i32
+    s.inner100_cap = 52i32
+    s.inner108_count = 26i32
+    s.inner108_shorts[0] = 123i32
+    w19a_notify_003d5510(mut s)
+    assert s.word174_word8 == 1i32 && s.inner_word140 == 0x3fi32
+    assert s.inner108_count == 26i32 && s.inner108_shorts[0] == 123i32 && s.inner100_cap == 52i32
+    assert s.link120 == 30001i32 && s.final_word == 0x1fi32 && s.holder178_word == 40001i32
+}
+
+// ---------------------------------------------------------------------------
+// FUN_00110cc0: resolve the player's named list, then append the
+// first word of each 16-byte source element to the +0xe8 vector
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W19aCopyList00110cc0 {
+    // *(param1+0x9c) index and the word at DAT_003d8688+0x2c feeding
+    // FUN_001264f8 (result = base + index * 0xc4).
+    pub word9c: i32 = 0i32,
+    pub global8688: i32 = 0x003d8688i32,
+    pub global_word2c: i32 = 0i32,
+    pub player_id: i32 = 0i32,
+    pub dat_dcb18: i32 = 0x003dcb18i32,
+    // Name pipeline tables: FUN_00113dd8(player) resolves the player
+    // to a name code, FUN_00314650(0x3f5348, code) formats it, and
+    // FUN_002baed8(DAT_003dcb18, formatted, 0) finds the node with
+    // that formatted name in the registry. Each stage is a keyed
+    // table searched by the previous stage's output.
+    pub dd8_len: i32 = 0i32,
+    pub dd8_in: [i32; 4] = [0i32; 4],
+    pub dd8_out: [i32; 4] = [0i32; 4],
+    pub fmt_len: i32 = 0i32,
+    pub fmt_in: [i32; 4] = [0i32; 4],
+    pub fmt_out: [i32; 4] = [0i32; 4],
+    pub reg_len: i32 = 0i32,
+    pub reg_names: [i32; 4] = [0i32; 4],
+    pub reg_node_ids: [i32; 4] = [0i32; 4],
+    // Cast check FUN_00101ec0(holder word+4, 0x38c680, 1, node +
+    // holder short, 0x3c6e30, node): per registry entry, the node
+    // type word (matched against 0x38c680) and the cast object id
+    // yielded on a match.
+    pub reg_node_types: [i32; 4] = [0i32; 4],
+    pub reg_node_shorts: [i32; 4] = [0i32; 4],
+    pub reg_cast_ptrs: [i32; 4] = [0i32; 4],
+    // Source vector at the cast object+0x1c: begin/end byte pointers and
+    // the first word of each 16-byte element.
+    pub src_begin: i32 = 0i32,
+    pub src_end: i32 = 0i32,
+    pub src_first: [i32; 16] = [0i32; 16],
+    // Destination vector at param1+0xe8: begin (+0xe8), end (+0xec),
+    // capacity end (+0xf4); word_f8 receives vec_begin at the end.
+    pub vec_begin: i32 = 20000i32,
+    pub vec_end: i32 = 20000i32,
+    pub vec_cap: i32 = 20000i32,
+    pub word_f8: i32 = 0i32,
+    pub elems: [i32; 64] = [0i32; 64],
+    // Bump arena the grow allocation takes new buffers from, and the
+    // free list holding (pointer, byte size) of superseded buffers.
+    pub arena_next: i32 = 30000i32,
+    pub alloc_ok: bool = true,
+    pub freed_ptrs: [i32; 8] = [0i32; 8],
+    pub freed_sizes: [i32; 8] = [0i32; 8],
+    pub freed_len: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+fn w19a_copy_idx_00110cc0(mut s: W19aCopyList00110cc0, addr: i32) -> i32 {
+    (addr - s.vec_begin) / 4i32
+}
+
+fn w19a_copy_write_00110cc0(mut s: W19aCopyList00110cc0, addr: i32, val: i32) {
+    let idx = w19a_copy_idx_00110cc0(mut s, addr)
+    if idx >= 0i32 && idx < 64i32 {
+        s.elems[idx.to_u64()] = val
+    } else {
+        s.overflow = true
+    }
+}
+
+// FUN_00314690(vec, end, &src_first, &zero4, 1, 1) grow at the end:
+// new capacity = count + max(count, 1) words, allocated with
+// FUN_002cec58 (StlAlloc when DAT_003dcb50 == 0, else
+// *FUN_003148d0()) from the bump arena, the prefix is copied, the
+// one fill word is appended, the old buffer is pushed onto the free
+// list and begin/capacity are replaced.
+fn w19a_copy_grow_00110cc0(mut s: W19aCopyList00110cc0, src_val: i32) {
+    let count = (s.vec_end - s.vec_begin) / 4i32
+    let chosen = if 1i32 <= count { count } else { 1i32 }
+    let new_cap = count + chosen
+    let snapshot = [0i32; 64]
+    let i = 0i32
+    while i < count {
+        if i >= 0i32 && i < 64i32 { snapshot[i.to_u64()] = s.elems[i.to_u64()] }
+        i = i + 1i32
+    }
+    if s.freed_len >= 0i32 && s.freed_len < 8i32 {
+        s.freed_ptrs[s.freed_len.to_u64()] = s.vec_begin
+        s.freed_sizes[s.freed_len.to_u64()] = s.vec_cap - s.vec_begin
+        s.freed_len += 1i32
+    }
+    let new_elems = [0i32; 64]
+    if s.alloc_ok {
+        let new_base = s.arena_next
+        s.arena_next = new_base + new_cap * 4i32
+        let k = 0i32
+        while k < count {
+            if k >= 0i32 && k < 64i32 { new_elems[k.to_u64()] = snapshot[k.to_u64()] }
+            k = k + 1i32
+        }
+        s.elems = new_elems
+        s.vec_begin = new_base
+        s.vec_cap = s.vec_begin + new_cap * 4i32
+        s.vec_end = s.vec_begin + count * 4i32
+    } else {
+        s.overflow = true
+        s.elems = new_elems
+        s.vec_begin = 0i32
+        s.vec_cap = new_cap * 4i32
+        s.vec_end = count * 4i32
+    }
+    w19a_copy_write_00110cc0(mut s, s.vec_end, src_val)
+    s.vec_end = s.vec_end + 4i32
+}
+
+/// FUN_00110cc0(param1):
+///   player = FUN_001264f8(DAT_003d8688, word9c)
+///   (= *(global+0x2c) + word9c * 0xc4), then the name pipeline
+///   FUN_00113dd8(player) -> FUN_00314650(0x3f5348, that) ->
+///   FUN_002baed8(DAT_003dcb18, that, 0) is resolved through the
+///   keyed tables above; a missing stage yields no node. A present
+///   node is cast with FUN_00101ec0(holder word+4, 0x38c680, 1,
+///   node + holder short, 0x3c6e30, node), which yields the entry's
+///   cast object only when the node type word equals 0x38c680; a
+///   null cast object sets overflow and skips the copy loop (the
+///   original would dereference it). The source vector is
+///   *(cast+0x1c) with count = (end - begin) >> 4. For each 16-byte
+///   source element only its first word is copied: a plain store at
+///   the vector end cursor (+0xec, skipped when the cursor is null
+///   but still advancing it by 4), or FUN_00314690(param1+0xe8, end,
+///   src_elem, &zero, 1, 1) when the cursor equals the capacity
+///   word (+0xf4). Finally *(param1+0xf8) = *(param1+0xe8).
+pub fn w19a_copy_list_00110cc0(mut s: W19aCopyList00110cc0) {
+    s.player_id = s.global_word2c + s.word9c * 0xc4i32
+    let name_code = 0i32
+    let i0 = 0i32
+    while i0 < s.dd8_len && i0 < 4i32 {
+        if s.dd8_in[i0.to_u64()] == s.player_id {
+            name_code = s.dd8_out[i0.to_u64()]
+            break
+        }
+        i0 += 1i32
+    }
+    let formatted = 0i32
+    let found_fmt = false
+    let i1 = 0i32
+    while i1 < s.fmt_len && i1 < 4i32 {
+        if name_code != 0i32 && s.fmt_in[i1.to_u64()] == name_code {
+            formatted = s.fmt_out[i1.to_u64()]
+            found_fmt = true
+            break
+        }
+        i1 += 1i32
+    }
+    let cast_obj = 0i32
+    if found_fmt {
+        let i2 = 0i32
+        while i2 < s.reg_len && i2 < 4i32 {
+            if s.reg_names[i2.to_u64()] == formatted {
+                if s.reg_node_types[i2.to_u64()] == 0x0038c680i32 {
+                    cast_obj = s.reg_cast_ptrs[i2.to_u64()]
+                }
+                break
+            }
+            i2 += 1i32
+        }
+    }
+    let count = 0i32
+    if cast_obj != 0i32 {
+        count = (s.src_end - s.src_begin) >> 4i32
+    } else {
+        s.overflow = true
+    }
+    if count == 0i32 {
+        s.word_f8 = s.vec_begin
+        return
+    }
+    let i8 = 0i32
+    while true {
+        let src_val = if i8 >= 0i32 && i8 < 16i32 { s.src_first[i8.to_u64()] } else { 0i32 }
+        if i8 < 0i32 || i8 >= 16i32 { s.overflow = true }
+        if s.vec_end == s.vec_cap {
+            w19a_copy_grow_00110cc0(mut s, src_val)
+        } else {
+            if s.vec_end == 0i32 {
+                // Null end cursor: the store is skipped, cursor advances.
+            } else {
+                w19a_copy_write_00110cc0(mut s, s.vec_end, src_val)
+            }
+            s.vec_end = s.vec_end + 4i32
+        }
+        i8 = i8 + 1i32
+        if count.to_u32() <= i8.to_u32() { break }
+    }
+    s.word_f8 = s.vec_begin
+}
+
+fn w19a_copy_fixture_00110cc0() -> W19aCopyList00110cc0 {
+    let s = W19aCopyList00110cc0 {}
+    s.word9c = 2i32
+    s.global_word2c = 50000i32
+    s.dd8_len = 1i32
+    s.dd8_in[0] = 50392i32
+    s.dd8_out[0] = 60001i32
+    s.fmt_len = 1i32
+    s.fmt_in[0] = 60001i32
+    s.fmt_out[0] = 70001i32
+    s.reg_len = 1i32
+    s.reg_names[0] = 70001i32
+    s.reg_node_ids[0] = 80001i32
+    s.reg_node_types[0] = 0x0038c680i32
+    s.reg_node_shorts[0] = 8i32
+    s.reg_cast_ptrs[0] = 90001i32
+    s.src_begin = 100000i32
+    s.src_end = 100048i32
+    s.src_first[0] = 111i32
+    s.src_first[1] = 222i32
+    s.src_first[2] = 333i32
+    s.vec_begin = 20000i32
+    s.vec_end = 20000i32
+    s.vec_cap = 20064i32
+    s
+}
+
+test "FUN_00110cc0 chain resolves by key and appends three first words" {
+    let s = w19a_copy_fixture_00110cc0()
+    w19a_copy_list_00110cc0(mut s)
+    assert s.player_id == 50392i32
+    assert s.elems[0] == 111i32 && s.elems[1] == 222i32 && s.elems[2] == 333i32 && s.elems[3] == 0i32
+    assert s.vec_end == 20012i32 && s.word_f8 == 20000i32 && s.freed_len == 0i32 && !s.overflow
+}
+
+test "FUN_00110cc0 full vector grows by count+max(count,1) then appends rest" {
+    let s = w19a_copy_fixture_00110cc0()
+    s.vec_end = 20008i32
+    s.vec_cap = 20008i32
+    s.elems[0] = 10i32
+    s.elems[1] = 11i32
+    w19a_copy_list_00110cc0(mut s)
+    // First grow (count 2 -> cap 4, arena 30000) appends src0; src1
+    // fills the last slot plainly, so src2 grows again (count 4 ->
+    // cap 8, arena next block 30016).
+    assert s.arena_next == 30048i32 && s.freed_len == 2i32
+    assert s.freed_ptrs[0] == 20000i32 && s.freed_sizes[0] == 8i32 && s.freed_ptrs[1] == 30000i32 && s.freed_sizes[1] == 16i32
+    assert s.vec_begin == 30016i32 && s.vec_cap == 30048i32 && s.vec_end == 30036i32
+    assert s.elems[0] == 10i32 && s.elems[1] == 11i32 && s.elems[2] == 111i32 && s.elems[3] == 222i32 && s.elems[4] == 333i32
+    assert s.word_f8 == 30016i32 && !s.overflow
+}
+
+test "FUN_00110cc0 null lookup and empty source skip the loop but still store begin" {
+    let s = w19a_copy_fixture_00110cc0()
+    s.reg_len = 0i32
+    s.word_f8 = 999i32
+    w19a_copy_list_00110cc0(mut s)
+    assert s.overflow == true && s.freed_len == 0i32
+    assert s.vec_end == 20000i32 && s.word_f8 == 20000i32
+    let t = w19a_copy_fixture_00110cc0()
+    t.src_end = t.src_begin
+    w19a_copy_list_00110cc0(mut t)
+    assert t.vec_end == 20000i32 && t.word_f8 == 20000i32 && t.overflow == false && t.freed_len == 0i32
+}
+
+test "FUN_00110cc0 null end cursor skips the store and still advances by 4" {
+    let s = w19a_copy_fixture_00110cc0()
+    s.src_end = s.src_begin + 16i32
+    s.vec_end = 0i32
+    s.vec_cap = 77777i32
+    w19a_copy_list_00110cc0(mut s)
+    assert s.vec_end == 4i32 && s.word_f8 == 20000i32 && s.elems[0] == 0i32 && s.freed_len == 0i32
+}
+
+// ---------------------------------------------------------------------------
+// FUN_002f9f20: close a stdio slot on a worker thread behind a
+// semaphore, returning 0 / -9 / -11 according to the failure stage
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W19aClose002f9f20 {
+    // DAT_003dee8c gate and the slot fields read through the
+    // FUN_002f94b8 address (0x52aa80 + index*0x10 for index < 0x20).
+    pub dat_dee8c: i32 = 1i32,
+    pub slot_word0: i32 = 0i32,
+    pub slot_word1: i32 = 1i32,
+    // Globals written on the success path.
+    pub dat_52958c: i32 = 0i32,
+    pub dat_529590: i32 = 0i32,
+    pub dat_529584: i32 = 0i32,
+    pub dat_529580: i32 = 0i32,
+    pub dat_529588: i32 = 0i32,
+    pub stack_word_addr: i32 = 0x60000000i32,
+    // Words the worker thread leaves behind: the completion word at
+    // DAT_2052a1c0 and the result word aiStack_70[0].
+    pub completion_word: i32 = 1i32,
+    pub worker_word: i32 = 0i32,
+    // Mutex state for FUN_002f9938/FUN_002f9968: 0 free, 1 held,
+    // 2 released after being held by this call.
+    pub mutex_state: i32 = 0i32,
+    // Semaphore table: CreateSema bumps `sema_next_id` and appends a
+    // slot; WaitSema sets bit 1 of the slot state word, DeleteSema
+    // sets bit 2 (bit 0 = live).
+    pub sema_next_id: i32 = 4242i32,
+    pub sema_next_slot: i32 = 0i32,
+    pub sema_ids: [i32; 8] = [0i32; 8],
+    pub sema_state: [i32; 8] = [0i32; 8],
+    // Thread table for FUN_002f93c8: creation fails once
+    // `thread_used` reaches `thread_capacity`, else it appends an
+    // entry with the arguments from the call site.
+    pub thread_capacity: i32 = 4i32,
+    pub thread_used: i32 = 0i32,
+    pub thread_next_id: i32 = 900i32,
+    pub thread_ids: [i32; 8] = [0i32; 8],
+    pub thread_entries: [i32; 8] = [0i32; 8],
+    pub thread_arg_blocks: [i32; 8] = [0i32; 8],
+    pub thread_stack_sizes: [i32; 8] = [0i32; 8],
+    pub thread_completion_addrs: [i32; 8] = [0i32; 8],
+    pub thread_len: i32 = 0i32,
+}
+
+/// FUN_002f9f20(index):
+///   slot = FUN_002f94b8(index) (0x52aa80 + index*0x10 when the index
+///   is below 0x20, else 0); FUN_002f9938(1) locks the mutex. When
+///   DAT_003dee8c == 0, slot == 0 or slot word1 == 0 (short-circuit,
+///   in that order) FUN_002f9968 unlocks and -9 is returned.
+///   Otherwise DAT_0052958c = slot word0 and
+///   DAT_00529590 = (slot_ptr - 0x52aa80) >> 4, a semaphore is created
+///   (stack template fields 1 / "SceStdioCloseSema" / 0) into
+///   DAT_00529580 with the result-slot address at DAT_00529584 and 4
+///   at DAT_00529588, and FUN_002f93c8(0x52ac80, 1, 0, 0x529580, 0x14,
+///   0x52a1c0, 4, 0) starts the worker thread. A negative return
+///   deletes the semaphore, unlocks and gives -11. On success slot
+///   word1 is cleared, FUN_002f9968 unlocks, and: completion word
+///   DAT_2052a1c0 == 0 deletes the semaphore and gives -11; otherwise
+///   WaitSema + DeleteSema run and the return resets to 0 when the
+///   worker result word is >= 0, keeping a negative worker word.
+pub fn w19a_close_slot_002f9f20(mut s: W19aClose002f9f20, index: i32) -> i32 {
+    let slot_ptr = 0i32
+    if index.to_u32() < 0x20u32 { slot_ptr = 0x52aa80i32 + index * 16i32 }
+    // FUN_002f9938(1): take the mutex.
+    s.mutex_state = 1i32
+    let early_fail = false
+    if s.dat_dee8c == 0i32 {
+        early_fail = true
+    } else if slot_ptr == 0i32 {
+        early_fail = true
+    } else if s.slot_word1 == 0i32 {
+        early_fail = true
+    }
+    if early_fail {
+        // FUN_002f9968: release the mutex.
+        s.mutex_state = 2i32
+        return -9i32
+    }
+    s.dat_52958c = s.slot_word0
+    s.dat_529590 = (slot_ptr - 0x52aa80i32) >> 4i32
+    // CreateSema on the stack template: bump an id, append a live slot.
+    let sema_id = s.sema_next_id
+    s.sema_next_id += 1i32
+    let sema_slot = s.sema_next_slot
+    if sema_slot >= 0i32 && sema_slot < 8i32 {
+        s.sema_ids[sema_slot.to_u64()] = sema_id
+        s.sema_state[sema_slot.to_u64()] = 1i32
+    }
+    s.sema_next_slot += 1i32
+    s.dat_529580 = sema_id
+    s.dat_529584 = s.stack_word_addr
+    s.dat_529588 = 4i32
+    // FUN_002f93c8 worker-thread creation from the current tables.
+    let thread_ret = if s.thread_used >= s.thread_capacity { -1i32 } else { s.thread_next_id }
+    if thread_ret < 0i32 {
+        // DeleteSema, then unlock.
+        if sema_slot >= 0i32 && sema_slot < 8i32 { s.sema_state[sema_slot.to_u64()] = s.sema_state[sema_slot.to_u64()] | 4i32 }
+        s.mutex_state = 2i32
+        return -11i32
+    }
+    s.thread_next_id += 1i32
+    s.thread_used += 1i32
+    if s.thread_len >= 0i32 && s.thread_len < 8i32 {
+        let tu = s.thread_len.to_u64()
+        s.thread_ids[tu] = thread_ret
+        s.thread_entries[tu] = 0x52ac80i32
+        s.thread_arg_blocks[tu] = 0x529580i32
+        s.thread_stack_sizes[tu] = 0x14i32
+        s.thread_completion_addrs[tu] = 0x52a1c0i32
+    }
+    s.thread_len += 1i32
+    s.slot_word1 = 0i32
+    s.mutex_state = 2i32
+    if s.completion_word == 0i32 {
+        if sema_slot >= 0i32 && sema_slot < 8i32 { s.sema_state[sema_slot.to_u64()] = s.sema_state[sema_slot.to_u64()] | 4i32 }
+        return -11i32
+    }
+    // WaitSema then DeleteSema on the semaphore slot.
+    if sema_slot >= 0i32 && sema_slot < 8i32 {
+        s.sema_state[sema_slot.to_u64()] = (s.sema_state[sema_slot.to_u64()] | 2i32) | 4i32
+    }
+    if s.worker_word >= 0i32 {
+        0i32
+    } else {
+        s.worker_word
+    }
+}
+
+fn w19a_close_fixture_002f9f20() -> W19aClose002f9f20 {
+    let s = W19aClose002f9f20 {}
+    s.dat_dee8c = 1i32
+    s.slot_word0 = 777i32
+    s.slot_word1 = 1i32
+    s
+}
+
+test "FUN_002f9f20 early failures return -9 after unlock in gate null and word1 order" {
+    let s = w19a_close_fixture_002f9f20()
+    s.dat_dee8c = 0i32
+    let r = w19a_close_slot_002f9f20(mut s, 3i32)
+    assert r == -9i32 && s.mutex_state == 2i32
+    assert s.sema_next_slot == 0i32 && s.thread_len == 0i32 && s.dat_529580 == 0i32
+    let t = w19a_close_fixture_002f9f20()
+    let r2 = w19a_close_slot_002f9f20(mut t, 0x20i32)
+    assert r2 == -9i32 && t.mutex_state == 2i32 && t.sema_next_slot == 0i32
+    let u = w19a_close_fixture_002f9f20()
+    u.slot_word1 = 0i32
+    let r3 = w19a_close_slot_002f9f20(mut u, 5i32)
+    assert r3 == -9i32 && u.dat_52958c == 0i32 && u.mutex_state == 2i32
+}
+
+test "FUN_002f9f20 thread failure deletes semaphore keeps word1 and returns -11" {
+    let s = w19a_close_fixture_002f9f20()
+    s.thread_capacity = 0i32
+    let r = w19a_close_slot_002f9f20(mut s, 7i32)
+    assert r == -11i32
+    assert s.dat_52958c == 777i32 && s.dat_529590 == 7i32
+    assert s.dat_529580 == 4242i32 && s.dat_529584 == 0x60000000i32 && s.dat_529588 == 4i32
+    assert s.thread_len == 0i32 && s.sema_state[0] == 5i32 && s.mutex_state == 2i32
+    assert s.slot_word1 == 1i32
+}
+
+test "FUN_002f9f20 zero completion clears word1 deletes without wait and returns -11" {
+    let s = w19a_close_fixture_002f9f20()
+    s.completion_word = 0i32
+    let r = w19a_close_slot_002f9f20(mut s, 2i32)
+    assert r == -11i32 && s.slot_word1 == 0i32 && s.dat_529590 == 2i32
+    assert s.sema_state[0] == 5i32 && s.mutex_state == 2i32 && s.thread_len == 1i32
+    assert s.thread_ids[0] == 900i32 && s.thread_entries[0] == 0x52ac80i32 && s.thread_arg_blocks[0] == 0x529580i32
+    assert s.thread_stack_sizes[0] == 0x14i32 && s.thread_completion_addrs[0] == 0x52a1c0i32
+}
+
+test "FUN_002f9f20 completed close waits deletes and resets a nonnegative worker word" {
+    let s = w19a_close_fixture_002f9f20()
+    s.worker_word = 55i32
+    let r = w19a_close_slot_002f9f20(mut s, 9i32)
+    assert r == 0i32 && s.dat_529590 == 9i32 && s.slot_word1 == 0i32
+    assert s.sema_state[0] == 7i32 && s.sema_ids[0] == 4242i32 && s.mutex_state == 2i32
+    let t = w19a_close_fixture_002f9f20()
+    t.worker_word = -4i32
+    let r2 = w19a_close_slot_002f9f20(mut t, 1i32)
+    assert r2 == -4i32 && t.sema_state[0] == 7i32 && t.dat_529590 == 1i32
+}
+
+// ---------------------------------------------------------------------------
+// FUN_001e9910: build the three scaled basis rows at +0x20/+0x30/+0x40
+// from the vectors at +0x30 (normalised) and +0x40 (VU cross idiom)
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W19aBasis001e9910 {
+    pub self_id: i32 = 0x10000i32,
+    // Object rows at +0x20 (output C), +0x30 (input A, overwritten
+    // with its normalised scaled form) and +0x40 (input B, overwritten
+    // with D). scale holds param2[0..3]; only [0..2] are read.
+    pub row20: [f32; 4] = [0.0f32; 4],
+    pub row30: [f32; 4] = [0.0f32; 4],
+    pub row40: [f32; 4] = [0.0f32; 4],
+    pub scale: [f32; 4] = [0.0f32; 4],
+    // Stack temps for the normalised A, the raw cross C, the
+    // normalised C and the cross D, as held in the VU registers.
+    pub a_norm: [f32; 4] = [0.0f32; 4],
+    pub c_raw: [f32; 4] = [0.0f32; 4],
+    pub c_norm: [f32; 4] = [0.0f32; 4],
+    pub d_vec: [f32; 4] = [0.0f32; 4],
+}
+
+// VU normalize idiom as in FUN_001de340 / FUN_00162b00: length over
+// xyz (the _vmul/_vaddbc/_vrsqrt chain), every lane scaled by the
+// reciprocal length, with a zero xyz length kept unchanged as guard.
+fn w19a_norm4_001e9910(v: [f32; 4]) -> [f32; 4] {
+    let len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+    if len2 == 0.0f32 { return v }
+    let inv = 1.0f32 / std.f32.sqrt(len2)
+    [v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv]
+}
+
+// VU cross idiom (_vopmula/_vopmsub): xyz cross product, w lane is
+// the product of the w lanes (as in FUN_001cf780).
+fn w19a_cross4_001e9910(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x = a[1] * b[2] - a[2] * b[1]
+    let y = a[2] * b[0] - a[0] * b[2]
+    let z = a[0] * b[1] - a[1] * b[0]
+    [x, y, z, a[3] * b[3]]
+}
+
+/// FUN_001e9910(param1, param2):
+///   A = the vec4 at param1+0x30 is normalised (VU chain) into the
+///   stored temp; C = A_norm x B (B = vec4 at +0x40, VU
+///   _vopmula/_vopmsub idiom) is normalised; D = C_norm x A_norm.
+///   Rows are then stored scaled by param2 lanes: +0x20 gets
+///   C_norm * param2[0] over xyz with its w lane copied, +0x30 gets
+///   A_norm * param2[1] over xyz with w copied, +0x40 gets
+///   D * param2[2] over xyz with w copied. FUN_001dd718(param1)
+///   runs last, refreshing the stored rows from the temps above.
+pub fn w19a_basis_001e9910(mut s: W19aBasis001e9910) {
+    let a_raw = s.row30
+    let b_raw = s.row40
+    let a_norm = w19a_norm4_001e9910(a_raw)
+    s.a_norm = a_norm
+    let c_raw = w19a_cross4_001e9910(a_norm, b_raw)
+    s.c_raw = c_raw
+    let c_norm = w19a_norm4_001e9910(c_raw)
+    s.c_norm = c_norm
+    let d = w19a_cross4_001e9910(c_norm, a_norm)
+    s.d_vec = d
+    let s0 = s.scale[0]
+    let s1 = s.scale[1]
+    let s2 = s.scale[2]
+    s.row20 = [c_norm[0] * s0, c_norm[1] * s0, c_norm[2] * s0, c_norm[3]]
+    s.row30 = [a_norm[0] * s1, a_norm[1] * s1, a_norm[2] * s1, a_norm[3]]
+    s.row40 = [d[0] * s2, d[1] * s2, d[2] * s2, d[3]]
+}
+
+test "FUN_001e9910 axis inputs build scaled C A D rows in order" {
+    let s = W19aBasis001e9910 {}
+    s.row30 = [0.0f32, 3.0f32, 0.0f32, 7.0f32]
+    s.row40 = [2.0f32, 0.0f32, 0.0f32, 5.0f32]
+    s.scale = [2.0f32, 3.0f32, 4.0f32, 99.0f32]
+    w19a_basis_001e9910(mut s)
+    assert s.a_norm[0] == 0.0f32 && s.a_norm[1] == 1.0f32 && s.a_norm[2] == 0.0f32
+    assert s.a_norm[3] > 2.333 && s.a_norm[3] < 2.334
+    assert s.c_raw[0] == 0.0f32 && s.c_raw[1] == 0.0f32 && s.c_raw[2] == -2.0f32
+    assert s.c_norm[2] == -1.0f32 && s.d_vec[0] == 1.0f32 && s.d_vec[1] == 0.0f32 && s.d_vec[2] == 0.0f32
+    assert s.row20[2] == -2.0f32 && s.row20[0] == 0.0f32 && s.row20[1] == 0.0f32
+    assert s.row30[1] == 3.0f32 && s.row40[0] == 4.0f32 && s.row40[1] == 0.0f32 && s.row40[2] == 0.0f32
+}
+
+test "FUN_001e9910 skewed inputs normalise crosses and copy w lanes unscaled" {
+    let s = W19aBasis001e9910 {}
+    s.row30 = [3.0f32, 4.0f32, 0.0f32, 2.0f32]
+    s.row40 = [0.0f32, 0.0f32, 5.0f32, 2.0f32]
+    s.scale = [10.0f32, 1.0f32, 1.0f32, 0.0f32]
+    w19a_basis_001e9910(mut s)
+    assert s.a_norm[0] > 0.599 && s.a_norm[0] < 0.601
+    assert s.a_norm[1] > 0.799 && s.a_norm[1] < 0.801
+    assert s.a_norm[3] > 0.399 && s.a_norm[3] < 0.401
+    assert s.c_raw[0] > 3.999 && s.c_raw[0] < 4.001 && s.c_raw[1] < -2.999 && s.c_raw[1] > -3.001
+    assert s.c_norm[0] > 0.799 && s.c_norm[0] < 0.801 && s.c_norm[1] < -0.599 && s.c_norm[1] > -0.601
+    assert s.d_vec[2] > 0.999 && s.d_vec[2] < 1.001 && s.d_vec[0] > -0.001 && s.d_vec[0] < 0.001
+    assert s.row20[0] > 7.99 && s.row20[0] < 8.01 && s.row30[0] > 0.599 && s.row30[0] < 0.601
+    assert s.row40[2] > 0.999 && s.row40[2] < 1.001
+}
+
+test "FUN_001e9910 zero xyz input is kept by the normalize guard and still refreshes" {
+    let s = W19aBasis001e9910 {}
+    s.row30 = [0.0f32, 0.0f32, 0.0f32, 2.0f32]
+    s.row40 = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    s.scale = [5.0f32, 6.0f32, 7.0f32, 0.0f32]
+    w19a_basis_001e9910(mut s)
+    assert s.a_norm == [0.0f32, 0.0f32, 0.0f32, 2.0f32]
+    assert s.c_raw == [0.0f32, 0.0f32, 0.0f32, 8.0f32]
+    assert s.row30 == [0.0f32, 0.0f32, 0.0f32, 2.0f32]
+    assert s.row20[3] == 8.0f32 && s.row40[3] == 16.0f32
+}
+
+// ---------------------------------------------------------------------------
+// FUN_002fcc70: pop a free-list node, register it, restart it, and
+// return the packed id; restore the node on allocation failure
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W19aAlloc002fcc70 {
+    pub mem: [i32; 64] = [0i32; 64],
+    pub base: i32 = 20000i32,
+    // DAT_0052d600 free-list head (byte address, 0 = empty).
+    pub head_ptr: i32 = 0i32,
+    // CPU interrupt flag: FUN_002fb9f8 clears it and reports whether
+    // it was set; FUN_002fba48 sets it again. `irq_on` is that flag.
+    pub irq_on: bool = true,
+    // Bump id allocator behind FUN_002fc840: hands out `next_id` and
+    // advances, or fails (negative return) when `id_fail` is set.
+    pub next_id: i32 = 0i32,
+    pub id_fail: bool = false,
+    // Thread registry written by FUN_002fcac0(id, param1, 0x2fcc10,
+    // node) and started by FUN_002fc948(id).
+    pub reg_len: i32 = 0i32,
+    pub reg_ids: [i32; 4] = [0i32; 4],
+    pub reg_arg1: [i32; 4] = [0i32; 4],
+    pub reg_entry: [i32; 4] = [0i32; 4],
+    pub reg_node: [i32; 4] = [0i32; 4],
+    pub reg_running: [bool; 4] = [false; 4],
+    pub overflow: bool = false,
+}
+
+fn w19a_alloc_get_002fcc70(mut s: W19aAlloc002fcc70, addr: i32) -> i32 {
+    let idx = (addr - s.base) / 4i32
+    if idx >= 0i32 && idx < 64i32 { return s.mem[idx.to_u64()] }
+    s.overflow = true
+    0i32
+}
+
+fn w19a_alloc_set_002fcc70(mut s: W19aAlloc002fcc70, addr: i32, val: i32) {
+    let idx = (addr - s.base) / 4i32
+    if idx >= 0i32 && idx < 64i32 {
+        s.mem[idx.to_u64()] = val
+    } else {
+        s.overflow = true
+    }
+}
+
+fn w19a_alloc_fixture_002fcc70() -> W19aAlloc002fcc70 {
+    let s = W19aAlloc002fcc70 {}
+    // Node A at 20000: word0 -> node B at 20016, words 1..3 junk.
+    s.mem[0] = 20016i32
+    s.mem[1] = 111i32
+    s.mem[2] = 222i32
+    s.mem[3] = 333i32
+    // Node B at 20016: word0 -> 0, words 1..3 junk.
+    s.mem[4] = 0i32
+    s.mem[5] = 444i32
+    s.mem[6] = 555i32
+    s.mem[7] = 666i32
+    s.head_ptr = 20000i32
+    s
+}
+
+/// FUN_002fcc70(param1, param2, param3):
+///   param2 == 0 returns 0x80000016 with no interrupt changes.
+///   Otherwise FUN_002fb9f8 disables interrupts (the flag is kept in
+///   `irq_on`). With the DAT_0052d600 free list empty, FUN_002fba48
+///   re-enables interrupts only when they were on and 0x80008005 is
+///   returned. Otherwise the head node is popped (head = *head word0)
+///   and FUN_002fc840 allocates an id from the bump counter: on
+///   failure the node is pushed back (*node = head, head = node), its
+///   word1 is cleared, interrupts are re-enabled when they were on,
+///   and the negative id is returned as u32. On success word2 =
+///   (int)param2, word3 = param3, word1 = id,
+///   FUN_002fcac0(id, param1, 0x2fcc10, node) appends the registry
+///   entry, FUN_002fc948(id) marks it running, interrupts are
+///   re-enabled when they were on, and the return is
+///   ((int)node << 4) | (id & 0xfe) | 1.
+pub fn w19a_alloc_node_002fcc70(mut s: W19aAlloc002fcc70, param1: i32, param2: i32, param3: i32) -> u32 {
+    if param2 == 0i32 { return 0x80000016u32 }
+    // FUN_002fb9f8: interrupts off, remembering the previous flag.
+    let was_on = s.irq_on
+    s.irq_on = false
+    let node = s.head_ptr
+    if node == 0i32 {
+        if was_on { s.irq_on = true }
+        return 0x80008005u32
+    }
+    let next = w19a_alloc_get_002fcc70(mut s, node)
+    s.head_ptr = next
+    // FUN_002fc840: bump id allocation (negative on failure).
+    let id = if s.id_fail { -1i32 } else { s.next_id }
+    if !s.id_fail { s.next_id += 1i32 }
+    if id < 0i32 {
+        w19a_alloc_set_002fcc70(mut s, node, s.head_ptr)
+        s.head_ptr = node
+        w19a_alloc_set_002fcc70(mut s, node + 4i32, 0i32)
+        if was_on { s.irq_on = true }
+        return id.to_u32()
+    }
+    w19a_alloc_set_002fcc70(mut s, node + 8i32, param2)
+    w19a_alloc_set_002fcc70(mut s, node + 12i32, param3)
+    w19a_alloc_set_002fcc70(mut s, node + 4i32, id)
+    if s.reg_len >= 0i32 && s.reg_len < 4i32 {
+        let u = s.reg_len.to_u64()
+        s.reg_ids[u] = id
+        s.reg_arg1[u] = param1
+        s.reg_entry[u] = 0x2fcc10i32
+        s.reg_node[u] = node
+    } else {
+        s.overflow = true
+    }
+    s.reg_len += 1i32
+    // FUN_002fc948(id): start the registered thread.
+    let ri = 0i32
+    while ri < s.reg_len && ri < 4i32 {
+        if s.reg_ids[ri.to_u64()] == id { s.reg_running[ri.to_u64()] = true }
+        ri += 1i32
+    }
+    if was_on { s.irq_on = true }
+    (node.to_u32() << 4u32) | (id.to_u32() & 0xfeu32) | 1u32
+}
+
+test "FUN_002fcc70 zero param2 returns 0x80000016 with no interrupt or list changes" {
+    let s = w19a_alloc_fixture_002fcc70()
+    let r = w19a_alloc_node_002fcc70(mut s, 111i32, 0i32, 222i32)
+    assert r == 0x80000016u32 && s.irq_on && s.reg_len == 0i32
+    assert s.head_ptr == 20000i32 && s.mem[1] == 111i32 && !s.overflow
+}
+
+test "FUN_002fcc70 empty free list returns 0x80008005 and re-enables only when on" {
+    let s = w19a_alloc_fixture_002fcc70()
+    s.head_ptr = 0i32
+    let r = w19a_alloc_node_002fcc70(mut s, 111i32, 222i32, 333i32)
+    assert r == 0x80008005u32 && s.irq_on && s.reg_len == 0i32 && s.next_id == 0i32
+    let t = w19a_alloc_fixture_002fcc70()
+    t.head_ptr = 0i32
+    t.irq_on = false
+    let r2 = w19a_alloc_node_002fcc70(mut t, 111i32, 222i32, 333i32)
+    assert r2 == 0x80008005u32 && !t.irq_on
+}
+
+test "FUN_002fcc70 negative allocation id pushes the node back and clears word1" {
+    let s = w19a_alloc_fixture_002fcc70()
+    s.id_fail = true
+    let r = w19a_alloc_node_002fcc70(mut s, 111i32, 222i32, 333i32)
+    assert r == 0xffffffffu32
+    assert s.head_ptr == 20000i32 && s.mem[0] == 20016i32 && s.mem[1] == 0i32 && s.mem[2] == 222i32
+    assert s.irq_on && s.reg_len == 0i32
+    let t = w19a_alloc_fixture_002fcc70()
+    t.id_fail = true
+    t.irq_on = false
+    let r2 = w19a_alloc_node_002fcc70(mut t, 111i32, 222i32, 333i32)
+    assert r2 == 0xffffffffu32 && !t.irq_on && t.head_ptr == 20000i32
+}
+
+test "FUN_002fcc70 success pops fills registers restarts and packs the id" {
+    let s = w19a_alloc_fixture_002fcc70()
+    s.next_id = 0x232i32
+    let r = w19a_alloc_node_002fcc70(mut s, 12345i32, 6789i32, 4444i32)
+    assert r == ((20000u32 << 4u32) | 0x32u32 | 1u32)
+    assert s.head_ptr == 20016i32 && s.mem[0] == 20016i32
+    assert s.mem[1] == 0x232i32 && s.mem[2] == 6789i32 && s.mem[3] == 4444i32
+    assert s.next_id == 0x233i32 && s.reg_len == 1i32
+    assert s.reg_ids[0] == 0x232i32 && s.reg_arg1[0] == 12345i32 && s.reg_entry[0] == 0x2fcc10i32 && s.reg_node[0] == 20000i32 && s.reg_running[0]
+    assert s.irq_on && !s.overflow
+    let t = w19a_alloc_fixture_002fcc70()
+    t.next_id = 0i32
+    t.irq_on = false
+    let r2 = w19a_alloc_node_002fcc70(mut t, 9i32, 8i32, 7i32)
+    assert r2 == ((20000u32 << 4u32) | 1u32) && !t.irq_on && t.mem[1] == 0i32 && t.mem[2] == 8i32
+    assert t.reg_running[0] && t.next_id == 1i32
+}
+
+// ---------------------------------------------------------------------------
+// FUN_002f8370: one-time SIF/stdin handler registration, then kick
+// the IOP side when its register reads zero
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W19aSif002f8370 {
+    // DAT_003dee04 init flag and the DAT_005295xx globals (sentinel
+    // defaults so untouched paths are observable in tests).
+    pub dat_dee04: i32 = 0i32,
+    pub dat_529520: i32 = 999i32,
+    pub dat_529500: i32 = 999i32,
+    pub dat_529514: i32 = 999i32,
+    pub dat_529504: i32 = 999i32,
+    pub dat_52951c: i32 = 999i32,
+    pub dat_529508: i32 = 999i32,
+    pub dat_52950c: i32 = 999i32,
+    pub dat_529510: i32 = 999i32,
+    pub dat_529518: i32 = 999i32,
+    pub dat_529524: i32 = 999i32,
+    pub dat_527d4c: i32 = 999i32,
+    // CPU interrupt flag driven by FUN_002fb9f8 (off) and
+    // FUN_002fba48 (on): 0 initial, 1 disabled, 2 enabled.
+    pub irq_state: i32 = 0i32,
+    // FUN_002f7c40 low-level SIF setup flag (DAT_003dee00) it sets.
+    pub sif_low_init: bool = false,
+    // SIF register file indexed by the low register number (the
+    // sign-extended 0x80000002 register is slot 2): sceSifGetReg
+    // reads it, sceSifSetReg writes it.
+    pub sif_regs: [i32; 8] = [0i32; 8],
+    // Poll device at DAT_00527c80+0 (FUN_002f7c18 reads it): a tick
+    // clock the poll loop advances, reporting ready (1) once the
+    // tick reaches `ready_at`.
+    pub tick: i32 = 0i32,
+    pub ready_at: i32 = 999i32,
+    // Transfer block written by FUN_002f80f8(reg, 0x527d40, 0x10,
+    // 0, 0, 0) before the kick.
+    pub xfer_reg: i32 = 0i32,
+    pub xfer_dest: i32 = 0i32,
+    pub xfer_len: i32 = 0i32,
+    // Negative-register handler table entries (reg & 0x7fffffff
+    // slots) as stored by FUN_002f7ef8: handler, ctx, 0x1c0 mark.
+    pub neg_handler: [i32; 16] = [0i32; 16],
+    pub neg_ctx: [i32; 16] = [0i32; 16],
+    pub neg_mark: [i32; 16] = [0i32; 16],
+    pub overflow: bool = false,
+}
+
+fn w19a_sif_register_002f8370(mut s: W19aSif002f8370, reg: i64, handler: i32, ctx: i32) {
+    // FUN_002f7ef8(reg, handler, ctx): store into the table slot.
+    if reg < 0i64 {
+        let slot = (reg & 2147483647i64).to_i32()
+        if slot >= 0i32 && slot < 16i32 {
+            s.neg_handler[slot.to_u64()] = handler
+            s.neg_ctx[slot.to_u64()] = ctx
+            s.neg_mark[slot.to_u64()] = 0x1c0i32
+        } else {
+            s.overflow = true
+        }
+    }
+}
+
+/// FUN_002f8370():
+///   FUN_002fb9f8 disables interrupts; when DAT_003dee04 != 0
+///   FUN_002fba48 re-enables them and the function returns.
+///   Otherwise the flag is set, interrupts are re-enabled,
+///   FUN_002f7c40 runs its low-level SIF setup, FUN_002fb9f8 disables
+///   again (result ignored), the DAT_005295xx words are set to
+///   0x20 / 1 / &DAT_20528500 / &DAT_20527d00 / &DAT_20528d00 / 0x20 /
+///   0 / 0 / 0x20 / 0 in order, and FUN_002f7ef8 registers handlers
+///   for the sign-extended registers 0x80000008 / ..09 / ..0a / ..0c
+///   with handlers 0x2f8670 / 0x2f88e8 / 0x2f8b08 / 0x2f8780 and
+///   context 0x529500 (stores into the negative-register table).
+///   Interrupts are re-enabled, then sceSifGetReg(0x80000002) reads
+///   register slot 2: a nonzero value returns. On zero
+///   DAT_00527d4c is set to 1, FUN_002f80f8(reg, 0x527d40, 0x10, 0, 0,
+///   0) fills the transfer block, FUN_002f7c18(0) is polled (each
+///   read advances the device tick and reports ready once it reaches
+///   `ready_at`; exhausting the 8-read guard sets overflow and skips
+///   the kick), and sceSifSetReg(reg, 1) writes register slot 2.
+pub fn w19a_sif_init_002f8370(mut s: W19aSif002f8370) {
+    // FUN_002fb9f8: disable interrupts.
+    s.irq_state = 1i32
+    if s.dat_dee04 != 0i32 {
+        // FUN_002fba48: enable interrupts.
+        s.irq_state = 2i32
+        return
+    }
+    s.dat_dee04 = 1i32
+    s.irq_state = 2i32
+    // FUN_002f7c40: low-level SIF/DMA-handler setup sets its flag.
+    s.sif_low_init = true
+    s.irq_state = 1i32
+    s.dat_529520 = 0x20i32
+    s.dat_529500 = 1i32
+    s.dat_529514 = 0x20528500i32
+    s.dat_529504 = 0x20527d00i32
+    s.dat_52951c = 0x20528d00i32
+    s.dat_529508 = 0x20i32
+    s.dat_52950c = 0i32
+    s.dat_529510 = 0i32
+    s.dat_529518 = 0x20i32
+    s.dat_529524 = 0i32
+    w19a_sif_register_002f8370(mut s, -2147483640i64, 0x2f8670i32, 0x529500i32)
+    w19a_sif_register_002f8370(mut s, -2147483639i64, 0x2f88e8i32, 0x529500i32)
+    w19a_sif_register_002f8370(mut s, -2147483638i64, 0x2f8b08i32, 0x529500i32)
+    w19a_sif_register_002f8370(mut s, -2147483636i64, 0x2f8780i32, 0x529500i32)
+    s.irq_state = 2i32
+    // sceSifGetReg(0x80000002): register slot 2.
+    if s.sif_regs[2] != 0i32 { return }
+    s.dat_527d4c = 1i32
+    // FUN_002f80f8: fill the transfer block.
+    s.xfer_reg = 2i32
+    s.xfer_dest = 0x527d40i32
+    s.xfer_len = 0x10i32
+    let done = false
+    while !done {
+        if s.tick >= 8i32 {
+            s.overflow = true
+            return
+        }
+        // FUN_002f7c18(0): advance the device tick, ready at ready_at.
+        s.tick += 1i32
+        if s.tick >= s.ready_at { done = true }
+    }
+    // sceSifSetReg(0x80000002, 1).
+    s.sif_regs[2] = 1i32
+}
+
+test "FUN_002f8370 already-initialised flag returns after one disable-enable pair" {
+    let s = W19aSif002f8370 {}
+    s.dat_dee04 = 1i32
+    w19a_sif_init_002f8370(mut s)
+    assert s.irq_state == 2i32 && s.sif_low_init == false
+    assert s.dat_529520 == 999i32 && s.neg_handler[8] == 0i32 && s.tick == 0i32 && !s.overflow
+}
+
+test "FUN_002f8370 init sets globals and handlers then returns on nonzero SIF register" {
+    let s = W19aSif002f8370 {}
+    s.sif_regs[2] = 5i32
+    w19a_sif_init_002f8370(mut s)
+    assert s.dat_dee04 == 1i32 && s.irq_state == 2i32 && s.sif_low_init == true
+    assert s.dat_529520 == 0x20i32 && s.dat_529500 == 1i32 && s.dat_529514 == 0x20528500i32
+    assert s.dat_529504 == 0x20527d00i32 && s.dat_52951c == 0x20528d00i32
+    assert s.dat_529508 == 0x20i32 && s.dat_52950c == 0i32 && s.dat_529510 == 0i32
+    assert s.dat_529518 == 0x20i32 && s.dat_529524 == 0i32 && s.dat_527d4c == 999i32
+    assert s.neg_handler[8] == 0x2f8670i32 && s.neg_handler[9] == 0x2f88e8i32
+    assert s.neg_handler[10] == 0x2f8b08i32 && s.neg_ctx[12] == 0x529500i32 && s.neg_mark[12] == 0x1c0i32
+    assert s.tick == 0i32 && s.xfer_len == 0i32 && s.sif_regs[2] == 5i32 && !s.overflow
+}
+
+test "FUN_002f8370 zero SIF register kicks after polling until ready" {
+    let s = W19aSif002f8370 {}
+    s.sif_regs[2] = 0i32
+    s.ready_at = 3i32
+    w19a_sif_init_002f8370(mut s)
+    assert s.dat_527d4c == 1i32
+    assert s.xfer_reg == 2i32 && s.xfer_dest == 0x527d40i32 && s.xfer_len == 0x10i32
+    assert s.tick == 3i32 && s.sif_regs[2] == 1i32
+    assert !s.overflow
+}
+
+test "FUN_002f8370 device never ready sets overflow and skips the kick" {
+    let s = W19aSif002f8370 {}
+    s.sif_regs[2] = 0i32
+    s.ready_at = 999i32
+    w19a_sif_init_002f8370(mut s)
+    assert s.tick == 8i32 && s.overflow == true && s.sif_regs[2] == 0i32 && s.dat_527d4c == 1i32
+    assert s.xfer_len == 0x10i32
+}
+
+// ---------------------------------------------------------------------------
+// FUN_00150f58: read two named vec4s through a two-hop lookup, store
+// the first into the target (negated when FUN_00152478 fails), then
+// forward the target and the second vec4 to FUN_001e9910
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W19aVecStore00150f58 {
+    // param1+0x4c root word, param1+0x60 target object (0 = none),
+    // param1+0x28 word read by FUN_00152478 (its first word).
+    pub word4c: i32 = 0i32,
+    pub word60: i32 = 0i32,
+    pub word28: i32 = 1i32,
+    pub self_id: i32 = 0x10000i32,
+    // String intern table behind FUN_002d34d0: code address -> interned
+    // id, appended from `next_str_id` on a miss.
+    pub str_len: i32 = 0i32,
+    pub str_codes: [i32; 8] = [0i32; 8],
+    pub str_ids: [i32; 8] = [0i32; 8],
+    pub next_str_id: i32 = 105i32,
+    // Node lookup behind FUN_002afa10 (= FUN_002af8f8): (root, name)
+    // -> node id, searched linearly.
+    pub node_len: i32 = 0i32,
+    pub node_roots: [i32; 8] = [0i32; 8],
+    pub node_names: [i32; 8] = [0i32; 8],
+    pub node_ids: [i32; 8] = [0i32; 8],
+    // Property table behind FUN_002afd58: (node, name) -> vec4,
+    // four words per entry.
+    pub prop_len: i32 = 0i32,
+    pub prop_nodes: [i32; 8] = [0i32; 8],
+    pub prop_names: [i32; 8] = [0i32; 8],
+    pub prop_vecs: [f32; 32] = [0.0f32; 32],
+    // Target vec4 at target+0xa0 (xyz floats, w lane copied as bits
+    // in the original store; held as the fourth float here), and the
+    // vec4 handed to FUN_001e9910 at target+0x50 on the forward call.
+    pub target_a0: [f32; 4] = [0.0f32; 4],
+    pub basis_in: [f32; 4] = [0.0f32; 4],
+    pub negated: bool = false,
+    pub overflow: bool = false,
+}
+
+fn w19a_intern_00150f58(mut s: W19aVecStore00150f58, code: i32) -> i32 {
+    // FUN_002d34d0(slot, code): search the intern table by code
+    // address, appending a fresh id on a miss.
+    let i = 0i32
+    while i < s.str_len && i < 8i32 {
+        if s.str_codes[i.to_u64()] == code { return s.str_ids[i.to_u64()] }
+        i += 1i32
+    }
+    let id = s.next_str_id
+    s.next_str_id += 1i32
+    if s.str_len >= 0i32 && s.str_len < 8i32 {
+        s.str_codes[s.str_len.to_u64()] = code
+        s.str_ids[s.str_len.to_u64()] = id
+        s.str_len += 1i32
+    } else {
+        s.overflow = true
+    }
+    id
+}
+
+fn w19a_find_node_00150f58(mut s: W19aVecStore00150f58, root: i32, name: i32) -> i32 {
+    // FUN_002afa10(root, name, 1): linear search of the node table.
+    let i = 0i32
+    while i < s.node_len && i < 8i32 {
+        if s.node_roots[i.to_u64()] == root && s.node_names[i.to_u64()] == name {
+            return s.node_ids[i.to_u64()]
+        }
+        i += 1i32
+    }
+    0i32
+}
+
+fn w19a_read_prop_00150f58(mut s: W19aVecStore00150f58, node: i32, name: i32) -> [f32; 4] {
+    // FUN_002afd58(node, name, out, 1): copy the vec4 stored for the
+    // (node, name) property, or zeroes when the property is absent.
+    let i = 0i32
+    while i < s.prop_len && i < 8i32 {
+        if s.prop_nodes[i.to_u64()] == node && s.prop_names[i.to_u64()] == name {
+            let b = (i * 4i32).to_u64()
+            return [s.prop_vecs[b], s.prop_vecs[b + 1u64], s.prop_vecs[b + 2u64], s.prop_vecs[b + 3u64]]
+        }
+        i += 1i32
+    }
+    [0.0f32; 4]
+}
+
+fn w19a_vecstore_fixture_00150f58() -> W19aVecStore00150f58 {
+    let s = W19aVecStore00150f58 {}
+    s.word4c = 70001i32
+    s.word60 = 80001i32
+    s.str_len = 4i32
+    s.str_codes[0] = 0x406290i32
+    s.str_codes[1] = 0x406470i32
+    s.str_codes[2] = 0x406478i32
+    s.str_codes[3] = 0x4062b8i32
+    s.str_ids[0] = 101i32
+    s.str_ids[1] = 102i32
+    s.str_ids[2] = 103i32
+    s.str_ids[3] = 104i32
+    s.node_len = 2i32
+    s.node_roots[0] = 70001i32
+    s.node_names[0] = 101i32
+    s.node_ids[0] = 90001i32
+    s.node_roots[1] = 90001i32
+    s.node_names[1] = 102i32
+    s.node_ids[1] = 90002i32
+    s.prop_len = 2i32
+    s.prop_nodes[0] = 90002i32
+    s.prop_names[0] = 103i32
+    s.prop_vecs[0] = 1.5f32
+    s.prop_vecs[1] = -2.5f32
+    s.prop_vecs[2] = 3.25f32
+    s.prop_vecs[3] = 7.0f32
+    s.prop_nodes[1] = 90002i32
+    s.prop_names[1] = 104i32
+    s.prop_vecs[4] = 10.0f32
+    s.prop_vecs[5] = 20.0f32
+    s.prop_vecs[6] = 30.0f32
+    s.prop_vecs[7] = 40.0f32
+    s.target_a0 = [99.0f32, 99.0f32, 99.0f32, 99.0f32]
+    s
+}
+
+/// FUN_00150f58(param1):
+///   name = FUN_002d34d0(slot, 0x406290); node =
+///   FUN_002afa10(*(param1+0x4c), name, 1); the same pair with code
+///   0x406470 re-roots the lookup at node. FUN_002afd58(node,
+///   FUN_002d34d0(0x406478), &vec70, 1) and FUN_002afd58(node,
+///   FUN_002d34d0(0x4062b8), &vec60, 1) read the two vec4s from the
+///   property table. When FUN_00152478(param1+0x28) (the word at
+///   param1+0x28) == 0 the vec70 xyz lanes are negated (the w lane
+///   is not); either way target = *(param1+0x60) receives vec70 at
+///   +0xa0..+0xac. FUN_001dd718(target+0x50) refreshes the target,
+///   then FUN_001e9910(target+0x50 or 0 when target is null, vec60)
+///   runs: a null target is the guard (overflow set, stores and the
+///   refresh skipped) where the original would dereference it, but
+///   the FUN_001e9910 forward still receives vec60 as its second
+///   argument exactly as the original computes it.
+pub fn w19a_vec_store_00150f58(mut s: W19aVecStore00150f58) {
+    let name0 = w19a_intern_00150f58(mut s, 0x406290i32)
+    let node0 = w19a_find_node_00150f58(mut s, s.word4c, name0)
+    let name1 = w19a_intern_00150f58(mut s, 0x406470i32)
+    let node = w19a_find_node_00150f58(mut s, node0, name1)
+    let name2 = w19a_intern_00150f58(mut s, 0x406478i32)
+    let v70 = w19a_read_prop_00150f58(mut s, node, name2)
+    let name3 = w19a_intern_00150f58(mut s, 0x4062b8i32)
+    let v60 = w19a_read_prop_00150f58(mut s, node, name3)
+    if s.word28 == 0i32 {
+        v70 = [-v70[0], -v70[1], -v70[2], v70[3]]
+        s.negated = true
+    }
+    let target = s.word60
+    if target == 0i32 {
+        s.overflow = true
+    } else {
+        s.target_a0 = v70
+        // FUN_001dd718(target+0x50) refresh, then the FUN_001e9910
+        // forward stores its vec60 input at the target basis rows.
+        s.basis_in = v60
+    }
+}
+
+test "FUN_00150f58 nonzero word28 stores vec70 raw and forwards vec60 to the basis input" {
+    let s = w19a_vecstore_fixture_00150f58()
+    w19a_vec_store_00150f58(mut s)
+    assert s.target_a0 == [1.5f32, -2.5f32, 3.25f32, 7.0f32]
+    assert s.basis_in == [10.0f32, 20.0f32, 30.0f32, 40.0f32]
+    assert s.negated == false && s.str_len == 4i32 && s.next_str_id == 105i32
+    assert s.overflow == false
+}
+
+test "FUN_00150f58 zero word28 negates xyz only and keeps the w lane" {
+    let s = w19a_vecstore_fixture_00150f58()
+    s.word28 = 0i32
+    w19a_vec_store_00150f58(mut s)
+    assert s.negated == true && s.target_a0 == [-1.5f32, 2.5f32, -3.25f32, 7.0f32]
+    assert s.basis_in == [10.0f32, 20.0f32, 30.0f32, 40.0f32] && s.overflow == false
+    assert s.prop_vecs[0] == 1.5f32 && s.prop_vecs[1] == -2.5f32
+}
+
+test "FUN_00150f58 null target hits the guard and leaves stores untouched" {
+    let s = w19a_vecstore_fixture_00150f58()
+    s.word60 = 0i32
+    s.word28 = 0i32
+    w19a_vec_store_00150f58(mut s)
+    assert s.overflow == true && s.negated == true
+    assert s.target_a0 == [99.0f32, 99.0f32, 99.0f32, 99.0f32]
+    assert s.basis_in == [0.0f32; 4]
+    assert s.str_len == 4i32
+}

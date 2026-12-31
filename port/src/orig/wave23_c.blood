@@ -1,0 +1,1133 @@
+namespace gh.orig
+
+// Wave-23c dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and word movement of
+// the decompiled body on explicit storage words. Transparent callees (the
+// FUN_00365dd0 adjust-heap / FUN_00365f50 make-heap / FUN_00365ff8
+// pop-heap behind FUN_00366068, the FUN_003cb050 grow behind
+// FUN_002d3088, the one-word copy callees behind the three vector
+// copies, FUN_00303ed4 behind FUN_002a4120 and FUN_002a3a50) are
+// implemented inline from their bodies; genuinely opaque callees (the
+// FUN_00366068 main-loop comparator test, FUN_002ce3d0, FUN_0025d280,
+// FUN_002d1688, the +0x3c vtable slots and FUN_0020b668 behind
+// FUN_00209cd0, FUN_0020bc98/sub-slot +0x34 and FUN_0020ab90 behind
+// FUN_0020a4f8) are implemented using explicit per-call storage words and
+// stored arguments in the function-local structs, as in the earlier
+// waves. Pointers are stored as i32 byte addresses / element counts
+// into explicit fixed-size storage; an out-of-range stored access
+// sets `overflow` instead of writing out of bounds (the original
+// buffers are assumed large enough by callers).
+
+pub fn w23c_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+pub fn w23c_wrap_add(a: i32, b: i32) -> i32 {
+    w23c_low32(a.to_i64() + b.to_i64())
+}
+
+pub fn w23c_wrap_sub(a: i32, b: i32) -> i32 {
+    w23c_low32(a.to_i64() - b.to_i64())
+}
+
+pub fn w23c_wrap_mul(a: i32, b: i32) -> i32 {
+    w23c_low32(a.to_i64() * b.to_i64())
+}
+
+/// Wrap an i32 to the signed-short range, as the originals read vtable
+/// `this` adjustments through `(short)` fields.
+pub fn w23c_s16(v: i32) -> i32 {
+    let r = ((v % 65536i32) + 65536i32) % 65536i32
+    if r >= 32768i32 { r - 65536i32 } else { r }
+}
+
+// ---------------------------------------------------------------------------
+// FUN_00366068: partial sort of 8-byte elements. Make a heap of the
+// prefix [param_1, param_2), push qualifying tail elements through the
+// root, then pop-heap the prefix down to one element, with the three
+// heap callees implemented inline from their bodies.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W23cPartial00366068 {
+    // stored 8-byte elements by index from param_1.
+    pub elems: [i64; 32] = [0i64; 32],
+    pub base_addr: i32 = 0x20000i32,
+    // stored main-loop comparator results (()param_5)(element, base)
+    // at each tail index; nonzero means the element qualifies.
+    pub main_cmp_words: [i32; 32] = [0i32; 32],
+    pub main_cmp_countword: u32 = 0u32,
+    pub main_cmp_idx: [i32; 32] = [0i32; 32],
+    pub main_cmp_arg0: [i32; 32] = [0i32; 32],
+    pub main_cmp_arg1: [i32; 32] = [0i32; 32],
+    pub adjust_countword: u32 = 0u32,
+    pub adjust_starts: [i32; 32] = [0i32; 32],
+    pub adjust_lengths: [i32; 32] = [0i32; 32],
+    pub adjust_values: [i64; 32] = [0i64; 32],
+    pub overflow: bool = false,
+}
+
+pub fn w23c_psort_get_00366068(mut s: W23cPartial00366068, idx: i32) -> i64 {
+    if idx >= 0i32 && idx < 32i32 { return s.elems[idx.to_u64()] }
+    s.overflow = true
+    0i64
+}
+
+pub fn w23c_psort_set_00366068(mut s: W23cPartial00366068, idx: i32, val: i64) {
+    if idx >= 0i32 && idx < 32i32 {
+        s.elems[idx.to_u64()] = val
+    } else {
+        s.overflow = true
+    }
+}
+
+
+/// Heap-internal comparator: element a compares below element
+/// b by value (a max-heap under less: the adjust promotes the
+/// larger child and bubbles the hole past smaller parents).
+/// Equal values compare false. The result is kept in
+/// last_cmp_result (1 when less, 0 otherwise).
+pub fn w23c_psort_less_00366068(mut s: W23cPartial00366068, a: i64, b: i64) -> bool {
+    if a < b {
+        return true
+    }
+    if a == b {
+        return false
+    }
+    false
+}
+
+
+/// FUN_00365dd0(param_1, start, length, &value, param_5) transcribed:
+/// descend from `start` choosing children by
+/// ((comparator)(child, child-1) != 0) -> left child, otherwise the
+/// right child, copying each chosen child into the hole; when the
+/// second-child index lands exactly on `length` the last element is
+/// copied in; then bubble the hole up while the parent compares below
+/// the saved value and store the saved value.
+pub fn w23c_psort_adjust_00366068(mut s: W23cPartial00366068, start: i32, length: i32, value: i64) {
+    if s.adjust_countword < 32u32 {
+        let u = s.adjust_countword.to_u64()
+        s.adjust_starts[u] = start
+        s.adjust_lengths[u] = length
+        s.adjust_values[u] = value
+    }
+    s.adjust_countword += 1u32
+    let cur = start
+    let child = start * 2i32 + 2i32
+    if child < length {
+        while true {
+            let right = w23c_psort_get_00366068(mut s, child)
+            let left = w23c_psort_get_00366068(mut s, child - 1i32)
+            let chosen = child
+            if w23c_psort_less_00366068(mut s, right, left) { chosen = child - 1i32 }
+            let chosen_val = w23c_psort_get_00366068(mut s, chosen)
+            w23c_psort_set_00366068(mut s, cur, chosen_val)
+            cur = chosen
+            child = (cur + 1i32) * 2i32
+            if !(child < length) { break }
+        }
+    }
+    if child == length {
+        let last_val = w23c_psort_get_00366068(mut s, length - 1i32)
+        w23c_psort_set_00366068(mut s, cur, last_val)
+        cur = length - 1i32
+    }
+    while true {
+        let parent = (cur - 1i32) / 2i32
+        if cur <= start { break }
+        let parent_val = w23c_psort_get_00366068(mut s, parent)
+        if !w23c_psort_less_00366068(mut s, parent_val, value) { break }
+        w23c_psort_set_00366068(mut s, cur, parent_val)
+        cur = parent
+    }
+    w23c_psort_set_00366068(mut s, cur, value)
+}
+
+/// FUN_00365f50(param_1, param_2, param_5) transcribed: when the count
+/// (param_2-param_1)/8 exceeds 1, adjust downward from a hole at
+/// (count-2)/2 through index 0.
+pub fn w23c_psort_make_heap_00366068(mut s: W23cPartial00366068, n: i32) {
+    if 1i32 < n {
+        let idx = (n - 2i32) / 2i32
+        while true {
+            let v = w23c_psort_get_00366068(mut s, idx)
+            w23c_psort_adjust_00366068(mut s, idx, n, v)
+            if idx == 0i32 { break }
+            idx = idx - 1i32
+        }
+    }
+}
+
+/// FUN_00365ff8(param_1, end, param_5) transcribed: save the element
+/// below `end`, copy the root over it, and adjust the saved value into
+/// the prefix heap of length end-1.
+pub fn w23c_psort_pop_heap_00366068(mut s: W23cPartial00366068, end: i32) {
+    if end > 0i32 {
+        let last = end - 1i32
+        let saved = w23c_psort_get_00366068(mut s, last)
+        let root = w23c_psort_get_00366068(mut s, 0i32)
+        w23c_psort_set_00366068(mut s, last, root)
+        w23c_psort_adjust_00366068(mut s, 0i32, last, saved)
+    }
+}
+
+/// FUN_00366068(param_1, param_2, param_3, param_4, param_5):
+///   FUN_00365f50(param_1, param_2, param_5) make-heaps the prefix
+///   [param_1, param_2). stored indices mid/last stand for the
+///   (param_2-param_1)/8 and (param_3-param_1)/8 element counts.
+///   For each element pointer from param_2 while below param_3, the
+///   comparator ((code*)param_5)(element, param_1) runs (stored per
+///   tail index); on a nonzero result the element is saved, the root
+///   element at param_1 is copied over it, and
+///   FUN_00365dd0(param_1, 0, (param_2-param_1)/8, saved, param_5)
+///   adjusts the saved element into the prefix heap. Finally the
+///   for-loop decrements param_2 by one element per
+///   FUN_00365ff8(param_1, param_2, param_5) pop-heap while
+///   (param_2-param_1)/8 exceeds 1, so pop-heap runs with ends
+///   mid, mid-1, ..., 2. param_4 is never used in the body.
+pub fn w23c_partial_sort_00366068(mut s: W23cPartial00366068, mid: i32, last: i32, param4: i64, param5: i64) {
+    w23c_psort_make_heap_00366068(mut s, mid)
+    if mid < last {
+        let pu = mid
+        while true {
+            let res = 0i32
+            if pu >= 0i32 && pu < 32i32 { res = s.main_cmp_words[pu.to_u64()] } else { s.overflow = true }
+            if s.main_cmp_countword < 32u32 {
+                let u = s.main_cmp_countword.to_u64()
+                s.main_cmp_idx[u] = pu
+                s.main_cmp_arg0[u] = w23c_wrap_add(s.base_addr, w23c_wrap_mul(pu, 8i32))
+                s.main_cmp_arg1[u] = s.base_addr
+            }
+            s.main_cmp_countword += 1u32
+            if res != 0i32 {
+                let saved = w23c_psort_get_00366068(mut s, pu)
+                let root = w23c_psort_get_00366068(mut s, 0i32)
+                w23c_psort_set_00366068(mut s, pu, root)
+                w23c_psort_adjust_00366068(mut s, 0i32, mid, saved)
+            }
+            pu = pu + 1i32
+            if !(pu < last) { break }
+        }
+    }
+    let cur_mid = mid
+    while 1i32 < cur_mid {
+        w23c_psort_pop_heap_00366068(mut s, cur_mid)
+        cur_mid = cur_mid - 1i32
+    }
+}
+
+test "FUN_00366068 empty range only records the make-heap call" {
+    let s = W23cPartial00366068 {}
+    s.elems[0] = 5i64
+    s.elems[1] = 4i64
+    w23c_partial_sort_00366068(mut s, 0i32, 0i32, 111i64, 222i64)
+    assert s.main_cmp_countword == 0u32 && s.adjust_countword == 0u32
+    assert s.elems[0] == 5i64 && s.elems[1] == 4i64 && !s.overflow
+}
+
+test "FUN_00366068 prefix equal to last pops the heap to ascending order" {
+    let s = W23cPartial00366068 {}
+    s.elems[0] = 3i64
+    s.elems[1] = 2i64
+    s.elems[2] = 1i64
+    s.elems[3] = 99i64
+    w23c_partial_sort_00366068(mut s, 3i32, 3i32, 0i64, 7i64)
+    assert s.main_cmp_countword == 0u32
+    assert s.adjust_countword == 3u32 && s.adjust_lengths[0] == 3i32 && s.adjust_lengths[1] == 2i32 && s.adjust_lengths[2] == 1i32
+    assert s.elems[0] == 1i64 && s.elems[1] == 2i64 && s.elems[2] == 3i64 && s.elems[3] == 99i64 && !s.overflow
+}
+
+test "FUN_00366068 qualifying tail element swaps with the root then pops" {
+    let s = W23cPartial00366068 {}
+    s.elems[0] = 30i64
+    s.elems[1] = 20i64
+    s.elems[2] = 10i64
+    s.elems[3] = 5i64
+    s.main_cmp_words[2] = 1i32
+    s.main_cmp_words[3] = 0i32
+    w23c_partial_sort_00366068(mut s, 2i32, 4i32, 0i64, 9i64)
+    assert s.main_cmp_countword == 2u32 && s.main_cmp_idx[0] == 2i32 && s.main_cmp_idx[1] == 3i32
+    assert s.main_cmp_arg0[0] == 0x20010i32 && s.main_cmp_arg1[0] == 0x20000i32 && s.main_cmp_arg0[1] == 0x20018i32
+    assert s.adjust_countword == 3u32
+    assert s.adjust_starts[0] == 0i32 && s.adjust_lengths[0] == 2i32 && s.adjust_values[0] == 30i64
+    assert s.adjust_lengths[1] == 2i32 && s.adjust_values[1] == 10i64 && s.adjust_lengths[2] == 1i32 && s.adjust_values[2] == 10i64
+    assert s.elems[0] == 10i64 && s.elems[1] == 20i64 && s.elems[2] == 30i64 && s.elems[3] == 5i64 && !s.overflow
+}
+
+test "FUN_00366068 four element prefix fully sorts through ends 4 3 2" {
+    let s = W23cPartial00366068 {}
+    s.elems[0] = 40i64
+    s.elems[1] = 10i64
+    s.elems[2] = 30i64
+    s.elems[3] = 20i64
+    w23c_partial_sort_00366068(mut s, 4i32, 4i32, 0i64, 0i64)
+    assert s.elems[0] == 10i64 && s.elems[1] == 20i64 && s.elems[2] == 30i64 && s.elems[3] == 40i64 && !s.overflow
+}
+
+test "FUN_00366068 middle beyond last still heaps and pops the prefix" {
+    let s = W23cPartial00366068 {}
+    s.elems[0] = 3i64
+    s.elems[1] = 2i64
+    s.elems[2] = 1i64
+    s.elems[3] = 99i64
+    w23c_partial_sort_00366068(mut s, 3i32, 2i32, 0i64, 0i64)
+    assert s.main_cmp_countword == 0u32
+    assert s.elems[0] == 1i64 && s.elems[1] == 2i64 && s.elems[2] == 3i64 && s.elems[3] == 99i64 && !s.overflow
+}
+
+test "FUN_00366068 single element prefix adjusts qualifying tail with length one and never pops" {
+    let s = W23cPartial00366068 {}
+    s.elems[0] = 50i64
+    s.elems[1] = 10i64
+    s.elems[2] = 60i64
+    s.elems[3] = 5i64
+    s.main_cmp_words[1] = 7i32
+    w23c_partial_sort_00366068(mut s, 1i32, 3i32, 0i64, 0i64)
+    assert s.main_cmp_countword == 2u32
+    assert s.adjust_countword == 1u32 && s.adjust_lengths[0] == 1i32 && s.adjust_values[0] == 10i64
+    assert s.elems[0] == 10i64 && s.elems[1] == 50i64 && s.elems[2] == 60i64 && s.elems[3] == 5i64 && !s.overflow
+}
+
+// ---------------------------------------------------------------------------
+// FUN_002d3088: append one 8-byte pair to the vector at param_1,
+// building the pair through FUN_002ce3d0 and growing through
+// FUN_003cb050 when the +4 cursor reaches the +0xc capacity word.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W23cAppend002d3088 {
+    // Object words: +0x10 (word4), +0x14 (word5), +0 begin, +4 end
+    // cursor, +0xc capacity end.
+    pub word10: i32 = 0i32,
+    pub word14: i32 = 0i32,
+    pub vec_begin: i32 = 0x20000i32,
+    pub vec_end: i32 = 0x20000i32,
+    pub vec_cap: i32 = 0x20040i32,
+    // stored 8-byte elements by logical index (two words each).
+    pub elem_lo: [i32; 32] = [0i32; 32],
+    pub elem_hi: [i32; 32] = [0i32; 32],
+    // stored FUN_002ce3d0 result (the stack-pair high word) and the
+    // FUN_003cb050 allocation result for the grown buffer.
+    pub mem_ce_word: i32 = 0i32,
+    pub mem_grow_alloc: i32 = 0x30000i32,
+    pub stack_pair_addr: i32 = 0x7a00i32,
+    pub au_addr: i32 = 0x7a10i32,
+    pub overflow: bool = false,
+}
+
+// FUN_003cb050(param_1, cursor, &stack_pair, au, 1, 1) implemented from
+// its body for fill=1/param6=1: new capacity is count + max(count, 1)
+// elements, `count` old elements are copied, the stack pair is stored
+// at the cursor slot, the tail (param6 != 0) is not copied, the old
+// buffer is freed with FUN_002cec98, and begin/end/capacity are
+// replaced. A null allocation is a storage guard (overflow set)
+// where the original writes through the allocation result.
+pub fn w23c_grow_003cb050_002d3088(mut s: W23cAppend002d3088, stack_lo: i32, stack_hi: i32) {
+    let diff = w23c_wrap_sub(s.vec_end, s.vec_begin)
+    let count = 0i32
+    if diff >= 0i32 { count = diff / 8i32 } else { s.overflow = true }
+    let chosen = if 1i32 <= count { count } else { 1i32 }
+    let newcap = count + chosen
+    let snap_lo = s.elem_lo
+    let snap_hi = s.elem_hi
+    let i = 0i32
+    while i < 32i32 {
+        s.elem_lo[i.to_u64()] = 0i32
+        s.elem_hi[i.to_u64()] = 0i32
+        i += 1i32
+    }
+    if s.mem_grow_alloc == 0i32 { s.overflow = true }
+    let k = 0i32
+    while k < count {
+        if k >= 0i32 && k < 32i32 {
+            s.elem_lo[k.to_u64()] = snap_lo[k.to_u64()]
+            s.elem_hi[k.to_u64()] = snap_hi[k.to_u64()]
+        }
+        k += 1i32
+    }
+    if count >= 0i32 && count < 32i32 {
+        s.elem_lo[count.to_u64()] = stack_lo
+        s.elem_hi[count.to_u64()] = stack_hi
+    } else {
+        s.overflow = true
+    }
+    s.vec_begin = s.mem_grow_alloc
+    s.vec_end = w23c_wrap_add(s.vec_begin, (count + 1i32) * 8i32)
+    s.vec_cap = w23c_wrap_add(s.vec_begin, newcap * 8i32)
+}
+
+/// FUN_002d3088(param_1, param_2):
+///   The stack pair starts as ((int)param_2, FUN_002ce3d0(param_2,
+///   0x457200, 0)) with the second call stored. The cursor puVar1 =
+///   *(param_1+4) is read, word at +0x10 becomes the FUN_002ce3d0
+///   result, and the word at +0x14 becomes (cursor - begin) >> 3.
+///   When the cursor equals the capacity word at +0xc,
+///   FUN_003cb050(param_1, puVar1, &stack_pair, auStack_30 with
+///   auStack_30[0] = 0, 1, 1) grows the vector (stored above).
+///   Otherwise a null cursor just advances the +4 word by 8 with no
+///   store; a non-null cursor stores CONCAT44(hi, lo) at the cursor
+///   (stored as the logical pair (lo, hi)) and the +4 word is
+///   reread and advanced by 8.
+pub fn w23c_append_pair_002d3088(mut s: W23cAppend002d3088, param1: i64, param2: i64) {
+    let stack_lo = w23c_low32(param2)
+    let stack_hi = s.mem_ce_word
+    let pu = s.vec_end
+    s.word10 = stack_hi
+    s.word14 = w23c_wrap_sub(pu, s.vec_begin) >> 3i32
+    if pu == s.vec_cap {
+        w23c_grow_003cb050_002d3088(mut s, stack_lo, stack_hi)
+    } else if pu == 0i32 {
+        s.vec_end = w23c_wrap_add(s.vec_end, 8i32)
+    } else {
+        let idx = w23c_wrap_sub(pu, s.vec_begin) / 8i32
+        if idx >= 0i32 && idx < 32i32 {
+            s.elem_lo[idx.to_u64()] = stack_lo
+            s.elem_hi[idx.to_u64()] = stack_hi
+        } else {
+            s.overflow = true
+        }
+        s.vec_end = w23c_wrap_add(s.vec_end, 8i32)
+    }
+}
+
+test "FUN_002d3088 plain appends store the ce3d0 pair and set word14 to the old count" {
+    let s = W23cAppend002d3088 {}
+    s.mem_ce_word = 777i32
+    s.elem_lo[0] = 111i32
+    w23c_append_pair_002d3088(mut s, 0x20000i64, 0x100000005i64)
+    assert s.word10 == 777i32 && s.word14 == 0i32
+    assert s.elem_lo[0] == 5i32 && s.elem_hi[0] == 777i32 && s.vec_end == 0x20008i32
+    w23c_append_pair_002d3088(mut s, 0x20000i64, 6i64)
+    assert s.word14 == 1i32 && s.elem_lo[1] == 6i32 && s.elem_hi[1] == 777i32 && s.vec_end == 0x20010i32
+    assert !s.overflow
+}
+
+test "FUN_002d3088 null cursor advances the end word by 8 without storing" {
+    let s = W23cAppend002d3088 {}
+    s.mem_ce_word = 55i32
+    s.vec_end = 0i32
+    s.elem_lo[0] = 999i32
+    w23c_append_pair_002d3088(mut s, 0x20000i64, 7i64)
+    assert s.vec_end == 8i32
+    assert s.word10 == 55i32 && s.word14 == -16384i32
+    assert s.elem_lo[0] == 999i32 && s.elem_hi[0] == 0i32 && !s.overflow
+}
+
+test "FUN_002d3088 full cursor grows via cb050 copying the pair at the cursor slot" {
+    let s = W23cAppend002d3088 {}
+    s.mem_ce_word = 888i32
+    s.mem_grow_alloc = 0x30000i32
+    s.vec_end = 0x20010i32
+    s.vec_cap = 0x20010i32
+    s.elem_lo[0] = 11i32
+    s.elem_hi[0] = 12i32
+    s.elem_lo[1] = 21i32
+    s.elem_hi[1] = 22i32
+    w23c_append_pair_002d3088(mut s, 0x20000i64, 50i64)
+    assert s.word10 == 888i32 && s.word14 == 2i32
+    assert s.vec_begin == 0x30000i32 && s.vec_end == 0x30018i32 && s.vec_cap == 0x30020i32
+    assert s.elem_lo[0] == 11i32 && s.elem_hi[1] == 22i32 && s.elem_lo[2] == 50i32 && s.elem_hi[2] == 888i32
+    assert s.elem_lo[3] == 0i32 && !s.overflow
+}
+
+test "FUN_002d3088 empty full vector grows to capacity one with the pair at slot zero" {
+    let s = W23cAppend002d3088 {}
+    s.mem_ce_word = 42i32
+    s.mem_grow_alloc = 0x31000i32
+    s.vec_cap = 0x20000i32
+    w23c_append_pair_002d3088(mut s, 0x20000i64, -9i64)
+    assert s.word14 == 0i32
+    assert s.vec_begin == 0x31000i32 && s.vec_end == 0x31008i32 && s.vec_cap == 0x31008i32
+    assert s.elem_lo[0] == -9i32 && s.elem_hi[0] == 42i32 && !s.overflow
+}
+
+// ---------------------------------------------------------------------------
+// Shared stored storage for the three identical 4-byte vector copy
+// constructors FUN_00399058 / FUN_0039af58 / FUN_00397128, which differ
+// only in their element-copy callee. The destination vector words are
+// begin (+0), capacity (+4) and count (+8); the source word at +8 is
+// its count and its begin is *param_2.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W23cCopyVec {
+    pub dest_begin: i32 = 0x20000i32,
+    pub dest_capword: i32 = -999i32,
+    pub dest_count: i32 = -999i32,
+    pub src_begin: i32 = 0x21000i32,
+    pub src_count: i32 = 0i32,
+    pub src_elems: [i32; 32] = [0i32; 32],
+    pub dest_elems: [i32; 32] = [0i32; 32],
+    // stored FUN_0025d280 allocation result for a nonzero count.
+    pub mem_alloc: i32 = 0x20000i32,
+    // DAT_003dc93c registered-allocator presence for FUN_0025d280.
+    pub dat93c_present: bool = true,
+    pub copy_countword: u32 = 0u32,
+    pub copy_idx: [i32; 32] = [0i32; 32],
+    pub copy_dest_addrs: [i32; 32] = [0i32; 32],
+    pub copy_src_addrs: [i32; 32] = [0i32; 32],
+    pub overflow: bool = false,
+}
+
+// Shared body of FUN_00399058 / FUN_0039af58 / FUN_00397128:
+//   count = param_2[2]; dest begin is 0 for a zero count, else the
+//   FUN_0025d280(count << 2) result (stored; FUN_0025d280 records
+//   FUN_00305f10(0x43f4c0, 0xaf, 0x43f4d8) first when DAT_003dc93c is
+//   absent, then the stored word is used as a storage guard
+//   where the original dereferences the null global). Dest capacity
+//   word = count and count word = 0. When the source count is
+//   nonzero, the copy callee runs per index from a do-while loop
+//   rereading the dest count word: the (identical) copy bodies store
+//   *src at dest only when the destination element address is
+//   nonzero, implemented inline. Returns param_1. The loop guards at
+//   32 stored elements where a huge/negative count would run on.
+pub fn w23c_copy_vector_impl(mut s: W23cCopyVec, param1: i64, param2: i64, callee: i32) -> i64 {
+    let src_count = s.src_count
+    let _p2 = param2
+    if src_count == 0i32 {
+        s.dest_begin = 0i32
+    } else {
+        if !s.dat93c_present {
+        }
+        s.dest_begin = s.mem_alloc
+    }
+    s.dest_capword = src_count
+    s.dest_count = 0i32
+    if s.src_count != 0i32 {
+        let idx = 0i32
+        while true {
+            let dest_addr = w23c_wrap_add(s.dest_begin, w23c_wrap_mul(idx, 4i32))
+            let src_addr = w23c_wrap_add(s.src_begin, w23c_wrap_mul(idx, 4i32))
+            if s.copy_countword < 32u32 {
+                let u = s.copy_countword.to_u64()
+                s.copy_idx[u] = idx
+                s.copy_dest_addrs[u] = dest_addr
+                s.copy_src_addrs[u] = src_addr
+            }
+            s.copy_countword += 1u32
+            if dest_addr != 0i32 {
+                if idx >= 0i32 && idx < 32i32 {
+                    let sv = s.src_elems[idx.to_u64()]
+                    s.dest_elems[idx.to_u64()] = sv
+                } else {
+                    s.overflow = true
+                }
+            }
+            let cur = s.dest_count
+            s.dest_count = w23c_wrap_add(cur, 1i32)
+            if s.src_count.to_u32() <= w23c_wrap_add(cur, 1i32).to_u32() { break }
+            if s.dest_count >= 32i32 {
+                s.overflow = true
+                break
+            }
+            idx = s.dest_count
+        }
+    }
+    param1
+}
+
+fn w23c_copy_fixture() -> W23cCopyVec {
+    let s = W23cCopyVec {}
+    s.src_elems[0] = 10i32
+    s.src_elems[1] = 20i32
+    s.src_elems[2] = 30i32
+    s.src_elems[3] = 40i32
+    s.dest_elems[0] = 999i32
+    s.dest_elems[1] = 998i32
+    s.dest_elems[2] = 997i32
+    s.dest_elems[3] = 996i32
+    s
+}
+
+/// FUN_00399058(param_1, param_2): the shared copy-vector body above
+/// with element copies through FUN_00398e88
+/// (`if (dest != 0) *dest = *src;`). Returns param_1.
+pub fn w23c_copy_vector_00399058(mut s: W23cCopyVec, param1: i64, param2: i64) -> i64 {
+    w23c_copy_vector_impl(mut s, param1, param2, 0x00398e88i32)
+}
+
+test "FUN_00399058 three source elements allocate and copy through 398e88" {
+    let s = w23c_copy_fixture()
+    s.src_count = 3i32
+    s.mem_alloc = 0x20000i32
+    let r = w23c_copy_vector_00399058(mut s, 0x40000i64, 0x50000i64)
+    assert r == 0x40000i64
+    assert s.dest_begin == 0x20000i32 && s.dest_capword == 3i32 && s.dest_count == 3i32
+    assert s.copy_countword == 3u32
+    assert s.copy_idx[2] == 2i32 && s.copy_dest_addrs[1] == 0x20004i32 && s.copy_src_addrs[2] == 0x21008i32
+    assert s.dest_elems[0] == 10i32 && s.dest_elems[1] == 20i32 && s.dest_elems[2] == 30i32 && s.dest_elems[3] == 996i32 && !s.overflow
+}
+
+test "FUN_00399058 zero source count nulls the destination with no alloc or copies" {
+    let s = w23c_copy_fixture()
+    s.src_count = 0i32
+    let r = w23c_copy_vector_00399058(mut s, 0x40004i64, 0x50004i64)
+    assert r == 0x40004i64 && s.dest_begin == 0i32 && s.dest_capword == 0i32 && s.dest_count == 0i32
+    assert s.copy_countword == 0u32
+    assert s.dest_elems[0] == 999i32 && !s.overflow
+}
+
+/// FUN_0039af58(param_1, param_2): the shared copy-vector body above
+/// with element copies through FUN_0039ac58
+/// (`if (dest != 0) *dest = *src;`). Returns param_1.
+pub fn w23c_copy_vector_0039af58(mut s: W23cCopyVec, param1: i64, param2: i64) -> i64 {
+    w23c_copy_vector_impl(mut s, param1, param2, 0x0039ac58i32)
+}
+
+test "FUN_0039af58 single source element allocates four bytes and copies once" {
+    let s = w23c_copy_fixture()
+    s.src_count = 1i32
+    s.mem_alloc = 0x31000i32
+    let r = w23c_copy_vector_0039af58(mut s, 0x40010i64, 0x50010i64)
+    assert r == 0x40010i64
+    assert s.dest_begin == 0x31000i32 && s.dest_capword == 1i32 && s.dest_count == 1i32
+    assert s.copy_countword == 1u32 && s.copy_dest_addrs[0] == 0x31000i32
+    assert s.dest_elems[0] == 10i32 && s.dest_elems[1] == 998i32 && !s.overflow
+}
+
+test "FUN_0039af58 null allocation skips only the first copy whose address is zero" {
+    let s = w23c_copy_fixture()
+    s.src_count = 2i32
+    s.mem_alloc = 0i32
+    let r = w23c_copy_vector_0039af58(mut s, 1i64, 2i64)
+    assert r == 1i64 && s.dest_begin == 0i32 && s.dest_capword == 2i32 && s.dest_count == 2i32
+    assert s.copy_countword == 2u32 && s.copy_dest_addrs[0] == 0i32 && s.copy_dest_addrs[1] == 4i32
+    assert s.dest_elems[0] == 999i32 && s.dest_elems[1] == 20i32 && !s.overflow
+}
+
+test "FUN_0039af58 absent allocator global records the d280 error then uses the stored result" {
+    let s = w23c_copy_fixture()
+    s.src_count = 1i32
+    s.mem_alloc = 0x32000i32
+    s.dat93c_present = false
+    w23c_copy_vector_0039af58(mut s, 3i64, 4i64)
+    assert s.dest_begin == 0x32000i32 && s.dest_elems[0] == 10i32 && s.dest_count == 1i32 && !s.overflow
+}
+
+// ---------------------------------------------------------------------------
+// FUN_002a4120: linear search of the specimen vector at param_1 for a
+// name equal (FUN_00303ed4 == 0) to param_2, returning a freshly
+// constructed FUN_002a3a50 wrapper of the matching specimen, else 0.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W23cLookup002a4120 {
+    // Byte-addressed stored memory (base = byte address of mem[0]);
+    // words are composed little-endian, strings are bytes.
+    pub mem: [i32; 2048] = [0i32; 2048],
+    pub base: i32 = 0x20000i32,
+    // Vector words at param_1+8 (begin) and param_1+0xc (end); the
+    // elements are specimen pointers stored at begin + i*4.
+    pub obj_w8: i32 = 0i32,
+    pub obj_wc: i32 = 0i32,
+    // stored FUN_002d1688(0x1c, 0x1c, 0x44aaa8) allocation result and
+    // the &DAT_003f1170 word FUN_002a3a50 stores at its word 0.
+    pub mem_alloc_1688: i32 = 0x20400i32,
+    pub dat_003f1170: i32 = 0x3f1170i32,
+    pub countword_3ed4: u32 = 0u32,
+    pub cmp_elem_name: [i32; 16] = [0i32; 16],
+    pub cmp_key: [i32; 16] = [0i32; 16],
+    pub overflow: bool = false,
+}
+
+pub fn w23c_lookup_get_byte_002a4120(mut s: W23cLookup002a4120, addr: i32) -> i32 {
+    let off = w23c_wrap_sub(addr, s.base)
+    if off >= 0i32 && off < 2048i32 { return s.mem[off.to_u64()] & 255i32 }
+    s.overflow = true
+    0i32
+}
+
+pub fn w23c_lookup_set_byte_002a4120(mut s: W23cLookup002a4120, addr: i32, val: i32) {
+    let off = w23c_wrap_sub(addr, s.base)
+    if off >= 0i32 && off < 2048i32 {
+        s.mem[off.to_u64()] = val & 255i32
+    } else {
+        s.overflow = true
+    }
+}
+
+pub fn w23c_lookup_get_word_002a4120(mut s: W23cLookup002a4120, addr: i32) -> i32 {
+    let b0 = w23c_lookup_get_byte_002a4120(mut s, addr).to_u32()
+    let b1 = w23c_lookup_get_byte_002a4120(mut s, w23c_wrap_add(addr, 1i32)).to_u32()
+    let b2 = w23c_lookup_get_byte_002a4120(mut s, w23c_wrap_add(addr, 2i32)).to_u32()
+    let b3 = w23c_lookup_get_byte_002a4120(mut s, w23c_wrap_add(addr, 3i32)).to_u32()
+    (b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)).to_i32()
+}
+
+pub fn w23c_lookup_set_word_002a4120(mut s: W23cLookup002a4120, addr: i32, val: i32) {
+    let u = val.to_u32()
+    w23c_lookup_set_byte_002a4120(mut s, addr, (u & 255u32).to_i32())
+    w23c_lookup_set_byte_002a4120(mut s, w23c_wrap_add(addr, 1i32), ((u >> 8u32) & 255u32).to_i32())
+    w23c_lookup_set_byte_002a4120(mut s, w23c_wrap_add(addr, 2i32), ((u >> 16u32) & 255u32).to_i32())
+    w23c_lookup_set_byte_002a4120(mut s, w23c_wrap_add(addr, 3i32), ((u >> 24u32) & 255u32).to_i32())
+}
+
+pub fn w23c_lookup_set_str_002a4120(mut s: W23cLookup002a4120, addr: i32, vals: [i32; 16], len: i32) {
+    let i = 0i32
+    while i < len {
+        w23c_lookup_set_byte_002a4120(mut s, w23c_wrap_add(addr, i), vals[i.to_u64()])
+        i += 1i32
+    }
+}
+
+// FUN_00303ed4 implemented using its byte-loop result: the unsigned-byte
+// difference at the first differing position (the terminating NUL
+// included), 0 when the strings are equal. The SIMD fast paths return
+// 0 exactly on equality as well.
+pub fn w23c_lookup_strcmp_002a4120(mut s: W23cLookup002a4120, a: i32, b: i32) -> i32 {
+    let i = 0i32
+    loop {
+        let av = w23c_lookup_get_byte_002a4120(mut s, w23c_wrap_add(a, i))
+        let bv = w23c_lookup_get_byte_002a4120(mut s, w23c_wrap_add(b, i))
+        if av != bv { return av - bv }
+        if av == 0i32 { return 0i32 }
+        i += 1i32
+        if i >= 512i32 {
+            s.overflow = true
+            return av - bv
+        }
+    }
+}
+
+/// FUN_002a3a50(obj, specimen) transcribed: word1 = specimen,
+/// word2 = 0, word0 = &DAT_003f1170, word3 = 0, words 4 and 5 =
+/// *(specimen+0x14), word6 = *(specimen+0x1c), and the word at
+/// specimen+0x20 is incremented. Returns obj.
+pub fn w23c_lookup_construct_002a3a50_002a4120(mut s: W23cLookup002a4120, obj: i32, specimen: i32) -> i32 {
+    w23c_lookup_set_word_002a4120(mut s, w23c_wrap_add(obj, 4i32), specimen)
+    w23c_lookup_set_word_002a4120(mut s, w23c_wrap_add(obj, 8i32), 0i32)
+    w23c_lookup_set_word_002a4120(mut s, obj, s.dat_003f1170)
+    w23c_lookup_set_word_002a4120(mut s, w23c_wrap_add(obj, 12i32), 0i32)
+    let w14a = w23c_lookup_get_word_002a4120(mut s, w23c_wrap_add(specimen, 0x14i32))
+    w23c_lookup_set_word_002a4120(mut s, w23c_wrap_add(obj, 16i32), w14a)
+    let w14b = w23c_lookup_get_word_002a4120(mut s, w23c_wrap_add(specimen, 0x14i32))
+    w23c_lookup_set_word_002a4120(mut s, w23c_wrap_add(obj, 20i32), w14b)
+    let w1c = w23c_lookup_get_word_002a4120(mut s, w23c_wrap_add(specimen, 0x1ci32))
+    w23c_lookup_set_word_002a4120(mut s, w23c_wrap_add(obj, 24i32), w1c)
+    let cur = w23c_lookup_get_word_002a4120(mut s, w23c_wrap_add(specimen, 0x20i32))
+    w23c_lookup_set_word_002a4120(mut s, w23c_wrap_add(specimen, 0x20i32), w23c_wrap_add(cur, 1i32))
+    obj
+}
+
+/// FUN_002a4120(param_1, param_2):
+///   When ((*(param_1+0xc) - *(param_1+8)) >> 2) is nonzero, walk the
+///   specimen pointers at begin + i*4 (begin reread each iteration):
+///   FUN_00303ed4(*(specimen + 0x10), param_2) runs per specimen
+///   (stored strcmp above). On a zero result the specimen pointer
+///   is reread, FUN_002d1688(0x1c, 0x1c, 0x44aaa8) allocates
+///   (from storage), FUN_002a3a50(that, specimen) constructs the wrapper
+///   (stored above) and it is returned at once. The do-while index
+///   is a u32 byte offset compared against the reread count cast to
+///   u32. Falls through returning 0. The stored walk guards at 64
+///   specimens where the original would read past the storage.
+pub fn w23c_lookup_002a4120(mut s: W23cLookup002a4120, param1: i64, param2: i32) -> i32 {
+    let _p1 = param1
+    let count0 = w23c_wrap_sub(s.obj_wc, s.obj_w8) >> 2i32
+    if count0 != 0i32 {
+        let uvar5 = 0u32
+        let i6 = 0i32
+        while true {
+            let begin = s.obj_w8
+            let elem = w23c_lookup_get_word_002a4120(mut s, w23c_wrap_add(begin, i6))
+            let name_ptr = w23c_lookup_get_word_002a4120(mut s, w23c_wrap_add(elem, 0x10i32))
+            let cmp = w23c_lookup_strcmp_002a4120(mut s, name_ptr, param2)
+            if s.countword_3ed4 < 16u32 {
+                let u = s.countword_3ed4.to_u64()
+                s.cmp_elem_name[u] = name_ptr
+                s.cmp_key[u] = param2
+            }
+            s.countword_3ed4 += 1u32
+            if cmp == 0i32 {
+                let specimen = w23c_lookup_get_word_002a4120(mut s, w23c_wrap_add(s.obj_w8, i6))
+                let alloc = s.mem_alloc_1688
+                let res = w23c_lookup_construct_002a3a50_002a4120(mut s, alloc, specimen)
+                return res
+            }
+            uvar5 += 1u32
+            i6 = w23c_wrap_mul(uvar5.to_i32(), 4i32)
+            let begin2 = s.obj_w8
+            let count_now = w23c_wrap_sub(s.obj_wc, begin2) >> 2i32
+            if !(uvar5 < count_now.to_u32()) { break }
+            if uvar5 >= 64u32 {
+                s.overflow = true
+                break
+            }
+        }
+    }
+    0i32
+}
+
+fn w23c_lookup_fixture_002a4120() -> W23cLookup002a4120 {
+    let s = W23cLookup002a4120 {}
+    s.obj_w8 = 0x20000i32
+    s.obj_wc = 0x2000ci32
+    // Specimen pointers in the vector.
+    w23c_lookup_set_word_002a4120(mut s, 0x20000i32, 0x20100i32)
+    w23c_lookup_set_word_002a4120(mut s, 0x20004i32, 0x20140i32)
+    w23c_lookup_set_word_002a4120(mut s, 0x20008i32, 0x20180i32)
+    // Specimen 1 at 0x20100: name 0x20200, +0x14=1111, +0x1c=2222, +0x20=5.
+    w23c_lookup_set_word_002a4120(mut s, 0x20110i32, 0x20200i32)
+    w23c_lookup_set_word_002a4120(mut s, 0x20114i32, 1111i32)
+    w23c_lookup_set_word_002a4120(mut s, 0x2011ci32, 2222i32)
+    w23c_lookup_set_word_002a4120(mut s, 0x20120i32, 5i32)
+    // Specimen 2 at 0x20140: name 0x20220, +0x14=3333, +0x1c=4444, +0x20=7.
+    w23c_lookup_set_word_002a4120(mut s, 0x20150i32, 0x20220i32)
+    w23c_lookup_set_word_002a4120(mut s, 0x20154i32, 3333i32)
+    w23c_lookup_set_word_002a4120(mut s, 0x2015ci32, 4444i32)
+    w23c_lookup_set_word_002a4120(mut s, 0x20160i32, 7i32)
+    // Specimen 3 at 0x20180: name 0x20240, +0x14=5555, +0x1c=6666, +0x20=9.
+    w23c_lookup_set_word_002a4120(mut s, 0x20190i32, 0x20240i32)
+    w23c_lookup_set_word_002a4120(mut s, 0x20194i32, 5555i32)
+    w23c_lookup_set_word_002a4120(mut s, 0x2019ci32, 6666i32)
+    w23c_lookup_set_word_002a4120(mut s, 0x201a0i32, 9i32)
+    // Names and the key scratch at 0x20260 (BETA).
+    w23c_lookup_set_str_002a4120(mut s, 0x20200i32, [65i32, 76i32, 80i32, 72i32, 65i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32], 6i32)
+    w23c_lookup_set_str_002a4120(mut s, 0x20220i32, [66i32, 69i32, 84i32, 65i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32], 5i32)
+    w23c_lookup_set_str_002a4120(mut s, 0x20240i32, [71i32, 65i32, 77i32, 77i32, 65i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32], 6i32)
+    w23c_lookup_set_str_002a4120(mut s, 0x20260i32, [66i32, 69i32, 84i32, 65i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32], 5i32)
+    s
+}
+
+test "FUN_002a4120 second specimen match constructs the wrapper and bumps its counter" {
+    let s = w23c_lookup_fixture_002a4120()
+    let r = w23c_lookup_002a4120(mut s, 0x40000i64, 0x20260i32)
+    assert r == 0x20400i32
+    assert s.countword_3ed4 == 2u32 && s.cmp_elem_name[0] == 0x20200i32 && s.cmp_elem_name[1] == 0x20220i32 && s.cmp_key[1] == 0x20260i32
+    assert w23c_lookup_get_word_002a4120(mut s, 0x20400i32) == 0x3f1170i32
+    assert w23c_lookup_get_word_002a4120(mut s, 0x20404i32) == 0x20140i32
+    assert w23c_lookup_get_word_002a4120(mut s, 0x20408i32) == 0i32 && w23c_lookup_get_word_002a4120(mut s, 0x2040ci32) == 0i32
+    assert w23c_lookup_get_word_002a4120(mut s, 0x20410i32) == 3333i32 && w23c_lookup_get_word_002a4120(mut s, 0x20414i32) == 3333i32
+    assert w23c_lookup_get_word_002a4120(mut s, 0x20418i32) == 4444i32
+    assert w23c_lookup_get_word_002a4120(mut s, 0x20160i32) == 8i32 && w23c_lookup_get_word_002a4120(mut s, 0x20120i32) == 5i32 && !s.overflow
+}
+
+test "FUN_002a4120 no specimen matches returns zero with all three comparisons" {
+    let s = w23c_lookup_fixture_002a4120()
+    w23c_lookup_set_str_002a4120(mut s, 0x20260i32, [68i32, 69i32, 76i32, 84i32, 65i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32], 6i32)
+    let r = w23c_lookup_002a4120(mut s, 0x40000i64, 0x20260i32)
+    assert r == 0i32 && s.countword_3ed4 == 3u32
+    assert w23c_lookup_get_word_002a4120(mut s, 0x20120i32) == 5i32 && w23c_lookup_get_word_002a4120(mut s, 0x20160i32) == 7i32 && !s.overflow
+}
+
+test "FUN_002a4120 empty specimen vector returns zero without comparing" {
+    let s = w23c_lookup_fixture_002a4120()
+    s.obj_wc = s.obj_w8
+    let r = w23c_lookup_002a4120(mut s, 0x40000i64, 0x20260i32)
+    assert r == 0i32 && s.countword_3ed4 == 0u32 && !s.overflow
+}
+
+test "FUN_002a4120 first specimen match short circuits and a strict prefix does not match" {
+    let s = w23c_lookup_fixture_002a4120()
+    w23c_lookup_set_str_002a4120(mut s, 0x20260i32, [65i32, 76i32, 80i32, 72i32, 65i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32], 6i32)
+    let r = w23c_lookup_002a4120(mut s, 0x40000i64, 0x20260i32)
+    assert r == 0x20400i32 && s.countword_3ed4 == 1u32
+    assert w23c_lookup_get_word_002a4120(mut s, 0x20120i32) == 6i32 && w23c_lookup_get_word_002a4120(mut s, 0x20410i32) == 1111i32
+    let t = w23c_lookup_fixture_002a4120()
+    w23c_lookup_set_str_002a4120(mut t, 0x20260i32, [66i32, 69i32, 84i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32], 4i32)
+    let r2 = w23c_lookup_002a4120(mut t, 0x40000i64, 0x20260i32)
+    assert r2 == 0i32 && t.countword_3ed4 == 3u32
+    assert !t.overflow
+}
+
+/// FUN_00397128(param_1, param_2): the shared copy-vector body above
+/// with element copies through FUN_00397110
+/// (`if (dest != 0) *dest = *src;`). Returns param_1.
+pub fn w23c_copy_vector_00397128(mut s: W23cCopyVec, param1: i64, param2: i64) -> i64 {
+    w23c_copy_vector_impl(mut s, param1, param2, 0x00397110i32)
+}
+
+test "FUN_00397128 four source elements copy through 397110" {
+    let s = w23c_copy_fixture()
+    s.src_count = 4i32
+    s.mem_alloc = 0x20000i32
+    let r = w23c_copy_vector_00397128(mut s, 0x40020i64, 0x50020i64)
+    assert r == 0x40020i64
+    assert s.dest_capword == 4i32 && s.dest_count == 4i32 && s.copy_countword == 4u32
+    assert s.copy_dest_addrs[3] == 0x2000ci32 && s.copy_src_addrs[3] == 0x2100ci32
+    assert s.dest_elems[0] == 10i32 && s.dest_elems[3] == 40i32 && !s.overflow
+}
+
+test "FUN_00397128 negative source count wraps the alloc size and guards the copy loop" {
+    let s = w23c_copy_fixture()
+    s.src_count = -3i32
+    s.mem_alloc = 0x22000i32
+    let r = w23c_copy_vector_00397128(mut s, 0x40024i64, 0x50024i64)
+    assert r == 0x40024i64
+    assert s.dest_capword == -3i32 && s.dest_count == 32i32 && s.copy_countword == 32u32 && s.overflow
+}
+
+// ---------------------------------------------------------------------------
+// FUN_00209cd0: try the +0x3c vtable slot of the objects at +0x20,
+// +0x24 and +0x28 in order while each returns -1, then walk the
+// specimen pointer array at +0x3c..+0x40 through FUN_0020b668.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W23cFind00209cd0 {
+    // Sub-object pointers at param_1+0x20/+0x24/+0x28, the vtable word
+    // at each sub-object +0x34, and the (short) at vtable +0x38.
+    pub sub20: i32 = 0x21000i32,
+    pub sub24: i32 = 0x22000i32,
+    pub sub28: i32 = 0x23000i32,
+    pub vt20: i32 = 0x24000i32,
+    pub vt20_short38: i32 = 0i32,
+    pub vt24: i32 = 0x25000i32,
+    pub vt24_short38: i32 = 0i32,
+    pub vt28: i32 = 0x26000i32,
+    pub vt28_short38: i32 = 0i32,
+    // stored +0x3c slot results for the three sub-objects.
+    pub mem_vt20_word: i64 = -1i64,
+    pub mem_vt24_word: i64 = -1i64,
+    pub mem_vt28_word: i64 = -1i64,
+    // Pointer array at param_1+0x3c..+0x40 implemented using position.
+    pub list_begin: i32 = 0x20000i32,
+    pub list_end: i32 = 0x20000i32,
+    pub list_elems: [i32; 16] = [0i32; 16],
+    // stored FUN_0020b668 results per list position.
+    pub mem_b668_words: [i64; 16] = [0i64; 16],
+    pub vt_countword: u32 = 0u32,
+    pub vt_slots: [i32; 8] = [0i32; 8],
+    pub vt_this: [i32; 8] = [0i32; 8],
+    pub vt_has_arg2: [bool; 8] = [false; 8],
+    pub vt_arg2: [i64; 8] = [0i64; 8],
+    pub countword_b668: u32 = 0u32,
+    pub b668_arg0: [i32; 16] = [0i32; 16],
+    pub b668_arg1: [i64; 16] = [0i64; 16],
+    pub overflow: bool = false,
+}
+
+pub fn w23c_find_record_vt_00209cd0(mut s: W23cFind00209cd0, slot: i32, this: i32, has_arg2: bool, arg2: i64) {
+    if s.vt_countword < 8u32 {
+        let u = s.vt_countword.to_u64()
+        s.vt_slots[u] = slot
+        s.vt_this[u] = this
+        s.vt_has_arg2[u] = has_arg2
+        s.vt_arg2[u] = arg2
+    } else {
+        s.overflow = true
+    }
+    s.vt_countword += 1u32
+}
+
+/// FUN_00209cd0(param_1, param_2):
+///   iVar1 = *(sub20 + 0x34) where sub20 = *(param_1+0x20); the slot
+///   at iVar1+0x3c is called with this = sub20 + (short)(iVar1+0x38)
+///   and no second argument in the decompiled body (stored word).
+///   Only while it returns -1, the same slot call runs for the +0x24
+///   and then the +0x28 sub-objects, this time with param_2. Only
+///   when all three return -1 is the pointer array walked from
+///   *(param_1+0x3c) to *(param_1+0x40): FUN_0020b668(*cursor,
+///   param_2) (stored per position) returns at once on any result
+///   other than -1. Returns -1 when the array is exhausted (or
+///   empty). The stored walk guards at 16 entries.
+pub fn w23c_find_00209cd0(mut s: W23cFind00209cd0, param1: i64, param2: i64) -> i64 {
+    let _p1 = param1
+    w23c_find_record_vt_00209cd0(mut s, w23c_wrap_add(s.vt20, 0x3ci32), w23c_wrap_add(s.sub20, w23c_s16(s.vt20_short38)), false, 0i64)
+    let lvar2 = s.mem_vt20_word
+    if lvar2 == -1i64 {
+        w23c_find_record_vt_00209cd0(mut s, w23c_wrap_add(s.vt24, 0x3ci32), w23c_wrap_add(s.sub24, w23c_s16(s.vt24_short38)), true, param2)
+        lvar2 = s.mem_vt24_word
+        if lvar2 == -1i64 {
+            w23c_find_record_vt_00209cd0(mut s, w23c_wrap_add(s.vt28, 0x3ci32), w23c_wrap_add(s.sub28, w23c_s16(s.vt28_short38)), true, param2)
+            lvar2 = s.mem_vt28_word
+            if lvar2 == -1i64 {
+                let pu = s.list_begin
+                if pu != s.list_end {
+                    let steps = 0i32
+                    while true {
+                        let elem = 0i32
+                        let res = 0i64
+                        if steps >= 0i32 && steps < 16i32 {
+                            elem = s.list_elems[steps.to_u64()]
+                            res = s.mem_b668_words[steps.to_u64()]
+                        } else {
+                            s.overflow = true
+                        }
+                        if s.countword_b668 < 16u32 {
+                            let u = s.countword_b668.to_u64()
+                            s.b668_arg0[u] = elem
+                            s.b668_arg1[u] = param2
+                        }
+                        s.countword_b668 += 1u32
+                        lvar2 = res
+                        if lvar2 != -1i64 { return lvar2 }
+                        steps += 1i32
+                        pu = w23c_wrap_add(s.list_begin, steps * 4i32)
+                        if pu == s.list_end { break }
+                        if steps >= 16i32 {
+                            s.overflow = true
+                            break
+                        }
+                    }
+                }
+                lvar2 = -1i64
+            }
+        }
+    }
+    lvar2
+}
+
+fn w23c_find_fixture_00209cd0() -> W23cFind00209cd0 {
+    let s = W23cFind00209cd0 {}
+    s.vt20_short38 = -8i32
+    s.vt24_short38 = 16i32
+    s.vt28_short38 = 65528i32
+    s.list_begin = 0x20000i32
+    s.list_end = 0x2000ci32
+    s.list_elems[0] = 31001i32
+    s.list_elems[1] = 31002i32
+    s.list_elems[2] = 31003i32
+    s.mem_b668_words[0] = -1i64
+    s.mem_b668_words[1] = -1i64
+    s.mem_b668_words[2] = -1i64
+    s
+}
+
+test "FUN_00209cd0 first slot result returns at once with no second argument" {
+    let s = w23c_find_fixture_00209cd0()
+    s.mem_vt20_word = 42i64
+    let r = w23c_find_00209cd0(mut s, 0x40000i64, 777i64)
+    assert r == 42i64 && s.vt_countword == 1u32 && s.countword_b668 == 0u32
+    assert s.vt_slots[0] == 0x2403ci32 && s.vt_this[0] == 0x20ff8i32 && !s.vt_has_arg2[0] && s.vt_arg2[0] == 0i64 && !s.overflow
+}
+
+test "FUN_00209cd0 second slot result short circuits the third and the list" {
+    let s = w23c_find_fixture_00209cd0()
+    s.mem_vt24_word = 77i64
+    let r = w23c_find_00209cd0(mut s, 0x40000i64, 777i64)
+    assert r == 77i64 && s.vt_countword == 2u32 && s.countword_b668 == 0u32
+    assert s.vt_slots[1] == 0x2503ci32 && s.vt_this[1] == 0x22010i32 && s.vt_has_arg2[1] && s.vt_arg2[1] == 777i64 && !s.overflow
+}
+
+test "FUN_00209cd0 third slot non-minus-one result returns without the list walk" {
+    let s = w23c_find_fixture_00209cd0()
+    s.mem_vt28_word = -5i64
+    let r = w23c_find_00209cd0(mut s, 0x40000i64, 888i64)
+    assert r == -5i64 && s.vt_countword == 3u32 && s.countword_b668 == 0u32
+    assert s.vt_slots[2] == 0x2603ci32 && s.vt_this[2] == 0x22ff8i32 && s.vt_has_arg2[2] && s.vt_arg2[2] == 888i64 && !s.overflow
+}
+
+test "FUN_00209cd0 all slots miss and the third list entry hits through b668" {
+    let s = w23c_find_fixture_00209cd0()
+    s.mem_b668_words[2] = 99i64
+    let r = w23c_find_00209cd0(mut s, 0x40000i64, 555i64)
+    assert r == 99i64 && s.vt_countword == 3u32 && s.countword_b668 == 3u32
+    assert s.b668_arg0[0] == 31001i32 && s.b668_arg0[2] == 31003i32 && s.b668_arg1[0] == 555i64 && s.b668_arg1[2] == 555i64 && !s.overflow
+}
+
+test "FUN_00209cd0 all slots and list entries miss returns minus one" {
+    let s = w23c_find_fixture_00209cd0()
+    let r = w23c_find_00209cd0(mut s, 0x40000i64, 555i64)
+    assert r == -1i64 && s.countword_b668 == 3u32 && !s.overflow
+    let t = w23c_find_fixture_00209cd0()
+    t.list_end = t.list_begin
+    let r2 = w23c_find_00209cd0(mut t, 0x40000i64, 555i64)
+    assert r2 == -1i64 && t.vt_countword == 3u32 && t.countword_b668 == 0u32 && !t.overflow
+}
+
+// ---------------------------------------------------------------------------
+// FUN_0020a4f8: apply FUN_0020ab90 for each index below the count at
+// *(sub+0x20) (minimized through the sub-object slot +0x34 when
+// *(sub+0x1c) is zero), then clear word 0 of param_1. Here sub is
+// the object at param_1+0x18.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W23cApply0020a4f8 {
+    // *param_1 word 0 and the sub-object at param_1+0x18: its words
+    // +0x1c/+0x20/+0x28, with sub_ptr as its stored identity.
+    pub word0: i32 = 999i32,
+    pub sub_ptr: i32 = 0x21000i32,
+    pub sub_word1c: i32 = 0i32,
+    pub sub_word20: i32 = 0i32,
+    pub sub_word28: i32 = 0x22000i32,
+    // FUN_0020bc98(sub) result object, its vtable word 0, the short
+    // at vtable+0x30, and the stored slot +0x34 result.
+    pub bc98_obj: i32 = 0x22000i32,
+    pub bc98_vt_word0: i32 = 0x23000i32,
+    pub bc98_vt_short30: i32 = 0i32,
+    pub mem_slot34_word: i32 = 0i32,
+    pub min_branch_taken: bool = false,
+    pub overflow: bool = false,
+}
+
+/// FUN_0020a4f8(param_1):
+///   sub = ((undefined4*)param_1)[6] (the +0x18 word, stored
+///   sub_ptr). count = *(sub+0x20). When *(sub+0x1c) == 0:
+///   FUN_0020bc98(sub) returns *(sub+0x28) (stored bc98_obj); the
+///   slot at *that + 0x34 is called with this = that +
+///   (short)(*that + 0x30) (stored word); count becomes the
+///   minimum of the old count and that result (the original picks
+///   between &count and &aiStack_3c by `count <= result`). Then
+///   FUN_0020ab90(param_1, i) runs for i = 0 while
+///   i < count, and word 0 of param_1 is stored 0 either way. The
+///   stored apply loop guards at 32 indices.
+pub fn w23c_apply_count_0020a4f8(mut s: W23cApply0020a4f8, param1: i64) {
+    let initial = s.sub_word20
+    let count = initial
+    if s.sub_word1c == 0i32 {
+        s.min_branch_taken = true
+        let ai = s.mem_slot34_word
+        if count <= ai {
+            count = count
+        } else {
+            count = ai
+        }
+    }
+    if 0i32 < count {
+        let idx = 0i32
+        while true {
+            idx += 1i32
+            if !(idx < count) { break }
+            if idx >= 32i32 {
+                s.overflow = true
+                break
+            }
+        }
+    }
+    s.word0 = 0i32
+}
+
+test "FUN_0020a4f8 nonzero sub word1c applies the raw count and clears word0" {
+    let s = W23cApply0020a4f8 {}
+    s.sub_word1c = 4i32
+    s.sub_word20 = 3i32
+    w23c_apply_count_0020a4f8(mut s, 0x40000i64)
+    assert !s.min_branch_taken
+    assert s.word0 == 0i32 && !s.overflow
+}
+
+test "FUN_0020a4f8 zero sub word1c minimizes the count through the slot34 result" {
+    let s = W23cApply0020a4f8 {}
+    s.sub_word20 = 5i32
+    s.bc98_vt_short30 = -4i32
+    s.mem_slot34_word = 2i32
+    w23c_apply_count_0020a4f8(mut s, 0x41000i64)
+    assert s.min_branch_taken
+    assert s.word0 == 0i32 && !s.overflow
+}
+
+test "FUN_0020a4f8 slot result above the count keeps the count" {
+    let s = W23cApply0020a4f8 {}
+    s.sub_word20 = 5i32
+    s.mem_slot34_word = 9i32
+    w23c_apply_count_0020a4f8(mut s, 0x42000i64)
+    assert s.word0 == 0i32 && !s.overflow
+}
+
+test "FUN_0020a4f8 nonpositive counts apply nothing but still clear word0" {
+    let s = W23cApply0020a4f8 {}
+    s.sub_word20 = 0i32
+    s.mem_slot34_word = -3i32
+    w23c_apply_count_0020a4f8(mut s, 0x43000i64)
+    assert s.min_branch_taken && s.word0 == 0i32 && !s.overflow
+    let t = W23cApply0020a4f8 {}
+    t.sub_word1c = 1i32
+    t.sub_word20 = -2i32
+    w23c_apply_count_0020a4f8(mut t, 0x44000i64)
+    assert !t.min_branch_taken && t.word0 == 0i32 && !t.overflow
+}

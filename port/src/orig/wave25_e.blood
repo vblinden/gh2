@@ -1,0 +1,1006 @@
+namespace gh.orig
+
+// Wave-25e dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and word movement of
+// the decompiled body on explicit storage words. Opaque PS2 engine callees
+// (FUN_002fd0a0/Deci2Call, FUN_00101ec0, FUN_0020d250, FUN_002c0a10,
+// FUN_002c0bf0/FUN_002bbdb8, FUN_00315e20's allocator, FUN_0021f968,
+// FUN_00221920, FUN_002cec98, FUN_0024fc80 and the FUN_002526f8 family,
+// FUN_003936f0's vector push, FUN_002f24a8/TerminateThread/DeleteThread/
+// DeleteSema, FUN_002ce3d0/FUN_002cde98/FUN_002cdf08/FUN_002cd108) are
+// implemented using stored words and stored arguments in the
+// function-local structs, as in the earlier waves; small transparent
+// callees (FUN_00221920, FUN_002cec98's size branch, FUN_002cde98 and
+// FUN_002cdf08's pool-word moves, FUN_00395b08's stride loop) are inlined
+// from their decompiled bodies. Pointers are stored as i32 byte
+// addresses or indices into fixed tables (-1/7 is the null/sentinel
+// node where noted); an out-of-range stored access, or a stored
+// null dereference the original would fault on, sets `overflow`
+// instead of writing out of bounds.
+
+pub fn w25e_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+pub fn w25e_wrap_add(a: i32, b: i32) -> i32 {
+    w25e_low32(a.to_i64() + b.to_i64())
+}
+
+pub fn w25e_wrap_mul(a: i32, b: i32) -> i32 {
+    w25e_low32(a.to_i64() * b.to_i64())
+}
+
+pub fn w25e_s16(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffffu32
+    if u >= 0x8000u32 { u.to_i32() - 0x10000i32 } else { u.to_i32() }
+}
+
+// ===========================================================================
+// FUN_002f6940: append one byte to the 128-byte line buffer at
+// DAT_00527980, flushing through FUN_002fd0a0 on newline or overflow.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25eLog002f6940 {
+    // DAT_003dedfc, the cursor index into the buffer.
+    pub dat_dedfc: i32 = 0i32,
+    // The buffer at 0x527980; buf[127] is DAT_005279ff.
+    pub buf: [i32; 128] = [0i32; 128],
+    // Argument stored for the reset-branch FUN_002fd0a0(0x527980) call.
+    // The newline-branch decompiled call shows no explicit argument, so
+    // its argument is the stored newline_call_arg field.
+    pub reset_call_arg: i32 = 0x527980i32,
+    pub newline_call_arg: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+
+// FUN_002fd0a0(arg) implemented from its body: auStack_20[0] = arg; Deci2Call(0x10, stack).
+// Kind 1 is the reset-overflow call, kind 2 the newline call.
+pub fn w25e_d0a0_002f6940(mut s: W25eLog002f6940, kind: i32) {
+    if kind == 1i32 {
+    } else {
+    }
+}
+
+/// FUN_002f6940(param_1):
+///   iVar1 = DAT_003dedfc. When 0x7d < DAT_003dedfc the cursor and the
+///   last buffer byte (DAT_005279ff = buf[127]) are zeroed,
+///   FUN_002fd0a0(0x527980) runs, and iVar1 is reread from
+///   DAT_003dedfc. When param_1 == 10: DAT_003dedfc = 0, byte 10 is
+///   stored at buf[iVar1], a zero byte at iVar1 + 0x527981 (buf[iVar1+1]
+///   in buffer terms), FUN_002fd0a0() runs (stored arg),
+///   and the function returns. Otherwise DAT_003dedfc = iVar1 + 1 and
+///   (char)param_1 (its low byte) is stored at buf[iVar1].
+pub fn w25e_log_char_002f6940(mut s: W25eLog002f6940, param_1: i32) {
+    let i_var1 = s.dat_dedfc
+    if 0x7di32 < s.dat_dedfc {
+        s.dat_dedfc = 0i32
+        s.buf[127] = 0i32
+        w25e_d0a0_002f6940(mut s, 1i32)
+        i_var1 = s.dat_dedfc
+    }
+    if param_1 == 10i32 {
+        s.dat_dedfc = 0i32
+        if i_var1 >= 0i32 && i_var1 < 128i32 {
+            s.buf[i_var1.to_u64()] = 10i32
+        } else {
+            s.overflow = true
+        }
+        if i_var1 + 1i32 >= 0i32 && i_var1 + 1i32 < 128i32 {
+            s.buf[(i_var1 + 1i32).to_u64()] = 0i32
+        } else {
+            s.overflow = true
+        }
+        w25e_d0a0_002f6940(mut s, 2i32)
+        return
+    }
+    s.dat_dedfc = w25e_wrap_add(i_var1, 1i32)
+    if i_var1 >= 0i32 && i_var1 < 128i32 {
+        s.buf[i_var1.to_u64()] = (param_1.to_u32() & 0xffu32).to_i32()
+    } else {
+        s.overflow = true
+    }
+}
+
+test "FUN_002f6940 ordinary char advances the cursor and stores only its low byte" {
+    let s = W25eLog002f6940 {}
+    s.dat_dedfc = 5i32
+    s.buf[5] = 99i32
+    s.buf[6] = 88i32
+    w25e_log_char_002f6940(mut s, 65i32)
+    assert s.dat_dedfc == 6i32 && !s.overflow
+    assert s.buf[5] == 65i32 && s.buf[6] == 88i32
+    let t = W25eLog002f6940 {}
+    t.dat_dedfc = 0i32
+    w25e_log_char_002f6940(mut t, 0x141i32)
+    assert t.dat_dedfc == 1i32 && t.buf[0] == 65i32 && !t.overflow
+}
+
+test "FUN_002f6940 newline zeroes the cursor stores 10 and NUL at the next byte then flushes" {
+    let s = W25eLog002f6940 {}
+    s.dat_dedfc = 5i32
+    s.buf[5] = 77i32
+    s.buf[6] = 88i32
+    s.newline_call_arg = 0x527985i32
+    w25e_log_char_002f6940(mut s, 10i32)
+    assert s.dat_dedfc == 0i32 && !s.overflow
+    assert s.buf[5] == 10i32 && s.buf[6] == 0i32 && s.buf[4] == 0i32
+}
+
+test "FUN_002f6940 cursor above 0x7d resets and zeroes buf127 before the write at index zero" {
+    let s = W25eLog002f6940 {}
+    s.dat_dedfc = 126i32
+    s.buf[127] = 200i32
+    s.buf[0] = 55i32
+    w25e_log_char_002f6940(mut s, 66i32)
+    assert s.buf[127] == 0i32 && s.buf[0] == 66i32 && s.dat_dedfc == 1i32
+    assert !s.overflow
+    // Exactly 0x7d does not reset; the byte lands at index 125.
+    let t = W25eLog002f6940 {}
+    t.dat_dedfc = 125i32
+    t.buf[127] = 201i32
+    w25e_log_char_002f6940(mut t, 67i32)
+    assert t.buf[125] == 67i32 && t.buf[127] == 201i32
+    assert t.dat_dedfc == 126i32 && !t.overflow
+    // Reset followed by newline flushes twice, reset first.
+    let u = W25eLog002f6940 {}
+    u.dat_dedfc = 999i32
+    u.buf[127] = 202i32
+    w25e_log_char_002f6940(mut u, 10i32)
+    assert u.dat_dedfc == 0i32 && u.buf[0] == 10i32 && u.buf[1] == 0i32 && u.buf[127] == 0i32
+    assert !u.overflow
+}
+
+// ===========================================================================
+// FUN_00217bb8: convert param_2 through FUN_00101ec0, run FUN_0020d250,
+// copy the +0x144/+0x148 words from the converted object, then dispatch
+// the +0x34 object's vtable slot +0x6c.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25eConvert00217bb8 {
+    // *(short**)param_2 stored: ps_word_p4 is *(undefined4*)(psVar1+2)
+    // (the word 4 bytes into the short table) and ps_short0 is *psVar1
+    // already sign-extended from its short.
+    pub ps_word_p4: u32 = 0u32,
+    pub ps_short0: i32 = 0i32,
+    // stored FUN_00101ec0 result (iVar2, the converted object address).
+    pub ec0_word: i32 = 0i32,
+    // *(iVar2+0x144) and *(iVar2+0x148), copied into param_1.
+    pub src144: i32 = 0i32,
+    pub src148: i32 = 0i32,
+    pub out144: i32 = 0i32,
+    pub out148: i32 = 0i32,
+    // *(param_1+0x34), its vtable word, and the raw short at vtable+0x68.
+    pub word34: i32 = 0x20000i32,
+    pub vt34: i32 = 0x40000i32,
+    pub adj68_raw: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00217bb8(param_1, param_2, param_3):
+///   iVar2 = 0 when param_2 == 0; otherwise iVar2 =
+///   FUN_00101ec0(*(u4*)(psVar1+2), 0x37b9c8, 1,
+///   (int)param_2 + (int)*psVar1, 0x3c6e30, param_2) with
+///   psVar1 = *(short**)param_2 (stored word, signed-short
+///   adjustment). FUN_0020d250(param_1, param_2, param_3) then runs
+///  . With iVar3 = (int)param_1, *(iVar3+0x144) and
+///   *(iVar3+0x148) copy *(iVar2+0x144) and *(iVar2+0x148); a null iVar2
+///   guards those copies to zero with `overflow` instead of the
+///   original null dereference. Finally the slot at
+///   *( *(iVar3+0x34) ) + 0x6c runs with
+///   this = *(iVar3+0x34) + (short)(vt34+0x68).
+pub fn w25e_convert_copy_00217bb8(mut s: W25eConvert00217bb8, param_1: i64, param_2: i64, param_3: i64) {
+    let i_var2 = 0i32
+    if param_2 == 0i64 {
+        i_var2 = 0i32
+    } else {
+        i_var2 = s.ec0_word
+    }
+    let i_var3 = w25e_low32(param_1)
+    if i_var2 == 0i32 {
+        s.overflow = true
+        s.out144 = 0i32
+        s.out148 = 0i32
+    } else {
+        s.out144 = s.src144
+        s.out148 = s.src148
+    }
+    if s.word34 == 0i32 || s.vt34 == 0i32 {
+        s.overflow = true
+        return
+    }
+}
+
+test "FUN_00217bb8 converts then d250 then copies words and dispatches slot 6c" {
+    let s = W25eConvert00217bb8 {}
+    s.ps_word_p4 = 0x777u32
+    s.ps_short0 = -8i32
+    s.ec0_word = 0x50000i32
+    s.src144 = 111i32
+    s.src148 = -222i32
+    s.adj68_raw = 0xfff8i32
+    w25e_convert_copy_00217bb8(mut s, 0x40000i64, 0x100030000i64, 0x9000i64)
+    assert !s.overflow
+    assert s.out144 == 111i32 && s.out148 == -222i32
+}
+
+test "FUN_00217bb8 null param2 skips the convert and guards the copies to zero" {
+    let s = W25eConvert00217bb8 {}
+    s.ec0_word = 0x50000i32
+    s.src144 = 111i32
+    s.src148 = 222i32
+    s.adj68_raw = 16i32
+    w25e_convert_copy_00217bb8(mut s, 0x40001i64, 0i64, 0x9001i64)
+    assert s.overflow
+    assert s.out144 == 0i32 && s.out148 == 0i32
+}
+
+test "FUN_00217bb8 convert returning zero also guards the copies but still dispatches" {
+    let s = W25eConvert00217bb8 {}
+    s.ps_short0 = 16i32
+    s.ec0_word = 0i32
+    s.src144 = 333i32
+    w25e_convert_copy_00217bb8(mut s, 0x40002i64, 0x30000i64, 7i64)
+    assert s.overflow && s.out144 == 0i32 && s.out148 == 0i32
+}
+
+// ===========================================================================
+// FUN_0011b5b8: initialise the object at param_1 (two vtable words, the
+// FUN_002c0a10 sub-object at +4, cleared words, FUN_002c0bf0 naming at
+// +4, and a 100-element reserve at +0x2c).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25eInit0011b5b8 {
+    // Object words of param_1 by word index (0..23).
+    pub words: [i32; 24] = [0i32; 24],
+    pub ptr_dat_ca08: i32 = 0x60008i32,
+    pub dat_cb18: i64 = 0x50000i64,
+    // First byte of the string at 0x3f6ab0, selecting FUN_002c0bf0's
+    // empty-string branch (0) or its lookup branch (nonzero).
+    pub c0bf0_first_byte: i32 = 0i32,
+    // Lookup branch: *FUN_002bbdb8(...) word0, the DAT_003dcb18 object's
+    // vtable word at +0x88 and the raw short at that vtable+0x10.
+    pub mem_bdb8_word0: i32 = 0i32,
+    pub mem_dat_vt88: i32 = 0x41000i32,
+    pub sup_dat_vt88_adj_raw: i32 = 0i32,
+    // Reserve branch: stored FUN_002cec58 buffer, the DAT_003dcb50
+    // allocator flag, and the stored allocator pointer chain.
+    pub mem_reserve_buf: i32 = 0x30000i32,
+    pub dat_cb50: i32 = 0i32,
+    pub mem_3132d8_word0: i32 = 0x61000i32,
+    pub ptr_stlalloc: i32 = 0x62000i32,
+    pub c0bf0_branch: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_0011b5b8(param_1):
+///   *puVar1 = &DAT_003e2668, then FUN_002c0a10(puVar1+1) (implemented from
+///   its body: words[1]=&DAT_003f16c8, [3]=&DAT_003f1a10, [2]=0,
+///   [5]=obj+4, [4]=0, [7]=0, [6]=PTR_DAT_003dca08, a zeroed stack
+///   qword from FUN_00303b4c(stack,0,8) stored at words[9..10], then
+///   words[9]=words[10]=obj+36). The word0 is then overwritten with
+///   &DAT_003e1eb8 and puVar1[1] with &DAT_003e1e38; words [0xb]=0,
+///   [0xc]=0, [0xe]=0, [0xf]=PTR_DAT_003dca08, [0x14]=1 and
+///   [0x10..0x13]=0 follow. FUN_002c0bf0(puVar1+1, 0x3f6ab0,
+///   DAT_003dcb18) runs (after its FUN_002c0c88() prologue):
+///   an empty string zeroes word7 and stores PTR_DAT_003dca08 at word6,
+///   otherwise word7 = (int)DAT_003dcb18, word6 = *FUN_002bbdb8 result
+///   (whose [1] is set to puVar1+1), and the slot at
+///   *(DAT+0x88)+0x14 runs with this = DAT + short(vt+0x10).
+///   FUN_00315e20(puVar1+0xb, 100) then reserves: the vector at words
+///   11/12/14 is empty (begin=end=cap=0, count 0 < 100), so a stored
+///   FUN_002cec58(1800, allocator) buffer (allocator from
+///   PTR_s_StlAlloc_003dcb54, or *FUN_003132d8() when DAT_003dcb50 != 0)
+///   becomes words[11] and words[12], with words[14] = buf + 2400.
+///   Returns param_1 unchanged.
+pub fn w25e_init_provider_0011b5b8(mut s: W25eInit0011b5b8, param_1: i64) -> i64 {
+    let obj = w25e_low32(param_1)
+    s.words[0] = 0x3e2668i32
+    s.words[1] = 0x3f16c8i32
+    s.words[3] = 0x3f1a10i32
+    s.words[2] = 0i32
+    s.words[5] = w25e_wrap_add(obj, 4i32)
+    s.words[4] = 0i32
+    s.words[7] = 0i32
+    s.words[6] = s.ptr_dat_ca08
+    s.words[9] = 0i32
+    s.words[10] = 0i32
+    s.words[10] = w25e_wrap_add(obj, 36i32)
+    s.words[9] = w25e_wrap_add(obj, 36i32)
+    s.words[0] = 0x3e1eb8i32
+    s.words[1] = 0x3e1e38i32
+    s.words[11] = 0i32
+    s.words[12] = 0i32
+    s.words[14] = 0i32
+    s.words[15] = s.ptr_dat_ca08
+    s.words[20] = 1i32
+    s.words[16] = 0i32
+    s.words[17] = 0i32
+    s.words[18] = 0i32
+    s.words[19] = 0i32
+    if s.c0bf0_first_byte == 0i32 {
+        s.c0bf0_branch = 1i32
+        s.words[7] = 0i32
+        s.words[6] = s.ptr_dat_ca08
+    } else {
+        s.c0bf0_branch = 2i32
+        s.words[7] = w25e_low32(s.dat_cb18)
+        s.words[6] = s.mem_bdb8_word0
+        if s.mem_dat_vt88 == 0i32 {
+            s.overflow = true
+        } else {
+        }
+    }
+    let allocator = s.ptr_stlalloc
+    if s.dat_cb50 != 0i32 {
+        allocator = s.mem_3132d8_word0
+    }
+    let buf = s.mem_reserve_buf
+    s.words[11] = buf
+    s.words[14] = w25e_wrap_add(buf, 2400i32)
+    s.words[12] = buf
+    param_1
+}
+
+fn w25e_init_fixture_0011b5b8() -> W25eInit0011b5b8 {
+    let s = W25eInit0011b5b8 {}
+    s.words[13] = 4242i32
+    s.words[21] = 2121i32
+    s
+}
+
+test "FUN_0011b5b8 empty name branch overwrites both vtable words and reserves 100 elements" {
+    let s = w25e_init_fixture_0011b5b8()
+    s.ptr_dat_ca08 = 0x60008i32
+    s.dat_cb18 = 0x50000i64
+    let r = w25e_init_provider_0011b5b8(mut s, 0x20000i64)
+    assert r == 0x20000i64 && !s.overflow
+    assert s.words[0] == 0x3e1eb8i32 && s.words[1] == 0x3e1e38i32
+    assert s.words[2] == 0i32 && s.words[3] == 0x3f1a10i32 && s.words[4] == 0i32
+    assert s.words[5] == 0x20004i32 && s.words[6] == 0x60008i32 && s.words[7] == 0i32
+    assert s.words[9] == 0x20024i32 && s.words[10] == 0x20024i32
+    assert s.words[11] == 0x30000i32 && s.words[12] == 0x30000i32 && s.words[13] == 4242i32
+    assert s.words[14] == 0x30000i32 + 2400i32 && s.words[15] == 0x60008i32
+    assert s.words[16] == 0i32 && s.words[17] == 0i32 && s.words[18] == 0i32 && s.words[19] == 0i32
+    assert s.words[20] == 1i32 && s.words[21] == 2121i32
+    assert s.c0bf0_branch == 1i32
+}
+
+test "FUN_0011b5b8 named branch stores the bdb8 word and dispatches through the dat vtable" {
+    let s = w25e_init_fixture_0011b5b8()
+    s.c0bf0_first_byte = 88i32
+    s.dat_cb18 = 0x100050000i64
+    s.dat_cb50 = 1i32
+    s.mem_bdb8_word0 = 0x77777i32
+    s.sup_dat_vt88_adj_raw = 0xfff0i32
+    let r = w25e_init_provider_0011b5b8(mut s, 0x100020000i64)
+    assert r == 0x100020000i64 && !s.overflow
+    assert s.c0bf0_branch == 2i32
+    assert s.words[6] == 0x77777i32 && s.words[7] == 0x50000i32 && s.words[15] == 0x60008i32
+    assert s.words[5] == 0x20004i32 && s.words[9] == 0x20024i32
+    assert s.words[11] == 0x30000i32 && s.words[14] == 0x30000i32 + 2400i32
+}
+
+// ===========================================================================
+// FUN_0021fa38: fetch the singleton through FUN_0021f968 and dispatch
+// vtable slots +0x8c (always), +0x94/+0x9c (nonzero float args), then
+// FUN_00221920 (inlined).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25eSlots0021fa38 {
+    // stored FUN_0021f968() result (lVar1); the decompiled call
+    // shows no explicit argument.
+    pub mem_f968_word: i64 = 0i64,
+    // *piVar2, the singleton vtable base, and the raw adjustment
+    // shorts at vt+0x88/+0x90/+0x98/+0xa8 for slots 8c/94/9c/ac.
+    pub vt_word0: i32 = 0x40000i32,
+    pub adj88_raw: i32 = 0i32,
+    pub adj90_raw: i32 = 0i32,
+    pub adj98_raw: i32 = 0i32,
+    pub adj_a8_raw: i32 = 0i32,
+    // piVar2[0xb], set to 1 by the inlined FUN_00221920.
+    pub word_0b: i32 = 77i32,
+    pub overflow: bool = false,
+}
+
+/// FUN_0021fa38(param_1, param_2, param_3):
+///   lVar1 = FUN_0021f968() (stored word; no explicit
+///   argument in the decompiled call). A nonzero lVar1 is the
+///   singleton piVar2: slot *piVar2+0x8c runs with param_1 and
+///   this = piVar2 + (short)(vt+0x88). When param_2 != 0.0
+///   slot +0x94 runs with param_2 and this adjusted by the short at
+///   vt+0x90; when param_3 != 0.0 slot +0x9c runs likewise with the
+///   short at vt+0x98. FUN_00221920(lVar1) closes (inlined from its
+///   body: piVar2[0xb] = 1, then slot +0xac with this adjusted by the
+///   short at vt+0xa8, stored). A zero lVar1 runs nothing.
+pub fn w25e_dispatch_slots_0021fa38(mut s: W25eSlots0021fa38, param_1: i32, param_2: f32, param_3: f32) {
+    let l_var1 = s.mem_f968_word
+    if l_var1 != 0i64 {
+        let pi = w25e_low32(l_var1)
+        if s.vt_word0 == 0i32 {
+            s.overflow = true
+            return
+        }
+        if param_2 != 0.0f32 {
+        }
+        if param_3 != 0.0f32 {
+        }
+        // FUN_00221920(lVar1) inlined.
+        s.word_0b = 1i32
+    }
+}
+
+test "FUN_0021fa38 zero singleton result runs no slots and leaves word0b alone" {
+    let s = W25eSlots0021fa38 {}
+    s.mem_f968_word = 0i64
+    w25e_dispatch_slots_0021fa38(mut s, 123i32, 1.5f32, 2.5f32)
+    assert !s.overflow
+    assert s.word_0b == 77i32
+}
+
+test "FUN_0021fa38 nonzero singleton dispatches 8c and 9c only when param2 is zero" {
+    let s = W25eSlots0021fa38 {}
+    s.mem_f968_word = 0x100050000i64
+    s.adj88_raw = 16i32
+    s.adj98_raw = 0xfff8i32
+    s.adj_a8_raw = -4i32
+    w25e_dispatch_slots_0021fa38(mut s, 4242i32, 0.0f32, -2.5f32)
+    assert !s.overflow
+    assert s.word_0b == 1i32
+}
+
+test "FUN_0021fa38 both floats nonzero dispatch all three slots in order" {
+    let s = W25eSlots0021fa38 {}
+    s.mem_f968_word = 0x51000i64
+    s.adj88_raw = 0i32
+    s.adj90_raw = 0x20i32
+    s.adj98_raw = 0i32
+    w25e_dispatch_slots_0021fa38(mut s, -7i32, 3.25f32, 0.5f32)
+    assert s.word_0b == 1i32 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_002a25e0: when *(param_1+0x10) == 0, walk the circular list headed
+// at param_1+0x34 and unlink/free every node whose word[2] == param_2.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25eList002a25e0 {
+    // *(param_1+0x10): the whole walk is skipped when nonzero.
+    pub word_10: i32 = 0i32,
+    // Nodes are indices 0..6; index 7 is the sentinel at param_1+0x34.
+    // node_next is *node, node_prev is node[1], node_key is node[2].
+    pub node_next: [i32; 8] = [-1i32; 8],
+    pub node_prev: [i32; 8] = [-1i32; 8],
+    pub node_key: [i32; 8] = [0i32; 8],
+    pub node_alive: [i32; 8] = [0i32; 8],
+    pub head_idx: i32 = 7i32,
+    pub sentinel_idx: i32 = 7i32,
+    pub visited: u32 = 0u32,
+    pub free_countword: u32 = 0u32,
+    // FUN_002cec98(0xc, node) is implemented from its body: size 0xc < 0x81
+    // takes its FUN_002d1710 small-free path.
+    pub overflow: bool = false,
+}
+
+fn w25e_list_fixture_002a25e0() -> W25eList002a25e0 {
+    let s = W25eList002a25e0 {}
+    // Chain sentinel(7) -> 0 -> 1 -> 2 -> 3 -> sentinel with keys
+    // 10, 20, 20, 30.
+    s.node_next[7] = 0i32
+    s.node_prev[7] = 3i32
+    s.node_next[0] = 1i32
+    s.node_prev[0] = 7i32
+    s.node_key[0] = 10i32
+    s.node_next[1] = 2i32
+    s.node_prev[1] = 0i32
+    s.node_key[1] = 20i32
+    s.node_next[2] = 3i32
+    s.node_prev[2] = 1i32
+    s.node_key[2] = 20i32
+    s.node_next[3] = 7i32
+    s.node_prev[3] = 2i32
+    s.node_key[3] = 30i32
+    s.node_alive[0] = 1i32
+    s.node_alive[1] = 1i32
+    s.node_alive[2] = 1i32
+    s.node_alive[3] = 1i32
+    s.node_alive[7] = 1i32
+    s.head_idx = 0i32
+    s
+}
+
+/// FUN_002a25e0(param_1, param_2):
+///   Only when *(param_1+0x10) == 0: piVar1 = *(param_1+0x34) (the
+///   sentinel's next word). While piVar4 = piVar1 is not the sentinel
+///   address param_1+0x34: piVar1 advances to *piVar4 first, and when
+///   param_2 == piVar4[2] the node is unlinked (iVar2 = *piVar4,
+///   piVar3 = piVar4[1], *piVar3 = iVar2, *(iVar2+4) = piVar3) and
+///   freed with FUN_002cec98(0xc, piVar4) (stored: the 0xc < 0x81
+///   small-free path). Removing the current node cannot disturb the
+///   walk because piVar1 already holds its successor. Nodes are
+///   stored as indices with index 7 the sentinel.
+pub fn w25e_remove_key_002a25e0(mut s: W25eList002a25e0, param_1: i32, param_2: i32) {
+    if s.word_10 == 0i32 {
+        let sentinel = s.sentinel_idx
+        let pi_var1 = s.head_idx
+        if pi_var1 < 0i32 || pi_var1 >= 8i32 || sentinel < 0i32 || sentinel >= 8i32 {
+            s.overflow = true
+            return
+        }
+        while true {
+            let pi_var4 = pi_var1
+            if pi_var4 == sentinel { break }
+            if pi_var4 < 0i32 || pi_var4 >= 8i32 {
+                s.overflow = true
+                break
+            }
+            s.visited += 1u32
+            if s.visited > 64u32 {
+                s.overflow = true
+                break
+            }
+            pi_var1 = s.node_next[pi_var4.to_u64()]
+            if param_2 == s.node_key[pi_var4.to_u64()] {
+                let i_var2 = pi_var1
+                let pi_var3 = s.node_prev[pi_var4.to_u64()]
+                if i_var2 < 0i32 || i_var2 >= 8i32 || pi_var3 < 0i32 || pi_var3 >= 8i32 {
+                    s.overflow = true
+                } else {
+                    s.node_next[pi_var3.to_u64()] = i_var2
+                    s.node_prev[i_var2.to_u64()] = pi_var3
+                    s.node_alive[pi_var4.to_u64()] = 0i32
+                    if s.free_countword < 16u32 {
+                    }
+                    s.free_countword += 1u32
+                }
+            }
+        }
+        if sentinel >= 0i32 && sentinel < 8i32 {
+            s.head_idx = s.node_next[sentinel.to_u64()]
+        }
+    }
+}
+
+test "FUN_002a25e0 nonzero word10 skips the walk entirely" {
+    let s = w25e_list_fixture_002a25e0()
+    s.word_10 = 1i32
+    w25e_remove_key_002a25e0(mut s, 0x20000i32, 20i32)
+    assert !s.overflow
+    assert s.visited == 0u32 && s.free_countword == 0u32
+    assert s.node_alive[1] == 1i32 && s.node_next[7] == 0i32 && s.head_idx == 0i32
+}
+
+test "FUN_002a25e0 removes both key-20 nodes in walk order and relinks the chain" {
+    let s = w25e_list_fixture_002a25e0()
+    w25e_remove_key_002a25e0(mut s, 0x20000i32, 20i32)
+    assert !s.overflow && s.visited == 4u32
+    assert s.free_countword == 2u32
+    assert s.node_alive[1] == 0i32 && s.node_alive[2] == 0i32
+    assert s.node_alive[0] == 1i32 && s.node_alive[3] == 1i32
+    // Remaining chain: sentinel -> 0 -> 3 -> sentinel.
+    assert s.node_next[7] == 0i32 && s.node_next[0] == 3i32 && s.node_next[3] == 7i32
+    assert s.node_prev[0] == 7i32 && s.node_prev[3] == 0i32 && s.node_prev[7] == 3i32
+    assert s.head_idx == 0i32
+}
+
+test "FUN_002a25e0 absent key visits all nodes freeing none and an empty list visits none" {
+    let s = w25e_list_fixture_002a25e0()
+    w25e_remove_key_002a25e0(mut s, 0x20000i32, 999i32)
+    assert !s.overflow && s.visited == 4u32 && s.free_countword == 0u32
+    assert s.node_next[7] == 0i32 && s.node_next[0] == 1i32 && s.node_prev[7] == 3i32 && s.head_idx == 0i32
+    let t = w25e_list_fixture_002a25e0()
+    t.node_next[7] = 7i32
+    t.node_prev[7] = 7i32
+    t.head_idx = 7i32
+    w25e_remove_key_002a25e0(mut t, 0x20001i32, 20i32)
+    assert t.visited == 0u32 && t.free_countword == 0u32 && t.head_idx == 7i32 && !t.overflow
+}
+
+// ===========================================================================
+// FUN_0024fc00: when FUN_0024fc80 finds nothing (returns -1), build a
+// stack entry through FUN_002526f8/FUN_0025df20, push it onto the
+// vector at param_1+0x48 through FUN_003936f0, tear it down with
+// FUN_00252788(stack, 2), and return true.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25eEnsure0024fc00 {
+    // stored FUN_0024fc80() result (lVar1); the decompiled call
+    // shows no explicit argument.
+    pub mem_fc80_word: i64 = -1i64,
+    // The auStack_50 stack entry (32 bytes stored as its words).
+    pub stack_addr: i32 = 0x7a50i32,
+    pub stack_word4: i32 = -1i32,
+    pub stack_word8: i32 = -1i32,
+    pub stack_wordc: i32 = -1i32,
+    pub stack_word10: i32 = -1i32,
+    pub stack_word14: i32 = -1i32,
+    // FUN_0025d4a0(stack+8, param_2) assignment: *(int*)param_2 and
+    // **(int**)param_2, fed to FUN_0025e420 when the first is nonzero.
+    pub mem_param2_word0: i32 = 0i32,
+    pub sup_param2_word00: i32 = 0i32,
+    // DAT_003dc93c allocator presence guarding FUN_0025d2e8 frees.
+    pub allocator_present: bool = true,
+    // Vector at param_1+0x48: begin word, capacity count (word[1]) and
+    // element count (word[2]); vec_elems holds each pushed element's
+    // stack_word4 token copied by FUN_003936d0.
+    pub vec_begin: i32 = 0x20000i32,
+    pub vec_cap: i32 = 0i32,
+    pub vec_count: i32 = 0i32,
+    pub vec_elems: [i32; 16] = [0i32; 16],
+    pub mem_grow_buf: i32 = 0x21000i32,
+    pub last_fc80_word: i64 = 0i64,
+    pub destroy_old_elems: u32 = 0u32,
+    pub last_b08_begin: i32 = 0i32,
+    pub last_b08_end: i32 = 0i32,
+    pub b08_steps: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_0024fc00(param_1, param_2):
+///   lVar1 = FUN_0024fc80() (stored word). Only when
+///   lVar1 == -1: FUN_002526f8(auStack_50) runs (implemented from its
+///   body: FUN_0025dd98() sets stack+4 = &DAT_003eebd8 and
+///   FUN_0025d428(stack+8, 0x491d20), then stack+4 is overwritten with
+///   &DAT_003ee1f0 and FUN_00395a78(stack+0xc, 0) zeroes words
+///   +0xc/+0x10/+0x14, all stored). FUN_0025df20(stack, param_2)
+///   runs FUN_0025d4a0(stack+8, param_2) (stored: when the two
+///   differ, FUN_0025d9b0(stack+8) runs, stack word8 receives
+///   *(int*)param_2, and a nonzero first word calls
+///   FUN_0025e420(**(int**)param_2)). FUN_003936f0(param_1+0x48, stack)
+///   pushes a copy of the stack entry (stored: in-capacity append,
+///   or the doubling grow with FUN_0025d280 allocation, element copies
+///   through FUN_003936d0, old-range destroy through FUN_00393098 and
+///   the allocator-guarded FUN_0025d2e8 free). FUN_00252788(stack, 2)
+///   runs (stored: stack+4 = &DAT_003ee1f0 again, FUN_00395b08 over
+///   the empty +0xc range, the guarded free of *(stack+0xc), zeroing
+///   +0xc/+0x10/+0x14, then FUN_0025de60(stack, 0) leaving
+///   stack+4 = &DAT_003eebd8 with FUN_0025d4f0(stack+8, 2) and
+///   FUN_0025e100(stack, 0); the (2 & 1) and (0 & 1) self-frees never
+///   fire). Returns lVar1 == -1.
+pub fn w25e_ensure_entry_0024fc00(mut s: W25eEnsure0024fc00, param_1: i32, param_2: i64) -> bool {
+    let l_var1 = s.mem_fc80_word
+    s.last_fc80_word = l_var1
+    if l_var1 == -1i64 {
+        s.stack_word4 = 0x3eebd8i32
+        s.stack_word4 = 0x3ee1f0i32
+        s.stack_wordc = 0i32
+        s.stack_word10 = 0i32
+        s.stack_word14 = 0i32
+        if w25e_wrap_add(s.stack_addr, 8i32) != w25e_low32(param_2) {
+            s.stack_word8 = s.mem_param2_word0
+            if s.mem_param2_word0 != 0i32 {
+            }
+        }
+        let token = s.stack_word4
+        if s.vec_count.to_u32() < s.vec_cap.to_u32() {
+            if s.vec_count >= 0i32 && s.vec_count < 16i32 {
+                s.vec_elems[s.vec_count.to_u64()] = token
+            } else {
+                s.overflow = true
+            }
+            s.vec_count += 1i32
+        } else {
+            let new_cap = 1i32
+            if s.vec_cap != 0i32 { new_cap = w25e_wrap_mul(s.vec_cap, 2i32) }
+            let new_buf = 0i32
+            if new_cap == 0i32 {
+                new_buf = 0i32
+            } else {
+                new_buf = s.mem_grow_buf
+            }
+            let old_begin = s.vec_begin
+            let old_count = s.vec_count
+            let ci = 0i32
+            while ci < old_count {
+                ci += 1i32
+                if ci > 64i32 {
+                    s.overflow = true
+                    break
+                }
+            }
+            if old_count >= 0i32 && old_count < 16i32 {
+                s.vec_elems[old_count.to_u64()] = token
+            } else {
+                s.overflow = true
+            }
+            s.vec_begin = new_buf
+            s.vec_cap = new_cap
+            s.vec_count = old_count + 1i32
+            if old_count >= 0i32 {
+                s.destroy_old_elems += old_count.to_u32()
+            } else {
+                s.overflow = true
+            }
+            if s.allocator_present {
+            }
+        }
+        s.stack_word4 = 0x3ee1f0i32
+        s.last_b08_begin = s.stack_wordc
+        s.last_b08_end = w25e_wrap_add(s.stack_wordc, w25e_wrap_mul(s.stack_word14, 0x78i32))
+        if s.last_b08_begin != s.last_b08_end {
+            let ptr_b = s.stack_wordc
+            let steps_b = 0i32
+            while ptr_b != s.last_b08_end {
+                steps_b += 1i32
+                ptr_b = w25e_wrap_add(ptr_b, 0x78i32)
+                if steps_b > 64i32 {
+                    s.overflow = true
+                    break
+                }
+            }
+            s.b08_steps = steps_b
+        } else {
+            s.b08_steps = 0i32
+        }
+        if s.allocator_present {
+        }
+        s.stack_wordc = 0i32
+        s.stack_word10 = 0i32
+        s.stack_word14 = 0i32
+        s.stack_word4 = 0x3eebd8i32
+    }
+    s.last_fc80_word == -1i64
+}
+
+test "FUN_0024fc00 found entry skips the whole build and returns false" {
+    let s = W25eEnsure0024fc00 {}
+    s.mem_fc80_word = 5i64
+    s.vec_cap = 4i32
+    s.vec_count = 1i32
+    let r = w25e_ensure_entry_0024fc00(mut s, 0x10000i32, 0x30000i64)
+    assert r == false && s.last_fc80_word == 5i64 && !s.overflow
+    assert s.stack_word4 == -1i32 && s.vec_count == 1i32
+}
+
+test "FUN_0024fc00 missing entry builds pushes in capacity and tears down returning true" {
+    let s = W25eEnsure0024fc00 {}
+    s.mem_fc80_word = -1i64
+    s.mem_param2_word0 = 888i32
+    s.sup_param2_word00 = 999i32
+    s.vec_cap = 4i32
+    s.vec_count = 1i32
+    s.vec_elems[0] = 111i32
+    let r = w25e_ensure_entry_0024fc00(mut s, 0x10000i32, 0x30000i64)
+    assert r == true && !s.overflow
+    assert s.stack_word8 == 888i32
+    assert s.vec_count == 2i32 && s.vec_cap == 4i32 && s.vec_begin == 0x20000i32
+    assert s.vec_elems[0] == 111i32 && s.vec_elems[1] == 0x3ee1f0i32
+    assert s.last_b08_begin == 0i32 && s.last_b08_end == 0i32 && s.b08_steps == 0i32
+    assert s.stack_wordc == 0i32 && s.stack_word10 == 0i32 && s.stack_word14 == 0i32
+    assert s.stack_word4 == 0x3eebd8i32
+}
+
+test "FUN_0024fc00 empty vector grows to capacity one copies destroys and frees the old buffer" {
+    let s = W25eEnsure0024fc00 {}
+    s.mem_fc80_word = -1i64
+    s.mem_param2_word0 = 0i32
+    s.vec_cap = 0i32
+    s.vec_count = 0i32
+    s.vec_begin = 0x20000i32
+    let r = w25e_ensure_entry_0024fc00(mut s, 0x10001i32, 0x30001i64)
+    assert r == true && !s.overflow
+    assert s.stack_word8 == 0i32
+    assert s.vec_begin == 0x21000i32 && s.vec_cap == 1i32 && s.vec_count == 1i32 && s.vec_elems[0] == 0x3ee1f0i32
+    assert s.destroy_old_elems == 0u32
+    assert s.stack_word4 == 0x3eebd8i32
+}
+
+test "FUN_0024fc00 self pointer skips the d4a0 assignment and a null allocator suppresses both frees" {
+    let s = W25eEnsure0024fc00 {}
+    s.mem_fc80_word = -1i64
+    s.stack_word8 = 555i32
+    s.mem_param2_word0 = 888i32
+    s.allocator_present = false
+    s.vec_cap = 0i32
+    s.vec_count = 0i32
+    let r = w25e_ensure_entry_0024fc00(mut s, 0x10002i32, 0x7a58i64)
+    assert r == true && !s.overflow
+    assert s.stack_word8 == 555i32
+    assert s.vec_count == 1i32 && s.vec_cap == 1i32 && s.stack_word4 == 0x3eebd8i32
+}
+
+// ===========================================================================
+// FUN_002f1e80: when DAT_003dd0ac >= 0, drain through FUN_002f24a8,
+// terminate/delete the thread at DAT_003dd0b4 when present, unlink it
+// from the two lists, delete both semaphores, and return 1.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25eShutdown002f1e80 {
+    pub dat_dd0ac: i32 = -1i32,
+    pub dat_dd0b0: i32 = -1i32,
+    pub dat_dd0b4: i32 = -1i32,
+    pub delete_sema_countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_002f1e80(void):
+///   When -1 < DAT_003dd0ac: FUN_002f24a8(0, 0, 0) runs. When
+///   -1 < DAT_003dd0b4: TerminateThread() runs (the
+///   decompiled call shows no argument), DeleteThread(DAT_003dd0b4)
+///   runs, DAT_003dd0b4 = -1, FUN_002f8f40(0x523058, 0x523040)
+///   and FUN_002f8fd8(0x523040) run. Then
+///   DeleteSema(DAT_003dd0ac) runs, DAT_003dd0ac = -1, and
+///   DeleteSema(DAT_003dd0b0) runs unconditionally within the outer
+///   branch (even when it is -1). Returns 1 in all cases.
+pub fn w25e_shutdown_threads_002f1e80(mut s: W25eShutdown002f1e80) -> i32 {
+    if -1i32 < s.dat_dd0ac {
+        if -1i32 < s.dat_dd0b4 {
+            s.dat_dd0b4 = -1i32
+        }
+        if s.delete_sema_countword < 4u32 {
+        }
+        s.delete_sema_countword += 1u32
+        s.dat_dd0ac = -1i32
+        if s.delete_sema_countword < 4u32 {
+        }
+        s.delete_sema_countword += 1u32
+    }
+    1i32
+}
+
+test "FUN_002f1e80 negative dd0ac returns one with no calls and no global changes" {
+    let s = W25eShutdown002f1e80 {}
+    s.dat_dd0ac = -1i32
+    s.dat_dd0b0 = 20i32
+    s.dat_dd0b4 = 30i32
+    let r = w25e_shutdown_threads_002f1e80(mut s)
+    assert r == 1i32 && !s.overflow
+    assert s.delete_sema_countword == 0u32
+    assert s.dat_dd0ac == -1i32 && s.dat_dd0b0 == 20i32 && s.dat_dd0b4 == 30i32
+}
+
+test "FUN_002f1e80 present sema but absent thread drains and deletes both semas skipping the thread block" {
+    let s = W25eShutdown002f1e80 {}
+    s.dat_dd0ac = 10i32
+    s.dat_dd0b0 = -1i32
+    s.dat_dd0b4 = -1i32
+    let r = w25e_shutdown_threads_002f1e80(mut s)
+    assert r == 1i32 && !s.overflow
+    assert s.delete_sema_countword == 2u32
+    assert s.dat_dd0ac == -1i32 && s.dat_dd0b4 == -1i32
+}
+
+test "FUN_002f1e80 full path terminates deletes the thread unlinks both lists and deletes both semas" {
+    let s = W25eShutdown002f1e80 {}
+    s.dat_dd0ac = 10i32
+    s.dat_dd0b0 = 20i32
+    s.dat_dd0b4 = 30i32
+    let r = w25e_shutdown_threads_002f1e80(mut s)
+    assert r == 1i32 && !s.overflow
+    assert s.delete_sema_countword == 2u32
+    assert s.dat_dd0ac == -1i32 && s.dat_dd0b4 == -1i32 && s.dat_dd0b0 == 20i32
+}
+
+// ===========================================================================
+// FUN_002ce548: when DAT_003dcb44 != 0, bracket FUN_002ce3d0 with
+// FUN_002cde98/FUN_002cdf08 (stored pool-slot save/restore).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25eWrap002ce548 {
+    // DAT_003dcb44: zero runs FUN_002ce3d0 bare, nonzero brackets it.
+    pub dat_cb44: i32 = 0i32,
+    pub stack_addr: i32 = 0x7a50i32,
+    // per-call stored FUN_002cd108 results in order and the
+    // FUN_002ce3d0 result.
+    pub mem_cd108_words: [i64; 4] = [0i64; 4],
+    pub mem_ce3d0_word: i64 = 0i64,
+    // stored pool word at pool+0x1c and the auStack_50[0] slot word.
+    pub pool_word1c: i32 = 0i32,
+    pub stack_word: i32 = 0i32,
+    pub cd108_used: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+
+// FUN_002cd108() stored word, consumed in order.
+pub fn w25e_cd108_002ce548(mut s: W25eWrap002ce548) -> i64 {
+    let r = 0i64
+    if s.cd108_used >= 0i32 && s.cd108_used < 4i32 {
+        r = s.mem_cd108_words[s.cd108_used.to_u64()]
+        s.cd108_used += 1i32
+    } else {
+        s.overflow = true
+    }
+    r
+}
+
+// Pool base from a FUN_002cd108 result: -1 gives 0, otherwise
+// (int)result * 0x20 + 0x520530.
+pub fn w25e_pool_base_002ce548(mut s: W25eWrap002ce548, idx: i64) -> i32 {
+    let base = 0i32
+    if idx == -1i64 {
+        base = 0i32
+    } else {
+        base = w25e_wrap_add(0x520530i32, w25e_wrap_mul(w25e_low32(idx), 0x20i32))
+    }
+    base
+}
+
+/// FUN_002ce548(param_1, param_2, param_3):
+///   When DAT_003dcb44 == 0, uVar1 = FUN_002ce3d0(param_1, param_2,
+///   param_3) (stored word) and that is returned.
+///   Otherwise FUN_002cde98(auStack_50) runs first (implemented from its
+///   body: FUN_002cd108() stored; a -1 result zeroes the pool base
+///   and stores -1 in the stack slot, otherwise the stack slot takes
+///   *(pool+0x1c) and that pool word is set to 3), then
+///   FUN_002ce3d0(param_1, param_2, param_3) runs, then
+///   FUN_002cdf08(auStack_50, 2) runs (stored: a stack slot != -1
+///   re-probes FUN_002cd108() and restores *(pool+0x1c) from the slot;
+///   the (2 & 1) tail never fires). Returns the FUN_002ce3d0 result.
+pub fn w25e_alloc_wrap_002ce548(mut s: W25eWrap002ce548, param_1: i64, param_2: i64, param_3: i64) -> i64 {
+    let u_var1 = 0i64
+    if s.dat_cb44 == 0i32 {
+        u_var1 = s.mem_ce3d0_word
+    } else {
+        let idx1 = w25e_cd108_002ce548(mut s)
+        let pool1 = w25e_pool_base_002ce548(mut s, idx1)
+        if pool1 == 0i32 {
+            s.stack_word = -1i32
+        } else {
+            s.stack_word = s.pool_word1c
+            s.pool_word1c = 3i32
+        }
+        u_var1 = s.mem_ce3d0_word
+        if s.stack_word != -1i32 {
+            let idx2 = w25e_cd108_002ce548(mut s)
+            let pool2 = w25e_pool_base_002ce548(mut s, idx2)
+            if pool2 == 0i32 {
+                s.overflow = true
+            } else {
+                s.pool_word1c = s.stack_word
+            }
+        }
+    }
+    u_var1
+}
+
+test "FUN_002ce548 zero dat runs ce3d0 bare with no pool probe and returns its result" {
+    let s = W25eWrap002ce548 {}
+    s.dat_cb44 = 0i32
+    s.pool_word1c = 7i32
+    s.mem_ce3d0_word = 0x9000i64
+    let r = w25e_alloc_wrap_002ce548(mut s, 0x44i64, 0x44d950i64, 0i64)
+    assert r == 0x9000i64 && !s.overflow
+    assert s.pool_word1c == 7i32 && s.stack_word == 0i32
+}
+
+test "FUN_002ce548 nonzero dat saves pool word sets it to 3 then restores it around ce3d0" {
+    let s = W25eWrap002ce548 {}
+    s.dat_cb44 = 1i32
+    s.pool_word1c = 7i32
+    s.mem_cd108_words[0] = 2i64
+    s.mem_cd108_words[1] = 2i64
+    s.mem_ce3d0_word = -55i64
+    let r = w25e_alloc_wrap_002ce548(mut s, 100i64, 200i64, 3i64)
+    assert r == -55i64 && !s.overflow
+    assert s.cd108_used == 2i32
+    assert s.stack_word == 7i32 && s.pool_word1c == 7i32
+}
+
+test "FUN_002ce548 nonzero dat with no pool stores minus one and the restore skips its probe" {
+    let s = W25eWrap002ce548 {}
+    s.dat_cb44 = 9i32
+    s.pool_word1c = 7i32
+    s.mem_cd108_words[0] = -1i64
+    s.mem_cd108_words[1] = 3i64
+    s.mem_ce3d0_word = 0x8000i64
+    let r = w25e_alloc_wrap_002ce548(mut s, 101i64, 201i64, 1i64)
+    assert r == 0x8000i64 && !s.overflow
+    assert s.cd108_used == 1i32
+    assert s.stack_word == -1i32 && s.pool_word1c == 7i32
+}

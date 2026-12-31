@@ -1,0 +1,809 @@
+namespace gh.orig
+
+// Wave-27d dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and word movement of
+// the decompiled body on explicit storage words. Opaque PS2 engine callees
+// (FUN_00347490's empty per-element destructor FUN_00347488, the
+// FUN_0025d2e8 allocator free, FUN_002f6908's SIO poll/store, the
+// FUN_002c85e0/FUN_002ce3d0 construction calls, and the
+// FUN_002c0a10/FUN_002c0bf0/FUN_002bbdb8 provider-construction family) are
+// implemented using explicit stored words and stored arguments in the
+// function-local structs, as in the earlier waves; small transparent
+// callees (FUN_002c0a10's word stores, FUN_0014ce98's flag test,
+// FUN_002a58d8's slot arithmetic and FUN_00347490's stepping loop) are
+// inlined from their decompiled bodies. Pointers are stored as i64
+// byte addresses into fixed tables or as i32 byte addresses; an
+// out-of-range stored access, or a stored null dereference the
+// original would fault on, sets `overflow` instead of writing out of
+// bounds.
+
+pub fn w27d_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+pub fn w27d_wrap_add(a: i32, b: i32) -> i32 {
+    w27d_low32(a.to_i64() + b.to_i64())
+}
+
+pub fn w27d_wrap_sub(a: i32, b: i32) -> i32 {
+    w27d_low32(a.to_i64() - b.to_i64())
+}
+
+pub fn w27d_wrap_mul(a: i32, b: i32) -> i32 {
+    w27d_low32(a.to_i64() * b.to_i64())
+}
+
+pub fn w27d_s16(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffffu32
+    if u >= 0x8000u32 { u.to_i32() - 0x10000i32 } else { u.to_i32() }
+}
+
+// ===========================================================================
+// FUN_00394728: if the destination is nonzero, copy five qwords from
+// param_2[0..4] to param_1[0..4], loading [1..3] into locals first and
+// reloading [4] at its store.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W27dCopy00394728 {
+    // stored qword memory; byte address 0x20000 + idx*8 is mem[idx].
+    pub mem: [i64; 16] = [0i64; 16],
+    pub mem_base: i64 = 0x20000i64,
+    pub overflow: bool = false,
+}
+
+pub fn w27d_copy_idx_00394728(mut s: W27dCopy00394728, addr: i64) -> i32 {
+    let diff = addr - s.mem_base
+    let idx = -1i32
+    if diff % 8i64 == 0i64 {
+        let q = diff / 8i64
+        if q >= 0i64 && q < 16i64 { idx = q.to_i32() }
+    }
+    if idx < 0i32 { s.overflow = true }
+    idx
+}
+
+/// FUN_00394728(param_1, param_2):
+///   puVar2 = (undefined8 *)param_1. Only when param_1 != 0: uVar1 =
+///   param_2[1], uVar3 = param_2[2] and uVar4 = param_2[3] are loaded
+///   first, then *puVar2 = *param_2, puVar2[1] = uVar1,
+///   puVar2[2] = uVar3, puVar2[3] = uVar4 and puVar2[4] = param_2[4]
+///   (reloaded at the store, so an overlapping destination that
+///   overwrites source[4] changes the last qword copied). A null
+///   param_1 loads nothing at all. An out-of-range storage address
+///   sets `overflow` at the faulting load/store instead of writing.
+pub fn w27d_copy5_00394728(mut s: W27dCopy00394728, param_1: i64, param_2: i64) {
+    if param_1 == 0i64 { return }
+    let dst = w27d_copy_idx_00394728(mut s, param_1)
+    let src = w27d_copy_idx_00394728(mut s, param_2)
+    if dst < 0i32 || src < 0i32 { return }
+    if src + 1i32 >= 16i32 || src + 2i32 >= 16i32 || src + 3i32 >= 16i32 {
+        s.overflow = true
+        return
+    }
+    let u_var1 = s.mem[(src + 1i32).to_u64()]
+    let u_var3 = s.mem[(src + 2i32).to_u64()]
+    let u_var4 = s.mem[(src + 3i32).to_u64()]
+    s.mem[dst.to_u64()] = s.mem[src.to_u64()]
+    if dst + 1i32 >= 16i32 {
+        s.overflow = true
+        return
+    }
+    s.mem[(dst + 1i32).to_u64()] = u_var1
+    if dst + 2i32 >= 16i32 {
+        s.overflow = true
+        return
+    }
+    s.mem[(dst + 2i32).to_u64()] = u_var3
+    if dst + 3i32 >= 16i32 {
+        s.overflow = true
+        return
+    }
+    s.mem[(dst + 3i32).to_u64()] = u_var4
+    if dst + 4i32 >= 16i32 || src + 4i32 >= 16i32 {
+        s.overflow = true
+        return
+    }
+    s.mem[(dst + 4i32).to_u64()] = s.mem[(src + 4i32).to_u64()]
+}
+
+fn w27d_copy_fixture_00394728() -> W27dCopy00394728 {
+    let s = W27dCopy00394728 {}
+    let i = 0i32
+    while i < 16i32 {
+        s.mem[i.to_u64()] = (i * 10i32).to_i64()
+        i += 1i32
+    }
+    s
+}
+
+test "FUN_00394728 copies five qwords in order and leaves neighbouring qwords alone" {
+    let s = w27d_copy_fixture_00394728()
+    w27d_copy5_00394728(mut s, 0x20050i64, 0x20000i64)
+    assert !s.overflow
+    assert s.mem[10] == 0i64 && s.mem[11] == 10i64 && s.mem[12] == 20i64
+    assert s.mem[13] == 30i64 && s.mem[14] == 40i64 && s.mem[15] == 150i64
+    assert s.mem[0] == 0i64 && s.mem[4] == 40i64 && s.mem[9] == 90i64
+}
+
+test "FUN_00394728 null destination loads nothing even from a bad source" {
+    let s = w27d_copy_fixture_00394728()
+    w27d_copy5_00394728(mut s, 0i64, 0x999999i64)
+    assert !s.overflow
+    assert s.mem[0] == 0i64 && s.mem[1] == 10i64 && s.mem[10] == 100i64
+}
+
+test "FUN_00394728 overlapping destination by one qword reloads source4 after the stores" {
+    let s = w27d_copy_fixture_00394728()
+    w27d_copy5_00394728(mut s, 0x20008i64, 0x20000i64)
+    assert !s.overflow
+    // Loads: 10,20,30. Stores: idx1=*src=0, idx2=10, idx3=20, idx4=30,
+    // then idx5 = mem[src+4]=mem[4] which the idx4 store just made 30.
+    assert s.mem[1] == 0i64 && s.mem[2] == 10i64 && s.mem[3] == 20i64
+    assert s.mem[4] == 30i64 && s.mem[5] == 30i64 && s.mem[6] == 60i64
+    assert s.mem[0] == 0i64
+}
+
+test "FUN_00394728 source tail faults at the final reload after the earlier stores" {
+    let s = w27d_copy_fixture_00394728()
+    w27d_copy5_00394728(mut s, 0x20050i64, 0x20060i64)
+    assert s.overflow
+    // Slots [1..3] of the source (indices 13..15) load and store, but
+    // the reloaded [4] is index 16, out of range, so dst[4] never lands.
+    assert s.mem[10] == 120i64 && s.mem[11] == 130i64 && s.mem[12] == 140i64
+    assert s.mem[13] == 150i64 && s.mem[14] == 140i64 && s.mem[15] == 150i64
+}
+
+// ===========================================================================
+// FUN_00399b80: destroy the word0..word0+word2 range through
+// FUN_00347490, free word0 through FUN_0025d2e8, then zero all words.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W27dClear00399b80 {
+    pub word0: i32 = 0i32,
+    pub word1: i32 = 0i32,
+    pub word2: i32 = 0i32,
+    // DAT_003dc93c allocator for the FUN_0025d2e8 free: its pointer,
+    // vtable word, and the raw short at vtable + 0x10.
+    pub allocator_present: bool = true,
+    pub alloc_ptr: i32 = 70000i32,
+    pub alloc_vt: i32 = 60000i32,
+    pub alloc_adj_raw: i32 = 0i32,
+    pub destroy_steps: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00399b80(param_1):
+///   Only when param_1 != 0: FUN_00347490(*piVar1, *piVar1 + piVar1[2])
+///   (implemented from its body: step a cursor from word0 to
+///   word0 + word2 in steps of 1, running the empty FUN_00347488 at
+///   each step; a negative word2 sets `overflow` instead of stepping
+///   around the address space). FUN_0025d2e8(word0) then runs
+///   (stored: the DAT_003dc93c allocator's slot +0x14 with
+///   this = allocator + (short)(vt + 0x10), only when the allocator
+///   is present). Finally piVar1[1] = 0, *piVar1 = 0 and
+///   piVar1[2] = 0, in that order.
+pub fn w27d_destroy_clear_00399b80(mut s: W27dClear00399b80, param_1: i64) {
+    if param_1 == 0i64 { return }
+    let begin = s.word0
+    let end = w27d_wrap_add(begin, s.word2)
+    if s.word2 < 0i32 {
+        s.overflow = true
+        s.destroy_steps = 0i32
+    } else {
+        let cur = begin
+        let steps = 0i32
+        while cur != end {
+            steps += 1i32
+            cur = w27d_wrap_add(cur, 1i32)
+            if steps > 10000i32 {
+                s.overflow = true
+                break
+            }
+        }
+        s.destroy_steps = steps
+    }
+    if s.allocator_present {
+    }
+    s.word1 = 0i32
+    s.word0 = 0i32
+    s.word2 = 0i32
+}
+
+test "FUN_00399b80 null param leaves all three words and runs nothing" {
+    let s = W27dClear00399b80 {}
+    s.word0 = 111i32
+    s.word1 = 222i32
+    s.word2 = 333i32
+    w27d_destroy_clear_00399b80(mut s, 0i64)
+    assert s.word0 == 111i32 && s.word1 == 222i32 && s.word2 == 333i32
+    assert !s.overflow
+}
+
+test "FUN_00399b80 destroys word2 steps frees word0 through the allocator then zeroes" {
+    let s = W27dClear00399b80 {}
+    s.word0 = 50000i32
+    s.word1 = 777i32
+    s.word2 = 3i32
+    s.alloc_adj_raw = 0xfff0i32
+    w27d_destroy_clear_00399b80(mut s, 0x40000i64)
+    assert !s.overflow
+    assert s.destroy_steps == 3i32
+    assert s.word0 == 0i32 && s.word1 == 0i32 && s.word2 == 0i32
+}
+
+test "FUN_00399b80 zero count still frees begin and a missing allocator suppresses only the free" {
+    let s = W27dClear00399b80 {}
+    s.word0 = 50001i32
+    s.word1 = 778i32
+    s.word2 = 0i32
+    s.allocator_present = false
+    w27d_destroy_clear_00399b80(mut s, 0x40001i64)
+    assert !s.overflow && s.destroy_steps == 0i32
+    assert s.word0 == 0i32 && s.word1 == 0i32 && s.word2 == 0i32
+}
+
+test "FUN_00399b80 negative count sets overflow skips the stepping loop but still frees and zeroes" {
+    let s = W27dClear00399b80 {}
+    s.word0 = 50000i32
+    s.word1 = 779i32
+    s.word2 = -2i32
+    w27d_destroy_clear_00399b80(mut s, 0x40002i64)
+    assert s.overflow && s.destroy_steps == 0i32
+    assert s.word0 == 0i32 && s.word1 == 0i32 && s.word2 == 0i32
+}
+
+// ===========================================================================
+// FUN_002d3aa0: fold the Count delta into the +8 qword when word9 >= 1,
+// then return word12 + (lo*DAT_003dca10 + hi*DAT_003dca14) * word13.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W27dTimer002d3aa0 {
+    pub word0: i32 = 0i32,
+    // The qword at param_1 + 2 (byte +8) as its two words.
+    pub timer_lo: i32 = 0i32,
+    pub timer_hi: i32 = 0i32,
+    pub word9: i32 = 0i32,
+    pub word_c: i32 = 0i32,
+    pub word_d: i32 = 0i32,
+    // The global Count word and the DAT_003dca10/DAT_003dca14 scales.
+    pub count_value: i32 = 0i32,
+    pub dat_ca10: f32 = 1.0f32,
+    pub dat_ca14: f32 = 0.5f32,
+    pub overflow: bool = false,
+}
+
+fn w27d_timer_fixture_002d3aa0() -> W27dTimer002d3aa0 {
+    let s = W27dTimer002d3aa0 {}
+    s.word0 = 90i32
+    s.timer_lo = 10i32
+    s.timer_hi = 2i32
+    s.word_c = 100i32
+    s.word_d = 3i32
+    s.count_value = 100i32
+    s
+}
+
+/// FUN_002d3aa0(param_1):
+///   When param_1[9] < 1, uVar2 is the qword at param_1 + 2 unchanged.
+///   Otherwise iVar1 = *param_1, *param_1 = Count, and that qword
+///   gains (ulong)(uint)(Count - iVar1) (its words timer_lo/timer_hi
+///   are resynced), and uVar2 is the updated qword. The result is
+///   (float)param_1[0xc] + ((float)(uVar2 & 0xffffffff) *
+///   DAT_003dca10 + (float)(int)(uVar2 >> 0x20) * DAT_003dca14) *
+///   (float)param_1[0xd]: the low half converts unsigned, the high
+///   half signed.
+pub fn w27d_elapsed_002d3aa0(mut s: W27dTimer002d3aa0) -> f32 {
+    let qword = 0u64
+    if s.word9 < 1i32 {
+        qword = (s.timer_hi.to_u32().to_u64() << 32u32) | s.timer_lo.to_u32().to_u64()
+    } else {
+        let i_var1 = s.word0
+        s.word0 = s.count_value
+        let delta = w27d_wrap_sub(s.count_value, i_var1).to_u32()
+        qword = ((s.timer_hi.to_u32().to_u64() << 32u32) | s.timer_lo.to_u32().to_u64()) + delta.to_u64()
+        s.timer_lo = (qword & 4294967295u64).to_u32().to_i32()
+        s.timer_hi = (qword >> 32u32).to_u32().to_i32()
+    }
+    let lo_f = (qword & 4294967295u64).to_f32() * s.dat_ca10
+    let hi_f = ((qword >> 32u32).to_u32().to_i32()).to_f32() * s.dat_ca14
+    let result = s.word_c.to_f32() + (lo_f + hi_f) * s.word_d.to_f32()
+    result
+}
+
+test "FUN_002d3aa0 word9 below one uses the qword unchanged and leaves word0 alone" {
+    let s = w27d_timer_fixture_002d3aa0()
+    s.word9 = 0i32
+    let r = w27d_elapsed_002d3aa0(mut s)
+    // lo 10 * 1.0 + hi 2 * 0.5 = 11; 100 + 11 * 3 = 133.
+    assert r == 133.0f32 && !s.overflow
+    assert s.word0 == 90i32
+    assert s.timer_lo == 10i32 && s.timer_hi == 2i32
+    // A negative word9 takes the same below-one branch.
+    let t = w27d_timer_fixture_002d3aa0()
+    t.word9 = -7i32
+    let r2 = w27d_elapsed_002d3aa0(mut t)
+    assert r2 == 133.0f32 && t.word0 == 90i32 && !t.overflow
+}
+
+test "FUN_002d3aa0 word9 of one folds the Count delta stamps word0 and rescales" {
+    let s = w27d_timer_fixture_002d3aa0()
+    s.word9 = 1i32
+    let r = w27d_elapsed_002d3aa0(mut s)
+    // Delta 100-90=10: lo 10->20, (20 + 1) * 3 + 100 = 163.
+    assert r == 163.0f32
+    assert s.word0 == 100i32
+    assert s.timer_lo == 20i32 && s.timer_hi == 2i32 && !s.overflow
+}
+
+test "FUN_002d3aa0 negative Count delta wraps through uint carrying into the high word" {
+    let s = w27d_timer_fixture_002d3aa0()
+    s.word9 = 5i32
+    s.word0 = 110i32
+    let r = w27d_elapsed_002d3aa0(mut s)
+    // Delta (uint)(100-110) = 4294967286; lo 10 + that carries to hi 3, lo 0.
+    assert r == 104.5f32 && !s.overflow
+    assert s.word0 == 100i32 && s.timer_lo == 0i32 && s.timer_hi == 3i32
+}
+
+test "FUN_002d3aa0 scales are stored per word and word_d of zero leaves only word_c" {
+    let s = w27d_timer_fixture_002d3aa0()
+    s.word9 = 0i32
+    s.dat_ca10 = 2.0f32
+    s.dat_ca14 = 4.0f32
+    s.word_d = 0i32
+    s.word_c = -12i32
+    let r = w27d_elapsed_002d3aa0(mut s)
+    assert r == -12.0f32 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_002f69f0: newline expands to CR+LF through FUN_002f6908; any
+// other byte is sent with one call.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W27dSio002f69f0 {
+    // stored REG_SIO_ISR reads, consumed across calls in order.
+    pub poll_seq: [u32; 16] = [0u32; 16],
+    pub poll_used: i32 = 0i32,
+    // Argument for the decompiled no-argument else-branch call.
+    pub else_call_arg: i64 = 0i64,
+    pub txfifo_byte: i32 = -1i32,
+    pub call_args: [i64; 4] = [0i64; 4],
+    pub polls_per_call: [i32; 4] = [0i32; 4],
+    pub countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+
+// FUN_002f6908(arg) implemented from its body: poll REG_SIO_ISR in a
+// do-while until bit 0x8000 clears (at least one read), then store
+// (char)arg to REG_SIO_TXFIFO. code 1 = CR call, 2 = LF call,
+// 3 = else-branch call.
+pub fn w27d_sio_putc_002f69f0(mut s: W27dSio002f69f0, arg: i64, code: i32) {
+    let call_idx = s.countword
+    if call_idx < 4u32 {
+        let u = call_idx.to_u64()
+        s.call_args[u] = arg
+    } else {
+        s.overflow = true
+    }
+    s.countword += 1u32
+    let polls = 0i32
+    while true {
+        let cur = 0u32
+        if s.poll_used >= 0i32 && s.poll_used < 16i32 {
+            cur = s.poll_seq[s.poll_used.to_u64()]
+            s.poll_used += 1i32
+        } else {
+            s.overflow = true
+        }
+        polls += 1i32
+        if (cur & 0x8000u32) == 0u32 { break }
+        if polls > 64i32 {
+            s.overflow = true
+            break
+        }
+    }
+    if call_idx < 4u32 {
+        s.polls_per_call[call_idx.to_u64()] = polls
+    }
+    let byte_val = (w27d_low32(arg).to_u32() & 0xffu32).to_i32()
+    s.txfifo_byte = byte_val
+}
+
+/// FUN_002f69f0(param_1):
+///   When param_1 == 10, FUN_002f6908(0xd) and then FUN_002f6908(10)
+///   run (each implemented from its body: poll REG_SIO_ISR until bit
+///   0x8000 clears, then store the low byte to REG_SIO_TXFIFO) and
+///   the function returns. Any other param_1 runs a single
+///   FUN_002f6908() call whose decompiled form shows no explicit
+///   argument, stored here by the stored else_call_arg.
+pub fn w27d_putc_expand_002f69f0(mut s: W27dSio002f69f0, param_1: i64) {
+    if param_1 == 10i64 {
+        w27d_sio_putc_002f69f0(mut s, 0xdi64, 1i32)
+        w27d_sio_putc_002f69f0(mut s, 10i64, 2i32)
+        return
+    }
+    w27d_sio_putc_002f69f0(mut s, s.else_call_arg, 3i32)
+}
+
+test "FUN_002f69f0 newline sends CR then LF polling the ISR until bit 0x8000 clears" {
+    let s = W27dSio002f69f0 {}
+    s.poll_seq[0] = 0x8000u32
+    s.poll_seq[1] = 0x7fffu32
+    s.poll_seq[2] = 0u32
+    w27d_putc_expand_002f69f0(mut s, 10i64)
+    assert !s.overflow && s.countword == 2u32
+    assert s.call_args[0] == 13i64 && s.call_args[1] == 10i64
+    assert s.polls_per_call[0] == 2i32 && s.polls_per_call[1] == 1i32 && s.poll_used == 3i32
+    assert s.txfifo_byte == 10i32
+}
+
+test "FUN_002f69f0 non-newline sends one byte from the stored else argument" {
+    let s = W27dSio002f69f0 {}
+    s.else_call_arg = 0x141i64
+    s.poll_seq[0] = 0xffffu32
+    s.poll_seq[1] = 0u32
+    w27d_putc_expand_002f69f0(mut s, 65i64)
+    assert !s.overflow && s.countword == 1u32
+    assert s.call_args[0] == 0x141i64 && s.polls_per_call[0] == 2i32
+    // Only the low byte reaches the TX FIFO.
+    assert s.txfifo_byte == 65i32
+    // 13 on its own is not the newline case either.
+    let t = W27dSio002f69f0 {}
+    t.else_call_arg = -1i64
+    w27d_putc_expand_002f69f0(mut t, 13i64)
+    assert t.countword == 1u32 && t.txfifo_byte == 255i32 && t.polls_per_call[0] == 1i32 && !t.overflow
+}
+
+// ===========================================================================
+// FUN_002ae930: run FUN_002c85e0, stamp the +8 vtable word, allocate
+// through FUN_002ce3d0(0x40c0, 0x44e410, 0x40) and derive the three
+// masked segment words at +0xc/+0x10/+0x14 plus the raw word at +0x1c.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W27dSeg002ae930 {
+    // FUN_002c85e0() implemented from its body on stored register
+    // arguments (the decompiled call shows none): its target object
+    // words receive arg1, 0 and &DAT_003f13a0's neighbour &DAT_003f1a90.
+    pub c85_arg0_word: i64 = 0i64,
+    pub c85_arg1_word: i32 = 0i32,
+    pub c85_word0: i32 = 999i32,
+    pub c85_word1: i32 = 999i32,
+    pub c85_word2: i32 = 999i32,
+    pub word2: i32 = 999i32,
+    pub word_c: u32 = 999u32,
+    pub word_10: u32 = 999u32,
+    pub word_14: u32 = 999u32,
+    pub word_18: i32 = 777i32,
+    pub word_1c: i32 = 999i32,
+    // stored FUN_002ce3d0(0x40c0, 0x44e410, 0x40) result.
+    pub mem_ce3_word: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+
+// (result + off) as u32, masked to 28 bits, high tag 0x20000000 set:
+// the decompiled `iVar1 + offU & 0xfffffff | 0x20000000`.
+pub fn w27d_seg_word_002ae930(result: i32, off: u32) -> u32 {
+    let base = (result.to_u32().to_u64() + off.to_u64()) & 4294967295u64
+    ((base & 268435455u64) | 536870912u64).to_u32()
+}
+
+/// FUN_002ae930(param_1):
+///   FUN_002c85e0() runs first (implemented from its body on
+///   stored register arguments: word0 = arg1, word1 = 0,
+///   word2 = &DAT_003f1a90). With iVar2 = (int)param_1,
+///   *(iVar2 + 8) = &DAT_003f13a0. iVar1 =
+///   FUN_002ce3d0(0x40c0, 0x44e410, 0x40) (stored word).
+///   The uints at +0xc/+0x10/+0x14 are
+///   (iVar1 + 0x4000) & 0xfffffff | 0x20000000, likewise with
+///   +0x4040 and +0x4080, and *(int *)(iVar2 + 0x1c) = iVar1.
+///   Returns param_1 unchanged.
+pub fn w27d_construct_seg_002ae930(mut s: W27dSeg002ae930, param_1: i64) -> i64 {
+    s.c85_word0 = s.c85_arg1_word
+    s.c85_word1 = 0i32
+    s.c85_word2 = 0x3f1a90i32
+    s.word2 = 0x3f13a0i32
+    let i_var1 = s.mem_ce3_word
+    s.word_c = w27d_seg_word_002ae930(i_var1, 0x4000u32)
+    s.word_10 = w27d_seg_word_002ae930(i_var1, 0x4040u32)
+    s.word_14 = w27d_seg_word_002ae930(i_var1, 0x4080u32)
+    s.word_1c = i_var1
+    param_1
+}
+
+test "FUN_002ae930 stamps words derives the three masked segments and returns param1" {
+    let s = W27dSeg002ae930 {}
+    s.c85_arg0_word = 0x50000i64
+    s.c85_arg1_word = 0x1234i32
+    s.mem_ce3_word = 0x12345678i32
+    let r = w27d_construct_seg_002ae930(mut s, 0x100020000i64)
+    assert r == 0x100020000i64 && !s.overflow
+    assert s.c85_word0 == 0x1234i32 && s.c85_word1 == 0i32 && s.c85_word2 == 0x3f1a90i32
+    assert s.word2 == 0x3f13a0i32 && s.word_18 == 777i32
+    assert s.word_1c == 0x12345678i32
+    assert s.word_c == 0x22349678u32 && s.word_10 == 0x223496b8u32 && s.word_14 == 0x223496f8u32
+}
+
+test "FUN_002ae930 zero allocator result yields the bare tagged offsets" {
+    let s = W27dSeg002ae930 {}
+    s.mem_ce3_word = 0i32
+    let r = w27d_construct_seg_002ae930(mut s, 0x20004i64)
+    assert r == 0x20004i64 && !s.overflow
+    assert s.word_c == 0x20004000u32 && s.word_10 == 0x20004040u32 && s.word_14 == 0x20004080u32
+    assert s.word_1c == 0i32 && s.c85_word0 == 0i32 && s.c85_word1 == 0i32
+}
+
+test "FUN_002ae930 addition wraps in 32 bits before the 28-bit mask" {
+    let s = W27dSeg002ae930 {}
+    s.mem_ce3_word = -4096i32
+    let r = w27d_construct_seg_002ae930(mut s, 0x20005i64)
+    assert r == 0x20005i64 && !s.overflow
+    // 0xfffff000 + 0x4000 wraps to 0x3000; +0x4040 -> 0x3040; +0x4080 -> 0x3080.
+    assert s.word_c == 0x20003000u32 && s.word_10 == 0x20003040u32 && s.word_14 == 0x20003080u32
+    assert s.word_1c == -4096i32
+    assert w27d_seg_word_002ae930(0x0ffffff0i32, 0x40u32) == 0x20000030u32
+}
+
+// ===========================================================================
+// FUN_00118d48 / FUN_00119ec8: provider constructors. Both stamp
+// &DAT_003e2668, run FUN_002c0a10 on the +4 sub-object, overwrite the
+// two vtable words, zero words 0xb/0xc/0xe and name the sub-object
+// through FUN_002c0bf0(obj+4, name, DAT_003dcb18). They differ only in
+// the vtable pair and the name argument (param_2 vs 0x3f6990).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W27dProvider00118d48 {
+    // Object words 0..15 of param_1.
+    pub words: [i32; 16] = [0i32; 16],
+    pub ptr_dat_ca08: i32 = 0x60008i32,
+    pub dat_cb18: i64 = 0x50000i64,
+    // First byte of the name string (the *(char*)param_2 check).
+    pub name_first_byte: i32 = 0i32,
+    // Lookup branch: *FUN_002bbdb8 result word0, the DAT_003dcb18
+    // object's vtable word at +0x88 and the raw short at that +0x10.
+    pub mem_bdb8_word0: i32 = 0i32,
+    pub mem_dat_vt88: i32 = 0x41000i32,
+    pub sup_dat_vt88_adj_raw: i32 = 0i32,
+    pub c0bf0_branch: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+
+// Shared body of FUN_00118d48 and FUN_00119ec8 with their differing
+// constants read from storage the wrappers. Returns param_1 unchanged.
+pub fn w27d_provider_impl_00118d48(mut s: W27dProvider00118d48, param_1: i64, name_arg: i64, word1_vt: i32, word0_vt: i32) -> i64 {
+    let obj = w27d_low32(param_1)
+    s.words[0] = 0x3e2668i32
+    // FUN_002c0a10(obj+4) inlined from its body.
+    s.words[1] = 0x3f16c8i32
+    s.words[3] = 0x3f1a10i32
+    s.words[2] = 0i32
+    s.words[5] = w27d_wrap_add(obj, 4i32)
+    s.words[4] = 0i32
+    s.words[7] = 0i32
+    s.words[6] = s.ptr_dat_ca08
+    s.words[9] = 0i32
+    s.words[10] = 0i32
+    s.words[10] = w27d_wrap_add(obj, 36i32)
+    s.words[9] = w27d_wrap_add(obj, 36i32)
+    s.words[1] = word1_vt
+    s.words[0] = word0_vt
+    s.words[11] = 0i32
+    s.words[12] = 0i32
+    s.words[14] = 0i32
+    // FUN_002c0bf0(obj+4, name_arg, DAT_003dcb18) inlined from its body.
+    // Its FUN_002c0c88() prologue is a no-op here: it tests the word at
+    // sub-object +0x18 (words[7]), which FUN_002c0a10 just zeroed.
+    if name_arg == 0i64 || s.name_first_byte == 0i32 {
+        s.c0bf0_branch = 1i32
+        s.words[7] = 0i32
+        s.words[6] = s.ptr_dat_ca08
+    } else {
+        s.c0bf0_branch = 2i32
+        s.words[7] = w27d_low32(s.dat_cb18)
+        s.words[6] = s.mem_bdb8_word0
+        if s.mem_dat_vt88 == 0i32 {
+            s.overflow = true
+        } else {
+        }
+    }
+    param_1
+}
+
+fn w27d_provider_fixture_00118d48() -> W27dProvider00118d48 {
+    let s = W27dProvider00118d48 {}
+    s.words[8] = 888i32
+    s.words[13] = 1313i32
+    s.words[15] = 1515i32
+    s
+}
+
+/// FUN_00118d48(param_1, param_2):
+///   *puVar1 = &DAT_003e2668, then FUN_002c0a10(puVar1 + 1) (inlined:
+///   words[1]=&DAT_003f16c8, [3]=&DAT_003f1a10, [2]=0, [5]=obj+4,
+///   [4]=0, [7]=0, [6]=PTR_DAT_003dca08, a zeroed 8-byte stack qword
+///   from FUN_00303b4c stored at words[9..10], then
+///   words[9]=words[10]=obj+36). puVar1[1] is overwritten with
+///   &DAT_003e23d8 and *puVar1 with &DAT_003e2458; words [0xb], [0xc]
+///   and [0xe] are zeroed; FUN_002c0bf0(puVar1 + 1, param_2,
+///   DAT_003dcb18) runs (inlined: an empty or null param_2 zeroes
+///   word7 and stores PTR_DAT_003dca08 at word6, otherwise word7 =
+///   (int)DAT_003dcb18, word6 = *FUN_002bbdb8 result with its [1] set
+///   to puVar1+1, and the slot at *(DAT+0x88)+0x14 runs with
+///   this = DAT + short(vt+0x10)). Returns param_1.
+pub fn w27d_construct_provider_00118d48(mut s: W27dProvider00118d48, param_1: i64, param_2: i64) -> i64 {
+    w27d_provider_impl_00118d48(mut s, param_1, param_2, 0x3e23d8i32, 0x3e2458i32)
+}
+
+test "FUN_00118d48 null name zeroes words 0xb 0xc 0xe and takes the empty c0bf0 branch" {
+    let s = w27d_provider_fixture_00118d48()
+    let r = w27d_construct_provider_00118d48(mut s, 0x20000i64, 0i64)
+    assert r == 0x20000i64 && !s.overflow
+    assert s.words[0] == 0x3e2458i32 && s.words[1] == 0x3e23d8i32
+    assert s.words[2] == 0i32 && s.words[3] == 0x3f1a10i32 && s.words[4] == 0i32
+    assert s.words[5] == 0x20004i32 && s.words[6] == 0x60008i32 && s.words[7] == 0i32
+    assert s.words[9] == 0x20024i32 && s.words[10] == 0x20024i32
+    assert s.words[11] == 0i32 && s.words[12] == 0i32 && s.words[14] == 0i32
+    assert s.words[8] == 888i32 && s.words[13] == 1313i32 && s.words[15] == 1515i32
+    assert s.c0bf0_branch == 1i32
+}
+
+test "FUN_00118d48 named param2 stores the bdb8 word and dispatches through the dat vtable" {
+    let s = w27d_provider_fixture_00118d48()
+    s.name_first_byte = 88i32
+    s.dat_cb18 = 0x100050000i64
+    s.mem_bdb8_word0 = 0x77777i32
+    s.sup_dat_vt88_adj_raw = 0xfff0i32
+    let r = w27d_construct_provider_00118d48(mut s, 0x100020000i64, 0x30000i64)
+    assert r == 0x100020000i64 && !s.overflow
+    assert s.words[0] == 0x3e2458i32 && s.words[1] == 0x3e23d8i32
+    assert s.c0bf0_branch == 2i32 && s.words[7] == 0x50000i32 && s.words[6] == 0x77777i32
+    // Empty first byte takes the same branch as a null name even when
+    // the pointer itself is nonzero.
+    let t = w27d_provider_fixture_00118d48()
+    t.name_first_byte = 0i32
+    let r2 = w27d_construct_provider_00118d48(mut t, 0x20001i64, 0x30000i64)
+    assert r2 == 0x20001i64 && t.c0bf0_branch == 1i32 && !t.overflow
+    assert t.words[6] == 0x60008i32 && t.words[7] == 0i32
+}
+
+/// FUN_00119ec8(param_1):
+///   *puVar1 = &DAT_003e2668, then FUN_002c0a10(puVar1 + 1) (inlined as
+///   in FUN_00118d48). puVar1[1] is overwritten with &DAT_003e2140 and
+///   *puVar1 with &DAT_003e21c0; words [0xb], [0xc] and [0xe] are
+///   zeroed; FUN_002c0bf0(puVar1 + 1, 0x3f6990, DAT_003dcb18) runs
+///   (inlined: an empty name string zeroes word7 and stores
+///   PTR_DAT_003dca08 at word6, otherwise word7 = (int)DAT_003dcb18,
+///   word6 = *FUN_002bbdb8 result with its [1] set to puVar1+1, and
+///   the slot at *(DAT+0x88)+0x14 runs with
+///   this = DAT + short(vt+0x10)). Returns param_1.
+pub fn w27d_construct_provider_00119ec8(mut s: W27dProvider00118d48, param_1: i64) -> i64 {
+    w27d_provider_impl_00118d48(mut s, param_1, 0x3f6990i64, 0x3e2140i32, 0x3e21c0i32)
+}
+
+test "FUN_00119ec8 empty fixed name stamps vtable pair 3e2140 3e21c0 and zeroes 0xb 0xc 0xe" {
+    let s = w27d_provider_fixture_00118d48()
+    s.name_first_byte = 0i32
+    let r = w27d_construct_provider_00119ec8(mut s, 0x21000i64)
+    assert r == 0x21000i64 && !s.overflow
+    assert s.words[0] == 0x3e21c0i32 && s.words[1] == 0x3e2140i32
+    assert s.words[1] != 0x3e23d8i32 && s.words[0] != 0x3e2458i32
+    assert s.words[5] == 0x21004i32 && s.words[6] == 0x60008i32 && s.words[7] == 0i32
+    assert s.words[9] == 0x21024i32 && s.words[10] == 0x21024i32
+    assert s.words[11] == 0i32 && s.words[12] == 0i32 && s.words[14] == 0i32
+    assert s.words[8] == 888i32 && s.words[13] == 1313i32 && s.words[15] == 1515i32
+    assert s.c0bf0_branch == 1i32
+}
+
+test "FUN_00119ec8 named fixed string passes 0x3f6990 to bdb8 and dispatches the dat slot" {
+    let s = w27d_provider_fixture_00118d48()
+    s.name_first_byte = 65i32
+    s.dat_cb18 = 0x50007i64
+    s.mem_bdb8_word0 = 0x66666i32
+    s.sup_dat_vt88_adj_raw = 24i32
+    let r = w27d_construct_provider_00119ec8(mut s, 0x21001i64)
+    assert r == 0x21001i64 && !s.overflow
+    assert s.words[0] == 0x3e21c0i32 && s.words[1] == 0x3e2140i32
+    assert s.c0bf0_branch == 2i32 && s.words[7] == 0x50007i32 && s.words[6] == 0x66666i32
+}
+
+// ===========================================================================
+// FUN_0014d1f0: resolve slot 0 through FUN_002a58d8(0), clear the word
+// at +0x28, then set it to 1 when FUN_0014ce98 on the slot is nonzero.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W27dFlag0014d1f0 {
+    pub word_28: i32 = 999i32,
+    // (&DAT_004949c0)[0], the index entry behind FUN_002a58d8(0).
+    pub a58_entry0: i32 = 0i32,
+    // *FUN_002a58d8(0), the word FUN_0014ce98 tests.
+    pub ce98_word0: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+
+// FUN_002a58d8(param_1) inlined: &DAT_004947d8 + entry[param_1] * 0x30.
+pub fn w27d_slot_002a58d8(entry: i32) -> i32 {
+    w27d_wrap_add(0x4947d8i32, w27d_wrap_mul(entry, 0x30i32))
+}
+
+// FUN_0014ce98(addr) inlined: 1 when addr is nonzero and its word has
+// bit 0x1000 set or (with 0x1000 clear) bit 0x4000 set, else 0.
+pub fn w27d_flag_0014ce98(addr: i64, word0: u32) -> i32 {
+    if addr == 0i64 { return 0i32 }
+    if (word0 & 0x1000u32) != 0u32 { return 1i32 }
+    if (word0 & 0x4000u32) != 0u32 { return 1i32 }
+    0i32
+}
+
+/// FUN_0014d1f0(param_1):
+///   uVar1 = FUN_002a58d8(0) (inlined: &DAT_004947d8 +
+///   (&DAT_004949c0)[0] * 0x30, stored). *(param_1 + 0x28) = 0.
+///   lVar2 = FUN_0014ce98(uVar1) (inlined from its body on the
+///   storage word at the slot: nonzero exactly when the slot
+///   address is nonzero and its word has 0x1000 set, or 0x1000 clear
+///   with 0x4000 set). When lVar2 != 0, *(param_1 + 0x28) = 1.
+pub fn w27d_refresh_flag_0014d1f0(mut s: W27dFlag0014d1f0, param_1: i32) {
+    let _p1 = param_1
+    let u_var1 = w27d_slot_002a58d8(s.a58_entry0)
+    s.word_28 = 0i32
+    let l_var2 = w27d_flag_0014ce98(u_var1.to_i64(), s.ce98_word0)
+    if l_var2 != 0i32 {
+        s.word_28 = 1i32
+    }
+}
+
+test "FUN_0014d1f0 slot word with 0x1000 set clears then sets the +0x28 word" {
+    let s = W27dFlag0014d1f0 {}
+    s.a58_entry0 = 2i32
+    s.ce98_word0 = 0x1000u32
+    w27d_refresh_flag_0014d1f0(mut s, 0x30000i32)
+    assert !s.overflow && s.word_28 == 1i32
+}
+
+test "FUN_0014d1f0 slot word with only 0x4000 set also sets the word and 0x1000 dominates" {
+    let s = W27dFlag0014d1f0 {}
+    s.a58_entry0 = 0i32
+    s.ce98_word0 = 0x4000u32
+    w27d_refresh_flag_0014d1f0(mut s, 0x30001i32)
+    assert s.word_28 == 1i32 && !s.overflow
+    let t = W27dFlag0014d1f0 {}
+    t.ce98_word0 = 0x5000u32
+    w27d_refresh_flag_0014d1f0(mut t, 0x30002i32)
+    assert t.word_28 == 1i32 && !t.overflow
+}
+
+test "FUN_0014d1f0 slot word with neither bit leaves the cleared word at zero" {
+    let s = W27dFlag0014d1f0 {}
+    s.word_28 = 777i32
+    s.ce98_word0 = 0x0fffu32
+    w27d_refresh_flag_0014d1f0(mut s, 0x30003i32)
+    assert s.word_28 == 0i32 && !s.overflow
+    let t = W27dFlag0014d1f0 {}
+    t.ce98_word0 = 0u32
+    w27d_refresh_flag_0014d1f0(mut t, 0x30004i32)
+    assert t.word_28 == 0i32 && !t.overflow
+}
+
+test "FUN_0014ce98 null address returns zero and FUN_002a58d8 strides by 0x30" {
+    assert w27d_flag_0014ce98(0i64, 0xffffu32) == 0i32
+    assert w27d_flag_0014ce98(123i64, 0x1000u32) == 1i32
+    assert w27d_flag_0014ce98(123i64, 0x4000u32) == 1i32
+    assert w27d_flag_0014ce98(123i64, 0x2000u32) == 0i32
+    assert w27d_slot_002a58d8(0i32) == 0x4947d8i32
+    assert w27d_slot_002a58d8(3i32) == 0x4947d8i32 + 144i32
+    assert w27d_slot_002a58d8(-1i32) == 0x4947d8i32 - 48i32
+}

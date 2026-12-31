@@ -1,0 +1,8 @@
+/// Guitar Hero II (PS2) reconstruction port in Blood.
+/// Browser/static library core: exports gh_size, gh_init, gh_load_ui, gh_tick, gh_audio_ready.
+Package {
+    name: "gh2"
+    ffi: Ffi {
+        symbols: ["gh_*"]
+    }
+}

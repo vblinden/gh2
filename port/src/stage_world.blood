@@ -1,0 +1,1615 @@
+namespace gh.stage_world
+
+// The live stage in one world: venue, band and crowd share one camera and
+// one depth buffer, all in the original's own coordinates (gh stage_meta,
+// built by tools/build_stage.py from the disc).
+//
+//   director  - worldbase.dtb's camera script: shots change on downbeats,
+//               excitement sets their length, and the shot properties
+//               (facing, distance, solo, star power) gate what may follow
+//   camera    - CamShot evaluation translated from FUN_00266570 /
+//               FUN_00266fd8 / FUN_00262f08: aim at the live bone, slide
+//               the eye by the screen offset, add spring-smoothed shake
+//   crowd     - WorldCrowd: billboards rendered from the 3D figures, plus
+//               the members a shot lists as full 3D
+//
+// Math here is in milo space (x right, y up-stage, z up); view_proj
+// converts to r3d at the end.
+
+pub const NO_SHOT: u32 = 0xffffffffu32
+const NO_CLIP: u32 = 0xffffffffu32
+const FRAME_STRIDE: u64 = 19u64
+/// Size of one crowd picture slot. A far model fills its top-left quarter
+/// (half size each way); a model standing near the camera fills all of it.
+pub const IMP_W: u64 = 216u64
+pub const IMP_H: u64 = 288u64
+const IMP_PIXELS: u64 = 62208u64
+/// On-screen height (pixels) above which a model's picture is rendered at
+/// full size, and below which it goes back to half size.
+const IMP_HI_ABOVE: f32 = 156.0
+const IMP_LO_BELOW: f32 = 132.0
+/// Enlargement above which a picture is filtered.
+const SMOOTH_ABOVE: f32 = 1.3
+/// World height a crowd impostor covers, from IMP_BASE below the feet.
+const IMP_SPAN: f32 = 118.0
+const IMP_BASE: f32 = 4.0
+const MODEL_COUNT: u64 = 11u64
+
+@repr(C) @derive(Copy)
+pub struct StageState {
+    pub song: u32 = 0xffffffffu32,
+    pub time_ms: u32 = 0u32,
+    pub beat: u32 = 0u32,          // beats passed
+    pub beat_ms: u32 = 0u32,       // start of the current beat
+    pub next_beat_ms: u32 = 0u32,
+    pub event: u32 = 0u32,         // cursor into stage_meta.EVENT_*
+    pub rng: u32 = 0x2f6e2b1u32,
+    pub shot: u32 = 0xffffffffu32,
+    pub shot_at: f32 = 0.0,        // shot_clock when the shot started
+    pub bars_left: i32 = 0i32,
+    pub drums: u8 = 3u8,           // stage_meta event codes, last seen
+    pub bass: u8 = 11u8,
+    pub singer: u8 = 21u8,
+    pub guitar: u8 = 31u8,
+    pub lighters: u8 = 40u8,
+    pub lighting: u8 = 50u8,
+    pub section: u8 = 60u8,
+    pub solo: u8 = 0u8,
+    pub cut: u8 = 1u8,             // the camera cut this frame
+    pub outcome: u8 = 0u8,         // 1 won, 2 lost
+    pub crowd_next: u8 = 0u8,
+    pub crowd_hi: u32 = 0u32,      // bit per crowd model: full-size picture
+    pub outcome_cut: u8 = 0u8,     // the outcome shot is up
+    pub drawn: u8 = 0u8,           // 1 = the stage is already in g.fb, 2 = supplied by the host
+    pub had_star: u8 = 0u8,        // star power was deployable last frame
+    pub message_ms: u32 = 0u32,    // anim_ms when STAR POWER READY! went up, 0 = down
+    pub intro_ms: u32 = 0u32,      // intro played so far, before song time 0
+    pub intro_left: u32 = 0u32,    // intro still to play
+    pub outcome_ms: u32 = 0u32,    // song time when the outcome fell
+    pub fret_at: u32 = 0u32,       // cursor into stage_meta.FRET_MOVES
+    pub fret: f32 = 5.0,           // fret-hand position, 1..20
+    pub aim: [f32; 3] = [0.0f32; 3],       // smoothed target
+    pub shake_goal: [f32; 5] = [0.0f32; 5], // x y z, pitch, roll
+    pub shake_pos: [f32; 5] = [0.0f32; 5],
+    pub shake_vel: [f32; 5] = [0.0f32; 5],
+    pub view_proj: [f32; 16] = [0.0f32; 16],
+    pub lights: gh.lighting.Cue = gh.lighting.Cue {},
+}
+
+@derive(Copy)
+pub struct Pose {
+    pub eye: gh.r3d.Vec3,
+    pub fwd: gh.r3d.Vec3,
+    pub up: gh.r3d.Vec3,
+    pub fov: f32,
+}
+
+// ---- song clock and events ----------------------------------------------
+
+fn beat_delta(song: u32, beat: u32) -> (u32, bool, bool) {
+    let i = stage_meta.BEAT_START[song.to_u64()] + beat
+    if i >= stage_meta.BEAT_START[song.to_u64() + 1u64] { return (500u32, beat % 4u32 == 0u32, false) }
+    let v = stage_meta.BEAT_DELTA[i.to_u64()].to_u32()
+    (v & 32767u32, v >= 32768u32, true)
+}
+
+fn apply_event(mut s: StageState, code: u8) {
+    if code >= 1u8 && code <= 5u8 { s.drums = code }
+    else if code == 10u8 || code == 11u8 { s.bass = code }
+    else if code == 20u8 || code == 21u8 { s.singer = code }
+    else if code == 30u8 || code == 31u8 { s.guitar = code }
+    else if code == 34u8 { s.solo = 1u8 }
+    else if code == 35u8 { s.solo = 0u8 }
+    else if code >= 40u8 && code <= 42u8 { s.lighters = code }
+    else if code >= 50u8 && code <= 57u8 {
+        s.lighting = code
+    }
+    else if code >= gh.lighting.STEP_NEXT && code <= gh.lighting.STEP_FIRST { s.lights.step = code }
+    else if code >= 60u8 && code <= 62u8 { s.section = code }
+}
+
+/// Advance the beat clock and song events to `ms`; returns true when a
+/// downbeat was crossed. Going backwards (restart, practice loop) replays
+/// the song from its start.
+pub fn advance_clock(mut s: StageState, song: u32, ms: u32) -> bool {
+    if s.song != song || ms < s.time_ms || s.outcome != 0u8 {
+        s = StageState { song: song }
+        let (d, _b, _k) = beat_delta(song, 1u32)
+        s.next_beat_ms = d
+        s.event = stage_meta.EVENT_START[song.to_u64()]
+        s.fret_at = stage_meta.FRET_START[song.to_u64()]
+        s.rng = mix(song * 40503u32 + 77u32)
+    }
+    s.time_ms = ms
+    let bar = false
+    while ms >= s.next_beat_ms {
+        s.beat += 1u32
+        let (_d, down, _k) = beat_delta(song, s.beat)
+        if down { bar = true }
+        s.beat_ms = s.next_beat_ms
+        let (nd, _nb, _nk) = beat_delta(song, s.beat + 1u32)
+        s.next_beat_ms += if nd == 0u32 { 1u32 } else { nd }
+    }
+    let end = stage_meta.EVENT_START[song.to_u64() + 1u64]
+    while s.event < end && stage_meta.EVENT_MS[s.event.to_u64()] <= ms {
+        apply_event(mut s, stage_meta.EVENT_CODE[s.event.to_u64()])
+        s.event += 1u32
+    }
+    while s.fret_at < stage_meta.FRET_START[song.to_u64() + 1u64] && (stage_meta.FRET_MOVES[s.fret_at.to_u64()] >> 5u32) <= ms { s.fret_at += 1u32 }
+    if s.fret_at > stage_meta.FRET_START[song.to_u64()] {
+        let goal = (stage_meta.FRET_MOVES[(s.fret_at - 1u32).to_u64()] & 31u32).to_f32()
+        s.fret += (goal - s.fret) * 0.35
+    }
+    bar
+}
+
+/// Time on stage: the intro, then the song. Camera shots run on this.
+fn stage_ms(s: StageState) -> u32 { s.intro_ms + s.time_ms }
+
+/// Start the intro (worldbase.dtb intro_start_msg) and return its length:
+/// the song clock starts at minus the length of the INTRO shot, or at -2 s
+/// (track_extend_sec) for a restart, which uses an INTRO_FAST shot.
+pub fn begin_intro(mut s: StageState, song: u32, venue: u32, fast: bool) -> u32 {
+    s = StageState {}
+    advance_clock(mut s, song, 0u32)
+    // Any of the venue's intro shots, not the same one on every play.
+    let shot = pick_category(mut s, venue, if fast { stage_meta.CAT_INTRO_FAST } else { stage_meta.CAT_INTRO })
+    if shot == NO_SHOT { shot = pick_category(mut s, venue, stage_meta.CAT_INTRO) }
+    if shot == NO_SHOT { return 0u32 }
+    cut_to(mut s, shot)
+    s.bars_left = 6i32
+    let total = if fast { TRACK_EXTEND_MS } else { std.num.max(shot_length_ms(shot), TRACK_EXTEND_MS) }
+    s.intro_left = total
+    s.lighting = LIGHTING_INTRO
+    total
+}
+
+/// Move the intro clock: `left` ms of `total` remain.
+pub fn step_intro(mut s: StageState, total: u32, left: u32) {
+    s.intro_left = left
+    s.intro_ms = if total > left { total - left } else { 0u32 }
+    if left == 0u32 && s.lighting == LIGHTING_INTRO { s.lighting = 50u8 }
+}
+
+/// The note track extends this long before the music starts (game.dtb
+/// track_extend_sec -2).
+pub const TRACK_EXTEND_MS: u32 = 2000u32
+/// Lighting code of the INTRO preset (the song events use 50..57).
+const LIGHTING_INTRO: u8 = 49u8
+
+fn shot_length_ms(shot: u32) -> u32 {
+    // INTRO shots all count frames, not beats.
+    let total = 0.0f32
+    for f in stage_meta.FRAME_START[shot.to_u64()].to_u32()..stage_meta.FRAME_START[shot.to_u64() + 1u64].to_u32() {
+        total += frame_val(f, 0u64) + frame_val(f, 1u64)
+    }
+    (total / 0.03).to_u32()
+}
+
+/// Beats added so that the position stays positive in the intro; a whole
+/// number of every clip's loops.
+const INTRO_BEATS: f32 = 64.0
+
+/// Song position in beats, running through the intro as well.
+pub fn beat_position(s: StageState) -> f32 {
+    if s.intro_left > 0u32 {
+        return std.f32.max(INTRO_BEATS - s.intro_left.to_f32() / std.f32.max((s.next_beat_ms - s.beat_ms).to_f32(), 1.0), 0.0)
+    }
+    let span = s.next_beat_ms - s.beat_ms
+    let into = if s.time_ms > s.beat_ms { s.time_ms - s.beat_ms } else { 0u32 }
+    INTRO_BEATS + s.beat.to_f32() + into.to_f32() / std.f32.max(span.to_f32(), 1.0)
+}
+
+/// True when a solo starts within the next bar (one_bar_to message).
+fn solo_soon(s: StageState) -> bool {
+    if s.solo == 1u8 { return true }
+    let i = s.event
+    let end = stage_meta.EVENT_START[s.song.to_u64() + 1u64]
+    let horizon = s.time_ms + (s.next_beat_ms - s.beat_ms) * 4u32
+    while i < end && stage_meta.EVENT_MS[i.to_u64()] <= horizon {
+        if stage_meta.EVENT_CODE[i.to_u64()] == 34u8 { return true }
+        i += 1u32
+    }
+    false
+}
+
+/// Section bit (gh.lighting) of the bar about to play: the script lights a
+/// section from one bar ahead.
+fn lit_section(s: StageState) -> u32 {
+    if s.outcome == 1u8 { return gh.lighting.WIN }
+    if s.outcome == 2u8 { return gh.lighting.LOSE }
+    if s.lighting == LIGHTING_INTRO { return gh.lighting.INTRO }
+    let code = s.section
+    let i = s.event
+    let horizon = s.time_ms + (s.next_beat_ms - s.beat_ms) * 4u32
+    while i < stage_meta.EVENT_START[s.song.to_u64() + 1u64] && stage_meta.EVENT_MS[i.to_u64()] <= horizon {
+        let c = stage_meta.EVENT_CODE[i.to_u64()]
+        if c >= 60u8 && c <= 62u8 { code = c }
+        i += 1u32
+    }
+    if code == 61u8 { gh.lighting.CHORUS } else if code == 62u8 { gh.lighting.SOLO } else { gh.lighting.VERSE }
+}
+
+fn step_lights(mut s: StageState, venue: u32, excitement: u32) {
+    let section = lit_section(s)
+    let adjective = if section > gh.lighting.SOLO { gh.lighting.PLAIN } else { s.lighting.to_u32() }
+    let ms = stage_ms(s)
+    let beat_ms = s.next_beat_ms - s.beat_ms
+    gh.lighting.step(mut s.lights, venue, section, adjective, excitement, ms, beat_ms)
+}
+
+fn mix(v: u32) -> u32 {
+    // Park-Miller step: stays inside u64 and never reaches zero.
+    ((v.to_u64() * 48271u64 + 11u64) % 2147483647u64).to_u32()
+}
+
+fn next_rand(mut s: StageState, n: u32) -> u32 {
+    s.rng = mix(s.rng)
+    if n == 0u32 { return 0u32 }
+    (s.rng >> 4u32) % n
+}
+
+fn rand_signed(mut s: StageState) -> f32 {
+    next_rand(mut s, 20001u32).to_f32() / 10000.0 - 1.0
+}
+
+// ---- director ------------------------------------------------------------
+
+@derive(Copy)
+pub struct Mood {
+    pub excitement: u32,  // 0 Boot .. 4 Peak
+    pub star_power: bool,
+    pub solo: bool,
+}
+
+/// Whether shot `i` may follow `prev` (worldbase.dtb pick_regular /
+/// pick_solo). `strict` drops to false when nothing passes the facing and
+/// distance rules.
+pub fn shot_allowed(i: u32, prev: u32, venue: u32, m: Mood, strict: bool) -> bool {
+    let k = i.to_u64()
+    let flags = stage_meta.SHOT_FLAGS[k].to_u32()
+    if (flags & (stage_meta.FLAG_SPECIAL | stage_meta.FLAG_BAD_START)) != 0u32 { return false }
+    if stage_meta.SHOT_CATEGORY[k].to_u32() < stage_meta.CAT_FLR_NEAR_LFT || i == prev { return false }
+    let solo = stage_meta.SHOT_SOLO[k]
+    if m.solo && solo == 2u8 || !m.solo && solo == 1u8 { return false }
+    if m.excitement <= 1u32 && (flags & stage_meta.FLAG_LOW_EXCITEMENT_OK) == 0u32 { return false }
+    if m.star_power && (flags & stage_meta.FLAG_STARPOWER_OK) == 0u32 { return false }
+    if !strict { return true }
+    let facing = stage_meta.SHOT_FACING[k]
+    let distance = stage_meta.SHOT_DISTANCE[k]
+    let pf = if prev == NO_SHOT { stage_meta.INTRO_FACING_DISTANCE[venue.to_u64() * 2u64] } else { stage_meta.SHOT_FACING[prev.to_u64()] }
+    let pd = if prev == NO_SHOT { stage_meta.INTRO_FACING_DISTANCE[venue.to_u64() * 2u64 + 1u64] } else { stage_meta.SHOT_DISTANCE[prev.to_u64()] }
+    if pf != 0u8 && facing == pf { return false }
+    if !m.solo && (pd == 2u8 || pd == 4u8) && distance != 0u8 && distance != 1u8 && distance != 3u8 { return false }
+    true
+}
+
+fn pick_shot(mut s: StageState, venue: u32, m: Mood) -> u32 {
+    let first = stage_meta.SHOT_START[venue.to_u64()].to_u32()
+    let last = stage_meta.SHOT_START[venue.to_u64() + 1u64].to_u32()
+    let relax = 0u32
+    while relax < 3u32 {
+        // Relaxation order: rules, then star power, then solo.
+        let mm = Mood { star_power: m.star_power && relax < 2u32, ..m }
+        let n = 0u32
+        for i in first..last {
+            if shot_allowed(i, s.shot, venue, mm, relax == 0u32) { n += 1u32 }
+        }
+        if n > 0u32 {
+            let want = next_rand(mut s, n)
+            for i in first..last {
+                if shot_allowed(i, s.shot, venue, mm, relax == 0u32) {
+                    if want == 0u32 { return i }
+                    want -= 1u32
+                }
+            }
+        }
+        relax += 1u32
+    }
+    if s.shot != NO_SHOT { s.shot } else { first }
+}
+
+/// A random shot of `category`, or NO_SHOT when the venue has none.
+fn pick_category(mut s: StageState, venue: u32, category: u32) -> u32 {
+    let first = stage_meta.SHOT_START[venue.to_u64()].to_u32()
+    let last = stage_meta.SHOT_START[venue.to_u64() + 1u64].to_u32()
+    let n = 0u32
+    for i in first..last {
+        if stage_meta.SHOT_CATEGORY[i.to_u64()].to_u32() == category { n += 1u32 }
+    }
+    if n == 0u32 { return NO_SHOT }
+    let want = next_rand(mut s, n)
+    for i in first..last {
+        if stage_meta.SHOT_CATEGORY[i.to_u64()].to_u32() == category {
+            if want == 0u32 { return i }
+            want -= 1u32
+        }
+    }
+    NO_SHOT
+}
+
+fn cut_to(mut s: StageState, shot: u32) {
+    s.shot = shot
+    s.shot_at = shot_clock(s, shot)
+    s.cut = 1u8
+}
+
+/// One director step per frame. `bar` = a downbeat was crossed.
+pub fn direct(mut s: StageState, venue: u32, m: Mood, bar: bool) {
+    s.cut = 0u8
+    if s.shot == NO_SHOT {
+        let intro = pick_category(mut s, venue, stage_meta.CAT_INTRO)
+        cut_to(mut s, if intro == NO_SHOT { pick_shot(mut s, venue, m) } else { intro })
+        s.bars_left = 6i32
+        return
+    }
+    if bar { s.bars_left -= 1i32 }
+    // The current shot can stop being allowed mid-way (solo over, star
+    // power on, crowd turned): the script re-checks it every beat.
+    let flags = stage_meta.SHOT_FLAGS[s.shot.to_u64()].to_u32()
+    let special = (flags & stage_meta.FLAG_SPECIAL) != 0u32
+    let stale = !special && bar && !shot_allowed(s.shot, NO_SHOT, venue, m, false)
+    if (bar && s.bars_left <= 0i32) || stale {
+        let e = venue.to_u64() * 10u64 + m.excitement.to_u64() * 2u64
+        let lo = stage_meta.CAMERA_DURATIONS[e].to_u32()
+        let hi = stage_meta.CAMERA_DURATIONS[e + 1u64].to_u32()
+        s.bars_left = (lo + next_rand(mut s, hi - lo + 1u32)).to_i32()
+        cut_to(mut s, pick_shot(mut s, venue, m))
+    }
+}
+
+const WIN_CAMERA_DELAY_MS: u32 = 1750u32
+
+/// The song is over: play its win or lose shot (worldbase.dtb game_won_msg /
+/// game_lost).
+pub fn end_song(mut s: StageState, lost: bool) {
+    s.outcome = if lost { 2u8 } else { 1u8 }
+    s.outcome_cut = 0u8
+    s.outcome_ms = s.time_ms
+    s.drums = 3u8
+    s.bass = 11u8
+    s.singer = 21u8
+    s.guitar = 31u8
+    s.solo = 0u8
+}
+
+/// Director step while the outcome shot is due or up.
+fn direct_outcome(mut s: StageState, venue: u32) {
+    s.cut = 0u8
+    if s.outcome_cut == 1u8 { return }
+    if s.outcome == 1u8 && s.time_ms < s.outcome_ms + WIN_CAMERA_DELAY_MS { return }
+    s.outcome_cut = 1u8
+    let shot = pick_category(mut s, venue, if s.outcome == 1u8 { stage_meta.CAT_WIN } else { stage_meta.CAT_LOSE })
+    if shot != NO_SHOT { cut_to(mut s, shot) }
+}
+
+// ---- camera ----------------------------------------------------------------
+
+fn v3(x: f32, y: f32, z: f32) -> gh.r3d.Vec3 { gh.r3d.vec3(x, y, z) }
+
+fn frame_val(f: u32, k: u64) -> f32 { stage_meta.FRAMES[f.to_u64() * FRAME_STRIDE + k] }
+
+fn frame_vec(f: u32, k: u64) -> gh.r3d.Vec3 {
+    v3(frame_val(f, k), frame_val(f, k + 1u64), frame_val(f, k + 2u64))
+}
+
+/// CamShot blend_ease: an arctangent S-curve, linear at 0 (FUN_002d9318).
+pub fn ease_blend(t: f32, ease: f32) -> f32 {
+    if ease == 0.0 { return t }
+    std.f32.atan(ease * (2.0 * t - 1.0)) / (2.0 * std.f32.atan(ease)) + 0.5
+}
+
+/// Now, in the unit of `shot`'s times: 480 to a beat, or 30 a second.
+fn shot_clock(s: StageState, shot: u32) -> f32 {
+    if (stage_meta.SHOT_FLAGS[shot.to_u64()].to_u32() & stage_meta.FLAG_BEATS) != 0u32 { return beat_position(s) * 480.0 }
+    stage_ms(s).to_f32() * 0.03
+}
+
+/// How far the current shot has run, in its own unit.
+fn shot_time(s: StageState) -> f32 { std.f32.max(shot_clock(s, s.shot) - s.shot_at, 0.0) }
+
+/// Which two key frames are in force `at` (see shot_clock) into the shot, and
+/// the blend. A shot that has run out holds its last frame.
+pub fn shot_segment(shot: u32, at: f32) -> (u32, u32, f32) {
+    let first = stage_meta.FRAME_START[shot.to_u64()].to_u32()
+    let last = stage_meta.FRAME_START[shot.to_u64() + 1u64].to_u32() - 1u32
+    let t = at
+    let total = 0.0f32
+    for f in first..last + 1u32 { total += frame_val(f, 0u64) + frame_val(f, 1u64) }
+    // FUN_002633e0: a shot without any duration stays on its first frame
+    // (many carry an unused default frame behind it).
+    if total <= 0.0 { return (first, first, 0.0) }
+    let f = first
+    while f <= last {
+        let hold = frame_val(f, 0u64)
+        let blend = frame_val(f, 1u64)
+        let next = std.num.min(f + 1u32, last)
+        if t < hold { return (f, f, 0.0) }
+        t -= hold
+        if t < blend { return (f, next, ease_blend(t / blend, frame_val(f, 2u64))) }
+        t -= blend
+        f += 1u32
+    }
+    (last, last, 0.0)
+}
+
+fn same_targets(a: u32, b: u32) -> bool {
+    let a0 = stage_meta.TARGET_START[a.to_u64()].to_u32()
+    let b0 = stage_meta.TARGET_START[b.to_u64()].to_u32()
+    let n = stage_meta.TARGET_START[a.to_u64() + 1u64].to_u32() - a0
+    if n != stage_meta.TARGET_START[b.to_u64() + 1u64].to_u32() - b0 { return false }
+    for i in 0..n {
+        let hit = false
+        for j in 0..n {
+            if stage_meta.TARGETS[(a0 + i).to_u64()] == stage_meta.TARGETS[(b0 + j).to_u64()] { hit = true }
+        }
+        if !hit { return false }
+    }
+    true
+}
+
+fn look_at(p: Pose, target: gh.r3d.Vec3) -> Pose {
+    let fwd = gh.r3d.vec3_normalized(gh.r3d.vec3_sub(target, p.eye))
+    let right = gh.r3d.vec3_normalized(gh.r3d.vec3_cross(fwd, p.up))
+    Pose { fwd: fwd, up: gh.r3d.vec3_cross(right, fwd), ..p }
+}
+
+/// Blend two poses; the axes are re-orthogonalised.
+fn blend_pose(a: Pose, b: Pose, t: f32) -> Pose {
+    let fwd = gh.r3d.vec3_normalized(gh.r3d.vec3_lerp(a.fwd, b.fwd, t))
+    let up0 = gh.r3d.vec3_lerp(a.up, b.up, t)
+    let right = gh.r3d.vec3_normalized(gh.r3d.vec3_cross(fwd, up0))
+    Pose { eye: gh.r3d.vec3_lerp(a.eye, b.eye, t), fwd: fwd, up: gh.r3d.vec3_cross(right, fwd), fov: a.fov + (b.fov - a.fov) * t }
+}
+
+/// Slide the eye so a target `dist` ahead lands at the authored screen
+/// offset (NDC, y up).
+fn offset_eye(p: Pose, ox: f32, oy: f32, dist: f32, aspect: f32) -> Pose {
+    let half = std.f32.tan(p.fov * 0.5) * dist
+    let right = gh.r3d.vec3_cross(p.fwd, p.up)
+    let eye = gh.r3d.vec3_add(p.eye, gh.r3d.vec3_add(gh.r3d.vec3_scale(right, -ox * half * aspect), gh.r3d.vec3_scale(p.up, -oy * half)))
+    Pose { eye: eye, ..p }
+}
+
+// `points` below: live positions of everything a CamShot can aim at:
+// feet, spine1..3, neck, head, frets 20/9/1 for the four band members.
+
+fn code_point(points: [gh.r3d.Vec3; 36], code: u32) -> gh.r3d.Vec3 {
+    points[(((code >> 4u32) - 1u32) * 9u32 + (code & 15u32)).to_u64()]
+}
+
+fn frame_target(f: u32, points: [gh.r3d.Vec3; 36]) -> (gh.r3d.Vec3, bool) {
+    let a = stage_meta.TARGET_START[f.to_u64()].to_u32()
+    let b = stage_meta.TARGET_START[f.to_u64() + 1u64].to_u32()
+    if a >= b { return (v3(0.0, 0.0, 0.0), false) }
+    let sum = v3(0.0, 0.0, 0.0)
+    for i in a..b { sum = gh.r3d.vec3_add(sum, code_point(points, stage_meta.TARGETS[i.to_u64()].to_u32())) }
+    (gh.r3d.vec3_scale(sum, 1.0 / (b - a).to_f32()), true)
+}
+
+fn frame_pose(f: u32, points: [gh.r3d.Vec3; 36]) -> Pose {
+    let eye = frame_vec(f, 4u64)
+    let parent = stage_meta.FRAME_PARENT[f.to_u64()].to_u32()
+    if parent != 0u32 { eye = gh.r3d.vec3_add(eye, code_point(points, parent)) }
+    Pose { eye: eye, fwd: frame_vec(f, 7u64), up: frame_vec(f, 10u64), fov: frame_val(f, 3u64) }
+}
+
+/// The camera `at` into `shot`, without shake (FUN_00266570). `aim` is the
+/// smoothed live target of the current frame.
+pub fn shot_pose(shot: u32, at: f32, points: [gh.r3d.Vec3; 36], aim: gh.r3d.Vec3, aspect: f32) -> Pose {
+    let (f0, f1, t) = shot_segment(shot, at)
+    let p0 = frame_pose(f0, points)
+    let p1 = frame_pose(f1, points)
+    let (t0, has0) = frame_target(f0, points)
+    let (t1, has1) = frame_target(f1, points)
+    if !has0 && !has1 { return blend_pose(p0, p1, t) }
+    if same_targets(f0, f1) {
+        // One target: aim from the blended position, then slide.
+        let base = blend_pose(p0, p1, t)
+        let p = look_at(base, aim)
+        let dist = gh.r3d.vec3_len(gh.r3d.vec3_sub(aim, base.eye))
+        let ox = frame_val(f0, 13u64) + (frame_val(f1, 13u64) - frame_val(f0, 13u64)) * t
+        let oy = frame_val(f0, 14u64) + (frame_val(f1, 14u64) - frame_val(f0, 14u64)) * t
+        return offset_eye(p, ox, oy, dist, aspect)
+    }
+    if has0 {
+        p0 = offset_eye(look_at(p0, t0), frame_val(f0, 13u64), frame_val(f0, 14u64), gh.r3d.vec3_len(gh.r3d.vec3_sub(t0, p0.eye)), aspect)
+    }
+    if has1 {
+        p1 = offset_eye(look_at(p1, t1), frame_val(f1, 13u64), frame_val(f1, 14u64), gh.r3d.vec3_len(gh.r3d.vec3_sub(t1, p1.eye)), aspect)
+    }
+    blend_pose(p0, p1, t)
+}
+
+/// Handheld shake (FUN_00262f08): random kicks pull a goal around, a
+/// spring (0.02) with damping (0.9) follows it.
+fn step_shake(mut s: StageState, freq: f32, amp: f32, pitch_deg: f32, roll_deg: f32) {
+    let max_pitch = pitch_deg * 0.017453292
+    let max_roll = roll_deg * 0.017453292
+    if next_rand(mut s, 10000u32).to_f32() / 10000.0 < freq {
+        let a = next_rand(mut s, 10000u32).to_f32() * 0.00062831853
+        let r = next_rand(mut s, 10000u32).to_f32() / 10000.0 * amp
+        s.shake_goal[0] += std.f32.cos(a) * r
+        s.shake_goal[1] += std.f32.cos(a) * r * 0.333
+        s.shake_goal[2] += std.f32.sin(a) * r
+        s.shake_goal[3] += rand_signed(mut s) * max_pitch
+        s.shake_goal[4] += rand_signed(mut s) * max_roll
+    }
+    let len = std.f32.sqrt(s.shake_goal[0] * s.shake_goal[0] + s.shake_goal[1] * s.shake_goal[1] + s.shake_goal[2] * s.shake_goal[2])
+    if len > amp && len > 0.0 {
+        // Past the limit the goal bounces back by the overshoot.
+        let k = std.f32.max(amp - (len - amp), 0.0) / len
+        for i in 0..3u64 { s.shake_goal[i] *= k }
+    }
+    s.shake_goal[3] = bounce(s.shake_goal[3], max_pitch)
+    s.shake_goal[4] = bounce(s.shake_goal[4], max_roll)
+    for i in 0..5u64 {
+        let pull = (s.shake_goal[i] - s.shake_pos[i]) * 0.02
+        s.shake_pos[i] += s.shake_vel[i] + pull
+        s.shake_vel[i] = (s.shake_vel[i] + pull) * 0.9
+    }
+}
+
+fn bounce(v: f32, limit: f32) -> f32 {
+    let over = std.f32.abs(v) - limit
+    if over <= 0.0 { return v }
+    if v > 0.0 { v - over } else { v + over }
+}
+
+fn shaken(p: Pose, s: StageState) -> Pose {
+    let right = gh.r3d.vec3_cross(p.fwd, p.up)
+    let eye = gh.r3d.vec3_add(p.eye, gh.r3d.vec3_add(gh.r3d.vec3_scale(right, s.shake_pos[0]),
+        gh.r3d.vec3_add(gh.r3d.vec3_scale(p.fwd, s.shake_pos[1]), gh.r3d.vec3_scale(p.up, s.shake_pos[2]))))
+    let fwd = gh.r3d.vec3_normalized(gh.r3d.vec3_add(p.fwd, gh.r3d.vec3_scale(p.up, s.shake_pos[3])))
+    let up0 = gh.r3d.vec3_add(p.up, gh.r3d.vec3_scale(right, s.shake_pos[4]))
+    let r2 = gh.r3d.vec3_normalized(gh.r3d.vec3_cross(fwd, up0))
+    Pose { eye: eye, fwd: fwd, up: gh.r3d.vec3_cross(r2, fwd), fov: p.fov }
+}
+
+pub fn pose_view_proj(p: Pose, vp: gh.r3d.Viewport) -> gh.r3d.Mat4 {
+    let t = gh.r3d.vec3_add(p.eye, p.fwd)
+    let cam = gh.r3d.camera_new(
+        gh.scene_render.milo_pos(p.eye.x, p.eye.y, p.eye.z),
+        gh.scene_render.milo_pos(t.x, t.y, t.z),
+        gh.scene_render.milo_dir(p.up.x, p.up.y, p.up.z), p.fov, 10.0, 10000.0)
+    gh.r3d.camera_view_proj_vp(cam, vp)
+}
+
+/// Aim smoothing (FUN_00266fd8): the target follows by 0.9 x how far (in
+/// screens) it drifted from its authored screen position.
+fn step_aim(mut s: StageState, points: [gh.r3d.Vec3; 36], vp: gh.r3d.Viewport) -> gh.r3d.Vec3 {
+    let (f0, _f1, _t) = shot_segment(s.shot, shot_time(s))
+    let (target, has) = frame_target(f0, points)
+    if !has { return target }
+    let old = v3(s.aim[0], s.aim[1], s.aim[2])
+    let out = target
+    if s.cut == 0u8 {
+        let (sx, sy, _nz, _vis) = gh.r3d.project_to_screen(gh.r3d.mat4_from_array(s.view_proj), vp, gh.scene_render.milo_pos(target.x, target.y, target.z))
+        let dx = sx / vp.w.to_f32() - (frame_val(f0, 13u64) + 1.0) * 0.5
+        let dy = sy / vp.h.to_f32() - (1.0 - frame_val(f0, 14u64)) * 0.5
+        let err = std.f32.min(std.f32.sqrt(dx * dx + dy * dy), 1.0)
+        out = gh.r3d.vec3_lerp(old, target, 0.9 * err)
+    }
+    s.aim[0] = out.x
+    s.aim[1] = out.y
+    s.aim[2] = out.z
+    out
+}
+
+// ---- band --------------------------------------------------------------------
+
+/// Where `role` stands. In two-player songs (`duo`) the players take the
+/// guitarist marks of their own, player 2 in the bassist's place.
+fn mark_for(venue: u32, role: u32, duo: bool) -> [f32; 12] {
+    if duo && (role == gh.charart.ROLE_GUITARIST || role == gh.charart.ROLE_BASSIST) {
+        let p = (venue * 8u32 + (if role == gh.charart.ROLE_BASSIST { 4u32 } else { 0u32 })).to_u64()
+        return gh.charstage.placement_mat12(stage_meta.MP_MARKS[p], stage_meta.MP_MARKS[p + 1u64], stage_meta.MP_MARKS[p + 2u64], stage_meta.MP_MARKS[p + 3u64], 1.0)
+    }
+    mark(venue, role)
+}
+
+fn mark(venue: u32, role: u32) -> [f32; 12] {
+    let k = (venue * 16u32 + role * 4u32).to_u64()
+    gh.charstage.placement_mat12(stage_meta.MARKS[k], stage_meta.MARKS[k + 1u64], stage_meta.MARKS[k + 2u64], stage_meta.MARKS[k + 3u64], 1.0)
+}
+
+const POINT_BONES: [str; 9] = [
+    ""
+    "bone_spine1.mesh"
+    "bone_spine2.mesh"
+    "bone_spine3.mesh"
+    "bone_neck.mesh"
+    "bone_head.mesh"
+    "spot_neck_fret20.mesh"
+    "spot_neck_fret09.mesh"
+    "spot_neck_fret01.mesh"
+]
+
+fn band_point(art: [u8], rig: u32, worlds: [[f32; 12]], place: [f32; 12], k: u64) -> gh.r3d.Vec3 {
+    if k == 0u64 { return v3(place[9], place[10], place[11]) }
+    let b = gh.charart.find_bone_in(art, rig, POINT_BONES[k])
+    if b < 0i32 && k >= 6u64 {
+        // Rig without the fret spots: the strumming / fretting hand.
+        b = gh.charart.find_bone_in(art, rig, if k == 6u64 { "bone_R-hand.mesh" } else { "bone_L-hand.mesh" })
+    }
+    if b < 0i32 || b.to_u64() >= worlds.len() { return v3(place[9], place[10], place[11] + 50.0) }
+    let w = worlds[b.to_u64()]
+    let (x, y, z) = gh.charart.mat12_point(place, w[9], w[10], w[11])
+    v3(x, y, z)
+}
+
+/// Clip layers for a band member from the song's own cues.
+fn band_clips(s: StageState, role: u32, m: Mood) -> (u32, u32, u32) {
+    if s.outcome != 0u8 {
+        let won = s.outcome == 1u8
+        let clip = if role == gh.charart.ROLE_GUITARIST { if won { char_art_meta.CLIP_GTR_WIN } else { char_art_meta.CLIP_GTR_LOSE } }
+            else if role == gh.charart.ROLE_SINGER { if won { band_meta.CLIP_FRONT_WIN } else { band_meta.CLIP_FRONT_LOSE } }
+            else if role == gh.charart.ROLE_BASSIST { if won { char_art_meta.CLIP_BASS_WIN } else { char_art_meta.CLIP_BASS_LOSE } }
+            else if won { char_art_meta.CLIP_DRUM_WIN } else { char_art_meta.CLIP_DRUM_LOSE }
+        return (clip, NO_CLIP, NO_CLIP)
+    }
+    let low = m.excitement <= 1u32
+    let high = m.excitement >= 3u32
+    if role == gh.charart.ROLE_GUITARIST {
+        let playing = s.guitar != 31u8
+        let base = if s.solo == 1u8 {
+            char_art_meta.CLIP_GTR_SOLO
+        } else if !playing {
+            char_art_meta.CLIP_GTR_IDLE
+        } else if high || m.star_power {
+            char_art_meta.CLIP_GTR_EXTREME
+        } else if low {
+            char_art_meta.CLIP_GTR_BAD
+        } else {
+            char_art_meta.CLIP_GTR_BASE
+        }
+        if !playing { return (base, NO_CLIP, NO_CLIP) }
+        return (base, char_art_meta.CLIP_GTR_STRUM, char_art_meta.CLIP_GTR_FRET)
+    }
+    if role == gh.charart.ROLE_SINGER {
+        let clip = if s.singer != 20u8 { band_meta.CLIP_FRONT_IDLE }
+            else if high { band_meta.CLIP_FRONT_ACTIVE }
+            else if low { band_meta.CLIP_FRONT_BAD }
+            else { band_meta.CLIP_FRONT_MEDIUM }
+        return (clip, NO_CLIP, NO_CLIP)
+    }
+    if role == gh.charart.ROLE_BASSIST {
+        let clip = if s.bass != 10u8 { char_art_meta.CLIP_BASS_IDLE }
+            else if high { char_art_meta.CLIP_BASS_ACTIVE }
+            else if low { char_art_meta.CLIP_BASS_BAD }
+            else { char_art_meta.CLIP_BASS_MEDIUM }
+        return (clip, NO_CLIP, NO_CLIP)
+    }
+    // Drum cues: 2 nobeat, 3 idle, 4 half time, 5 double time, else play.
+    let clip = if s.drums == 3u8 { char_art_meta.CLIP_DRUM_IDLE }
+        else if s.drums == 2u8 { char_art_meta.CLIP_DRUM_NOBEAT }
+        else if s.drums == 4u8 { char_art_meta.CLIP_DRUM_HALF }
+        else if s.drums == 5u8 { char_art_meta.CLIP_DRUM_DOUBLE }
+        else if low { char_art_meta.CLIP_DRUM_MEDIUM }
+        else { char_art_meta.CLIP_DRUM_ACTIVE }
+    (clip, NO_CLIP, NO_CLIP)
+}
+
+/// Put the guitarist's hands on the guitar (`hands`: bit 0 left, bit 1
+/// right, as the clip's weight flags say): slide bone_fret along the neck
+/// to the charted fret (CharIKMidi), then solve both arms (CharIKHand).
+pub fn hold_guitar(art: [u8], rig: u32, mut worlds: [[f32; 12]], fret: f32, hands: u32) {
+    let names: [str; 12] = [
+        "bone_fret.mesh"
+        "spot_neck_fret01.mesh"
+        "spot_neck_fret09.mesh"
+        "spot_neck_fret20.mesh"
+        "bone_L-upperArm.mesh"
+        "bone_L-foreArm.mesh"
+        "bone_L-hand.mesh"
+        "bone_fret_hand.mesh"
+        "bone_R-upperArm.mesh"
+        "bone_R-foreArm.mesh"
+        "bone_R-hand.mesh"
+        "bone_strum_hand.mesh"
+    ]
+    let b: [u32; 12] = [0u32; 12]
+    for i in 0..12u64 {
+        let at = gh.charart.find_bone_in(art, rig, names[i])
+        if at < 0i32 { return }
+        b[i] = at.to_u32()
+    }
+    let low = fret <= 9.0
+    let from = bone_at(worlds, if low { b[1] } else { b[2] })
+    let to = bone_at(worlds, if low { b[2] } else { b[3] })
+    let spot = gh.r3d.vec3_lerp(from, to, if low { (fret - 1.0) / 8.0 } else { (fret - 9.0) / 11.0 })
+    gh.charstage.shift_bones(art, rig, mut worlds, b[0], gh.r3d.vec3_sub(spot, bone_at(worlds, b[0])))
+    if hands % 2u32 == 1u32 { gh.charstage.reach_hand(art, rig, mut worlds, b[4], b[5], b[6], b[7]) }
+    if hands >= 2u32 { gh.charstage.reach_hand(art, rig, mut worlds, b[8], b[9], b[10], b[11]) }
+}
+
+fn bone_at(worlds: [[f32; 12]], b: u32) -> gh.r3d.Vec3 {
+    let w = worlds[b.to_u64()]
+    v3(w[9], w[10], w[11])
+}
+
+// ---- venue ---------------------------------------------------------------------
+
+/// Distance of the nearest corner of a mesh's world box, or -1 when the box
+/// is outside the view (or the rows of this band). Boxes that straddle the eye plane are kept (large
+/// floors surround the camera).
+fn mesh_near_in(art: [u8], mesh: u32, vp: gh.r3d.Viewport, view_proj: gh.r3d.Mat4) -> f32 {
+    let ndc_top = 1.0 - 2.0 * vp.y0.to_f32() / vp.h.to_f32()
+    let ndc_bottom = 1.0 - 2.0 * vp.y1.to_f32() / vp.h.to_f32()
+    let (lo, hi) = gh.scene_render.mesh_world_bounds_r3d_in(art, mesh)
+    let n: [u32; 5] = [0u32; 5]
+    let near = 1000000.0f32
+    for ci in 0..8u32 {
+        let c = gh.r3d.mat4_transform_vec4(view_proj, gh.r3d.Vec4 {
+            x: if (ci & 1u32) != 0u32 { hi.x } else { lo.x },
+            y: if (ci & 2u32) != 0u32 { hi.y } else { lo.y },
+            z: if (ci & 4u32) != 0u32 { hi.z } else { lo.z }, w: 1.0 })
+        if c.w <= 0.0 { n[4] += 1u32 }
+        near = std.f32.min(near, c.w)
+        if c.x < -c.w { n[0] += 1u32 }
+        if c.x > c.w { n[1] += 1u32 }
+        if c.y < ndc_bottom * c.w { n[2] += 1u32 }
+        if c.y > ndc_top * c.w { n[3] += 1u32 }
+    }
+    if n[0] == 8u32 || n[1] == 8u32 || n[2] == 8u32 || n[3] == 8u32 || n[4] == 8u32 { return -1.0 }
+    std.f32.max(near, 0.0)
+}
+
+/// Sort `order` by `key`, smallest first (insertion sort: a few hundred
+/// entries, nearly sorted from frame to frame is not assumed).
+fn sort_near(mut order: Vec<u32>, mut key: Vec<f32>) {
+    for i in 1..order.len() {
+        let o = order[i]
+        let k = key[i]
+        let j = i
+        while j > 0u64 && key[j - 1u64] > k {
+            order[j] = order[j - 1u64]
+            key[j] = key[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = o
+        key[j] = k
+    }
+}
+
+/// Meshes the shot hides (stage_meta.HIDE_MESHES) as mesh indices.
+fn hidden_meshes(art: [u8], venue: u32, shot: u32) -> Vec<i32> {
+    let out = Vec.new<i32>()
+    let scene = gh.scene_render.venue_scene_for(venue)
+    if scene < 0i32 { return out }
+    for i in stage_meta.HIDE_START[shot.to_u64()].to_u32()..stage_meta.HIDE_START[shot.to_u64() + 1u64].to_u32() {
+        out.push(gh.scene_render.find_mesh_in_scene_in(art, scene.to_u32(), stage_meta.HIDE_MESHES[i.to_u64()]))
+    }
+    out
+}
+
+fn draw_static_pass(mut fb: [u32], mut zb: [f32], vp: gh.r3d.Viewport, art: [u8], milo: [u8], venue: u32, view_proj: gh.r3d.Mat4, pass: u32, hide: [i32], m: Mood, now: [f32], anim_ms: u32) -> u32 {
+    let scene_i = gh.scene_render.venue_scene_for(venue)
+    if scene_i < 0i32 { return 0u32 }
+    let start = gh.meshart.scene_mesh_start(scene_i.to_u32())
+    let order = Vec.new<u32>()
+    let key = Vec.new<f32>()
+    for i in 0..gh.meshart.scene_mesh_count(scene_i.to_u32()) {
+        let mesh = start + i
+        if gh.meshart.mesh_alpha_mode_in(art, mesh) != pass || gh.meshart.mesh_is_dynamic_in(art, mesh) { continue }
+        if !gh.scene_render.venue_mesh_visible(art, mesh, m.excitement, m.star_power) { continue }
+        let near = mesh_near_in(art, mesh, vp, view_proj)
+        if near < 0.0 { continue }
+        let skip = false
+        for h in hide { if h == mesh.to_i32() { skip = true } }
+        if skip { continue }
+        order.push(mesh)
+        key.push(near)
+    }
+    // Opaque meshes go nearest first, so hidden pixels fail the depth test
+    // before they are textured. Blended passes keep their authored order.
+    if pass == 0u32 { sort_near(mut order, mut key) }
+    let drawn = 0u32
+    for mesh in order {
+        let node = gh.meshart.mesh_node_in(art, mesh)
+        let world = if node >= 0i32 { gh.scene_render.node_world_matrix_in(art, node.to_u32()) } else { gh.r3d.mat4_identity() }
+        drawn += gh.venueanim.draw_mesh(mut fb, mut zb, vp, view_proj, art, milo, venue, now, mesh, world, 255u32, m.excitement, m.star_power, anim_ms)
+    }
+    drawn
+}
+
+// ---- crowd ------------------------------------------------------------------------
+
+/// Share of the crowd on the floor by excitement (crowd.dtb fullness).
+pub fn crowd_fullness(excitement: u32) -> f32 {
+    if excitement == 0u32 { return 0.1 }
+    if excitement == 1u32 { return 0.25 }
+    if excitement == 2u32 { return 0.5 }
+    1.0
+}
+
+/// Group of moves for one crowd model: 0 bad, 1 ok, 2 great, 3 lighters.
+/// crowd.dtb mixes 80/20 per model at Bad and Okay.
+pub fn crowd_group(excitement: u32, slot: u32, lighters: bool) -> u32 {
+    if excitement >= 3u32 { return if lighters { 3u32 } else { 2u32 } }
+    let odd = slot % 5u32 == 4u32
+    if excitement == 2u32 { return if odd { 2u32 } else { 1u32 } }
+    if excitement == 1u32 && odd { return 1u32 }
+    0u32
+}
+
+fn crowd_clip(model: u64, group: u32, slot: u32) -> u32 {
+    // Groups 0..2 are bad / ok / great; lighters alternate slow and fast.
+    let g = if group < 3u32 { group.to_u64() } else { 4u64 + (slot % 2u32).to_u64() }
+    let row = model * char_art_meta.CROWD_GROUP_COUNT + g
+    let pick = slot.to_u64() % char_art_meta.CROWD_CLIP_COUNT[row].to_u64()
+    char_art_meta.CROWD_CLIPS[row * char_art_meta.CROWD_CLIP_STRIDE + pick]
+}
+
+/// Rig for a crowd model name, or the first figure of the same sex.
+fn crowd_rig(model: u64) -> i32 {
+    let first = -1i32
+    let male = model < 6u64
+    for r in 0..char_art_meta.RIG_COUNT {
+        if char_art_meta.RIG_NAMES[r] == stage_meta.CROWD_MODELS[model] { return r.to_i32() }
+        if first < 0i32 && char_art_meta.RIG_NAMES[r] == (if male { "crowd_male01" } else { "crowd_female01" }) { first = r.to_i32() }
+    }
+    first
+}
+
+/// The WorldCrowd a shot shows, as an index into stage_meta.CROWD_*, or -1.
+pub fn crowd_for_shot(venue: u32, shot: u32) -> i32 {
+    let want = stage_meta.SHOT_CROWD[shot.to_u64()]
+    if want == 0u8 { return -1i32 }
+    for i in 0..stage_meta.CROWD_VENUE.len() {
+        if stage_meta.CROWD_VENUE[i].to_u32() == venue && stage_meta.CROWD_SET[i] == want { return i.to_i32() }
+    }
+    -1i32
+}
+
+/// Pixel size of the picture in `model`'s slot (`hi`: bit per model).
+fn imp_size(hi: u32, model: u64) -> (u64, u64) {
+    if (hi >> model.to_u32()) % 2u32 == 1u32 { (IMP_W, IMP_H) } else { (IMP_W / 2u64, IMP_H / 2u64) }
+}
+
+/// Whether a model whose nearest member is `px` pixels tall wants the
+/// full-size picture; `was` keeps it from flipping back and forth.
+pub fn picture_wants_hi(px: f32, was: bool) -> bool {
+    if was { px >= IMP_LO_BELOW } else { px > IMP_HI_ABOVE }
+}
+
+/// First and one-past-last opaque column of every impostor row (0, 0 when
+/// empty), so billboards skip their transparent sides.
+fn opaque_spans(tex: [u32], used: [i32; 11], hi: u32) -> Vec<u32> {
+    let out = Vec.filled<u32>(MODEL_COUNT * IMP_H * 2u64, 0u32)
+    for model in 0..MODEL_COUNT {
+        if used[model] < 0i32 { continue }
+        let (tw, th) = imp_size(hi, model)
+        for y in 0..th {
+            let row = model * IMP_PIXELS + y * IMP_W
+            let at = (model * IMP_H + y) * 2u64
+            for x in 0..tw {
+                if tex[row + x] >= 0x80000000u32 {
+                    if out[at + 1u64] == 0u32 { out[at] = x.to_u32() }
+                    out[at + 1u64] = x.to_u32() + 1u32
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Bilinear sample of four texels, `fx`/`fy` in 0..=255. Only opaque texels
+/// (alpha >= 128) colour the result, and the pixel is opaque (nonzero) when
+/// they carry at least half the weight, so edges stay smooth but sharp.
+pub fn smooth_texel(c00: u32, c10: u32, c01: u32, c11: u32, fx: u32, fy: u32) -> u32 {
+    // Flat areas (and empty ones) need no blend.
+    if c00 == c10 && c00 == c01 && c00 == c11 { return if c00 >= 0x80000000u32 { c00 } else { 0u32 } }
+    // Inside a figure all four are opaque: blend two channels at a time.
+    if c00 >= 0x80000000u32 && c10 >= 0x80000000u32 && c01 >= 0x80000000u32 && c11 >= 0x80000000u32 {
+        let up = 256u32 - fx
+        let rb0 = (((c00 & 0x00ff00ffu32) * up + (c10 & 0x00ff00ffu32) * fx) >> 8u32) & 0x00ff00ffu32
+        let rb1 = (((c01 & 0x00ff00ffu32) * up + (c11 & 0x00ff00ffu32) * fx) >> 8u32) & 0x00ff00ffu32
+        let g0 = (((c00 & 0x0000ff00u32) * up + (c10 & 0x0000ff00u32) * fx) >> 8u32) & 0x0000ff00u32
+        let g1 = (((c01 & 0x0000ff00u32) * up + (c11 & 0x0000ff00u32) * fx) >> 8u32) & 0x0000ff00u32
+        let rb = ((rb0 * (256u32 - fy) + rb1 * fy) >> 8u32) & 0x00ff00ffu32
+        let g = ((g0 * (256u32 - fy) + g1 * fy) >> 8u32) & 0x0000ff00u32
+        return 0xff000000u32 | rb | g
+    }
+    let w: [u32; 4] = [(256u32 - fx) * (256u32 - fy), fx * (256u32 - fy), (256u32 - fx) * fy, fx * fy]
+    let c: [u32; 4] = [c00, c10, c01, c11]
+    let total = 0u32
+    let lo = 0u32
+    let mid = 0u32
+    let top = 0u32
+    for k in 0..4u64 {
+        if c[k] < 0x80000000u32 { continue }
+        let wk = w[k] >> 8u32
+        total += wk
+        lo += (c[k] % 256u32) * wk
+        mid += ((c[k] >> 8u32) % 256u32) * wk
+        top += ((c[k] >> 16u32) % 256u32) * wk
+    }
+    if total < 128u32 { return 0u32 }
+    0xff000000u32 | ((top / total) << 16u32) | ((mid / total) << 8u32) | (lo / total)
+}
+
+/// Paint one billboard from a `tw` x `th` picture (alpha-tested,
+/// depth-tested). Enlarged pictures are filtered, others sampled nearest.
+fn blit_billboard(mut fb: [u32], mut zb: [f32], vp: gh.r3d.Viewport, tex: [u32], spans: [u32], model: u64, tw: u64, th: u64, x0: f32, y0: f32, w: f32, h: f32, depth: f32) {
+    let xa = std.f32.ceil(x0 - 0.5).to_i32()
+    let ya = std.f32.ceil(y0 - 0.5).to_i32()
+    let xb = std.f32.ceil(x0 + w - 0.5).to_i32()
+    let yb = std.f32.ceil(y0 + h - 0.5).to_i32()
+    if xa < 0i32 { xa = 0i32 }
+    if xb > vp.w { xb = vp.w }
+    if yb > vp.y1 { yb = vp.y1 }
+    if xa >= xb || ya >= yb { return }
+    let smooth = h > th.to_f32() * SMOOTH_ABOVE
+    // Filtering reads around the sample point: half a texel back.
+    let back = if smooth { 32768i32 } else { 0i32 }
+    let last_u = tw.to_i32() - 1i32
+    let last_v = th.to_i32() - 1i32
+    // 16.16 texel steps.
+    let du = (tw.to_f32() * 65536.0 / w).to_i32()
+    let dv = (th.to_f32() * 65536.0 / h).to_i32()
+    let u0 = ((xa.to_f32() + 0.5 - x0) * tw.to_f32() * 65536.0 / w).to_i32()
+    if ya < vp.y0 { ya = vp.y0 }
+    if ya >= yb { return }
+    let v = ((ya.to_f32() + 0.5 - y0) * th.to_f32() * 65536.0 / h).to_i32()
+    for y in ya..yb {
+        let ty = std.num.min((v / 65536i32).to_u64(), th - 1u64)
+        let sv = std.num.max(v - back, 0i32)
+        v += dv
+        let lo = spans[(model * IMP_H + ty) * 2u64].to_f32()
+        let hi = spans[(model * IMP_H + ty) * 2u64 + 1u64].to_f32()
+        if hi == 0.0 { continue }
+        // One pixel of slack: the texel test below still decides.
+        let ra = std.num.max(xa, (x0 + lo * w / tw.to_f32()).to_i32() - 1)
+        let rb = std.num.min(xb, (x0 + hi * w / tw.to_f32()).to_i32() + 2)
+        let base = model * IMP_PIXELS
+        let row = base + ty * IMP_W
+        let row0 = base + std.num.min(sv / 65536i32, last_v).to_u64() * IMP_W
+        let row1 = base + std.num.min(sv / 65536i32 + 1i32, last_v).to_u64() * IMP_W
+        let fy = ((sv >> 8i32) % 256i32).to_u32()
+        let i = ((y - vp.y0) * vp.w + ra).to_u64()
+        let u = u0 + (ra - xa) * du
+        for _x in ra..rb {
+            if depth < zb[i] {
+                let c = 0u32
+                if smooth {
+                    let su = std.num.max(u - back, 0i32)
+                    let a = std.num.min(su / 65536i32, last_u).to_u64()
+                    let b = std.num.min(su / 65536i32 + 1i32, last_u).to_u64()
+                    c = smooth_texel(tex[row0 + a], tex[row0 + b], tex[row1 + a], tex[row1 + b], ((su >> 8i32) % 256i32).to_u32(), fy)
+                } else {
+                    c = tex[row + std.num.min((u / 65536i32).to_u64(), tw - 1u64)]
+                }
+                if c >= 0x80000000u32 {
+                    fb[i] = c
+                    zb[i] = depth
+                }
+            }
+            u += du
+            i += 1u64
+        }
+    }
+}
+
+fn render_impostor(mut g: gh.Game, model: u64, rig: u32, clip: u32, bpos_ms: u32, dir: gh.r3d.Vec3, env: gh.lighting.Env, hi: u32) {
+    let (tw, th) = imp_size(hi, model)
+    let n = tw * th
+    let fb = Vec.filled<u32>(n, 0u32)
+    let zb = Vec.filled<f32>(n, 1.0f32)
+    let vp = gh.r3d.viewport_new(tw.to_i32(), th.to_i32())
+    let half_h = IMP_SPAN * 0.5
+    let half_w = half_h * IMP_W.to_f32() / IMP_H.to_f32()
+    let centre = gh.scene_render.milo_pos(0.0, 0.0, half_h - IMP_BASE)
+    let eye = gh.r3d.vec3_add(centre, gh.r3d.vec3_scale(gh.scene_render.milo_dir(dir.x, dir.y, dir.z), 300.0))
+    let view = gh.r3d.mat4_look_at(eye, centre, gh.r3d.vec3_y())
+    let mvp = gh.r3d.mat4_mul(gh.r3d.mat4_ortho(-half_w, half_w, -half_h, half_h, 10.0, 600.0), view)
+    let phase = gh.charstage.clip_phase(g.char_art, clip, bpos_ms, 2.0, 0u32)
+    let place = gh.charstage.placement_mat12(0.0, 0.0, 0.0, 0.0, 1.0)
+    gh.charstage.draw_rig_instance(mut fb, mut zb, vp, mvp, g.char_art, rig, clip, phase, NO_CLIP, 0.0, NO_CLIP, 0.0, place, gh.charart.clip_hand_in(g.char_art, clip), env)
+    let base = model * IMP_PIXELS
+    for y in 0..th {
+        for x in 0..tw { g.crowd_art[base + y * IMP_W + x] = fb[y * tw + x] }
+    }
+}
+
+fn is_near_member(shot: u32, key: u32) -> bool {
+    for i in stage_meta.NEAR_START[shot.to_u64()].to_u32()..stage_meta.NEAR_START[shot.to_u64() + 1u64].to_u32() {
+        if stage_meta.NEAR_MEMBERS[i.to_u64()].to_u32() == key { return true }
+    }
+    false
+}
+
+/// Members to draw this frame: billboards nearest first, then the ones
+/// close enough to need the real model.
+struct CrowdFrame {
+    far: Vec<u32>,
+    near: Vec<u32>,
+    spans: Vec<u32>,
+    bpos_ms: u32,
+    lit: bool,
+    focal: f32,
+    hi: u32,               // bit per model: its picture is full size
+}
+
+fn no_crowd() -> CrowdFrame {
+    CrowdFrame { far: Vec.new<u32>(), near: Vec.new<u32>(), spans: Vec.new<u32>(), bpos_ms: 0u32, lit: false, focal: 1.0, hi: 0u32 }
+}
+
+fn prepare_crowd(mut g: gh.Game, vp: gh.r3d.Viewport, venue: u32, pose: Pose, view_proj: gh.r3d.Mat4, m: Mood) -> CrowdFrame {
+    let shot = g.stage.shot
+    let ci = crowd_for_shot(venue, shot)
+    if ci < 0i32 { return no_crowd() }
+    let start = stage_meta.CROWD_START[ci.to_u64()].to_u64()
+    let count = stage_meta.CROWD_COUNT[ci.to_u64()].to_u64()
+    let bpos_ms = (beat_position(g.stage) * 500.0).to_u32()
+    let lit = g.stage.lighters != 40u8
+    let face = (stage_meta.SHOT_FLAGS[shot.to_u64()].to_u32() & stage_meta.FLAG_CROWD_FACE_CAMERA) != 0u32
+    // View direction from the crowd's middle to the eye.
+    let mid = v3(0.0, 0.0, 0.0)
+    for i in start..start + count {
+        mid = gh.r3d.vec3_add(mid, v3(stage_meta.MEMBER_POS[i * 4u64], stage_meta.MEMBER_POS[i * 4u64 + 1u64], stage_meta.MEMBER_POS[i * 4u64 + 2u64]))
+    }
+    mid = gh.r3d.vec3_scale(mid, 1.0 / count.to_f32())
+    let dir = gh.r3d.vec3_normalized(gh.r3d.vec3_sub(pose.eye, mid))
+    if face {
+        let flat = std.f32.sqrt(dir.x * dir.x + dir.y * dir.y)
+        dir = v3(0.0, flat, dir.z)
+    }
+    let env = gh.lighting.role_env(g.stage.lights.now, venue, gh.lighting.CROWD)
+    let slots: [i32; 11] = [-1i32; 11]
+    let used = 0u32
+    for i in start..start + count {
+        let model = stage_meta.MEMBER_MODEL[i].to_u64()
+        if slots[model] < 0i32 {
+            slots[model] = (stage_meta.MEMBER_KEY[i].to_u32() / 1000u32).to_i32()
+            used += 1u32
+        }
+    }
+    let keep = (crowd_fullness(m.excitement) * 100.0).to_u32()
+    let focal = vp.h.to_f32() * 0.5 / std.f32.tan(pose.fov * 0.5)
+    let order = Vec.new<u32>()
+    let near = Vec.new<u32>()
+    let depth = Vec.new<f32>()
+    let tallest: [f32; 11] = [0.0f32; 11]
+    for i in start..start + count {
+        let key = stage_meta.MEMBER_KEY[i].to_u32()
+        if (key * 37u32 + 11u32) % 100u32 >= keep { continue }
+        let model = stage_meta.MEMBER_MODEL[i].to_u64()
+        let x = stage_meta.MEMBER_POS[i * 4u64]
+        let y = stage_meta.MEMBER_POS[i * 4u64 + 1u64]
+        let z = stage_meta.MEMBER_POS[i * 4u64 + 2u64]
+        if is_near_member(shot, key) {
+            near.push(i.to_u32())
+            continue
+        }
+        let c = gh.scene_render.milo_pos(x, y, z + IMP_SPAN * 0.5 - IMP_BASE)
+        let clip4 = gh.r3d.mat4_transform_vec4(view_proj, gh.r3d.Vec4 { x: c.x, y: c.y, z: c.z, w: 1.0 })
+        if clip4.w <= 20.0 || std.f32.abs(clip4.x) > clip4.w + 60.0 * focal / 270.0 { continue }
+        tallest[model] = std.f32.max(tallest[model], IMP_SPAN * focal / clip4.w)
+        order.push(i.to_u32())
+        depth.push(clip4.w)
+    }
+    sort_near(mut order, mut depth)
+    // Refresh the billboards: all of them on a cut, then two per frame, and
+    // any whose size changes.
+    let seen = 0u32
+    for model in 0..MODEL_COUNT {
+        if slots[model] < 0i32 { continue }
+        let turn = (g.stage.crowd_next.to_u32() % used)
+        let bit = 1u32 << model.to_u32()
+        let was = (g.stage.crowd_hi >> model.to_u32()) % 2u32 == 1u32
+        // A model with nobody in view keeps the size it has.
+        let want = if tallest[model] > 0.0 { picture_wants_hi(tallest[model], was) } else { was }
+        if g.stage.cut == 1u8 || want != was || seen == turn || seen == (turn + 1u32) % used {
+            let rig = crowd_rig(model)
+            if rig >= 0i32 {
+                if want != was { g.stage.crowd_hi = if want { g.stage.crowd_hi | bit } else { g.stage.crowd_hi - bit } }
+                let slot = slots[model].to_u32()
+                let clip = crowd_clip(model, crowd_group(m.excitement, slot, lit), slot)
+                render_impostor(mut g, model, rig.to_u32(), clip, bpos_ms, dir, env, g.stage.crowd_hi)
+            }
+        }
+        seen += 1u32
+    }
+    g.stage.crowd_next = ((g.stage.crowd_next.to_u32() + 2u32) % used).to_u8()
+    CrowdFrame { far: move order, near: move near, spans: opaque_spans(g.crowd_art, slots, g.stage.crowd_hi), bpos_ms: bpos_ms, lit: lit, focal: focal, hi: g.stage.crowd_hi }
+}
+
+fn draw_crowd(mut fb: [u32], mut zb: [f32], vp: gh.r3d.Viewport, char_art: [u8], crowd_art: [u32], c: CrowdFrame, view_proj: gh.r3d.Mat4, m: Mood, env: gh.lighting.Env) {
+    for o in c.near {
+        let i = o.to_u64()
+        let model = stage_meta.MEMBER_MODEL[i].to_u64()
+        let rig = crowd_rig(model)
+        if rig < 0i32 { continue }
+        let slot = stage_meta.MEMBER_KEY[i].to_u32() / 1000u32
+        let clip = crowd_clip(model, crowd_group(m.excitement, slot, c.lit), slot)
+        let place = gh.charstage.placement_mat12(stage_meta.MEMBER_POS[i * 4u64], stage_meta.MEMBER_POS[i * 4u64 + 1u64], stage_meta.MEMBER_POS[i * 4u64 + 2u64], stage_meta.MEMBER_POS[i * 4u64 + 3u64], 1.0)
+        gh.charstage.draw_rig_instance(mut fb, mut zb, vp, view_proj, char_art, rig.to_u32(), clip, gh.charstage.clip_phase(char_art, clip, c.bpos_ms, 2.0, 0u32), NO_CLIP, 0.0, NO_CLIP, 0.0, place, gh.charart.clip_hand_in(char_art, clip), env)
+    }
+    let focal = c.focal
+    for o in c.far {
+        let i = o.to_u64()
+        let model = stage_meta.MEMBER_MODEL[i].to_u64()
+        let at = gh.scene_render.milo_pos(stage_meta.MEMBER_POS[i * 4u64], stage_meta.MEMBER_POS[i * 4u64 + 1u64], stage_meta.MEMBER_POS[i * 4u64 + 2u64] + IMP_SPAN * 0.5 - IMP_BASE)
+        let clip4 = gh.r3d.mat4_transform_vec4(view_proj, gh.r3d.Vec4 { x: at.x, y: at.y, z: at.z, w: 1.0 })
+        let iw = 1.0 / clip4.w
+        let h = IMP_SPAN * focal * iw
+        let w = h * IMP_W.to_f32() / IMP_H.to_f32()
+        let sx = (clip4.x * iw * 0.5 + 0.5) * vp.w.to_f32()
+        let sy = (0.5 - clip4.y * iw * 0.5) * vp.h.to_f32()
+        let (tw, th) = imp_size(c.hi, model)
+        blit_billboard(mut fb, mut zb, vp, crowd_art, c.spans, model, tw, th, sx - w * 0.5, sy - h * 0.5, w, h, clip4.z * iw)
+    }
+}
+
+/// Whether the track has reached its full length (extend_track_normal.tnm
+/// takes 750 ms from TRACK_EXTEND_MS before the song).
+fn track_is_out(g: gh.Game) -> bool {
+    if g.practice_active != 0u8 { return true }
+    let lead = if g.intro_total_ms == 0u32 { 0u32 } else { TRACK_EXTEND_MS }
+    g.song_time_ms + lead >= g.intro_left_ms + 750u32
+}
+
+/// Mark the pixels the single-player highway will paint over as nearest of
+/// all, so nothing behind it is shaded. Starts below the horizon fade,
+/// where the venue still shows through.
+fn mask_highway(mut zb: [f32], vp: gh.r3d.Viewport) {
+    let top = gh.draw.track_project_y(gh.draw.TRACK_HORIZON_Z - 40.0) + 2
+    for y in std.num.max(top, vp.y0)..vp.y1 {
+        let half = gh.draw.track_half_width_px(gh.draw.track_z_from_y(y.to_f32())).to_i32() - 4
+        for x in (gh.draw.TRACK_CX_PX - half)..(gh.draw.TRACK_CX_PX + half) {
+            if x >= 0 && x < vp.w { zb[((y - vp.y0) * vp.w + x).to_u64()] = -2.0 }
+        }
+    }
+}
+
+/// Rows per parallel band.
+const BAND_ROWS: u64 = 36u64
+
+// ---- frame -----------------------------------------------------------------------
+
+/// Advance the song clock and camera director to the current song time.
+pub fn step(mut g: gh.Game, venue: u32) -> Mood {
+    let level = std.f32.max(g.health.to_f32(), 0.0) / 1000.0
+    let m = Mood { excitement: gh.audio_events.crowd_state_for_level(level), star_power: g.sp_timer > 0u32, solo: false }
+    if g.cur_song.to_u64() >= songs.COUNT || venue >= 8u32 { return m }
+    if g.stage.outcome != 0u8 && g.phase == 4u8 {
+        // The song clock has stopped: run on from where it ended.
+        g.stage.time_ms = g.stage.outcome_ms + (g.anim_ms - g.results_since_ms)
+        while g.stage.time_ms >= g.stage.next_beat_ms {
+            g.stage.beat += 1u32
+            g.stage.beat_ms = g.stage.next_beat_ms
+            g.stage.next_beat_ms += 500u32
+        }
+        direct_outcome(mut g.stage, venue)
+        m.star_power = false
+        m.excitement = if g.stage.outcome == 1u8 { 4u32 } else { 0u32 }
+        step_lights(mut g.stage, venue, m.excitement)
+        return m
+    }
+    let bar = advance_clock(mut g.stage, g.cur_song.to_u32(), g.song_time_ms)
+    step_intro(mut g.stage, g.intro_total_ms, g.intro_left_ms)
+    m.solo = solo_soon(g.stage)
+    direct(mut g.stage, venue, m, bar)
+    step_lights(mut g.stage, venue, m.excitement)
+    m
+}
+
+/// Whether `role` plays in `song`; a singer or keyboardist is there when
+/// loaded.
+fn on_stage(song: u32, role: u32, front_id: u8) -> bool {
+    if role == gh.charart.ROLE_GUITARIST { return true }
+    if role == gh.charart.ROLE_SINGER { return front_id != 0u8 }
+    (songs.BAND[song.to_u64()].to_u32() >> (role - 1u32)) % 2u32 == 1u32
+}
+
+test "songs leave out the band members they do not name" {
+    for i in 0..songs.COUNT {
+        let bass = on_stage(i.to_u32(), gh.charart.ROLE_BASSIST, 1u8)
+        assert bass == (songs.IDS[i] != "jordan")
+        assert on_stage(i.to_u32(), gh.charart.ROLE_DRUMMER, 0u8)
+    }
+    assert !on_stage(0u32, gh.charart.ROLE_SINGER, 0u8)
+}
+
+/// Whether `role` is shown: two-player songs have the two players and the
+/// drummer (world_objects.dtb set_multiplayer hides bassist and singer).
+fn on_stage_in(song: u32, role: u32, front_id: u8, duo: bool) -> bool {
+    if duo && role == gh.charart.ROLE_SINGER { return false }
+    if duo && role == gh.charart.ROLE_BASSIST { return true }
+    on_stage(song, role, front_id)
+}
+
+fn shot_hides(bits: u32, duo: bool) -> u32 {
+    if duo && (bits >> gh.charart.ROLE_BASSIST) % 2u32 == 1u32 { return bits - (1u32 << gh.charart.ROLE_BASSIST) }
+    bits
+}
+
+/// The rigs by stage role. `outfit2` >= 0 puts player 2 in the bassist's
+/// place.
+fn band_rigs(art: [u8], outfit: i32, outfit2: i32) -> [i32; 4] {
+    [
+        gh.charart.find_rig_in(art, gh.charart.ROLE_GUITARIST, outfit),
+        -1i32,
+        if outfit2 >= 0i32 { gh.charart.find_rig_in(art, gh.charart.ROLE_GUITARIST, outfit2) } else { gh.charart.find_rig_in(art, gh.charart.ROLE_BASSIST, 0i32) },
+        gh.charart.find_rig_in(art, gh.charart.ROLE_DRUMMER, 0i32),
+    ]
+}
+
+/// One posed frame of the stage, ready to be drawn in any set of rows.
+struct StageFrame {
+    ok: bool,
+    venue: u32,
+    view_proj: gh.r3d.Mat4,
+    eye: gh.r3d.Vec3,
+    m: Mood,
+    rigs: [i32; 4],        // -1 = not on stage
+    guitar: bool,          // the guitar is loaded
+    guitar2: bool,         // player 2's guitar is loaded
+    duo: bool,             // two players: the bassist's place is player 2
+    kit: i32,              // the venue's drum kit rig, -1 = none
+    kit_world: Vec<[f32; 12]>,
+    worlds: Vec<Vec<[f32; 12]>>,
+    crowd: CrowdFrame,
+    hide: Vec<i32>,
+    masked: bool,          // the highway will cover part of the picture
+    hide_band: u32,        // bit per role the shot leaves out
+    anim_ms: u32,
+    light: [f32; 192],     // gh.lighting.Cue values
+    lamps: gh.lamps.View,
+}
+
+fn no_frame() -> StageFrame {
+    StageFrame {
+        ok: false, venue: 0u32, view_proj: gh.r3d.mat4_identity(), eye: v3(0.0, 0.0, 0.0), m: Mood { excitement: 0u32, star_power: false, solo: false }, rigs: [-1i32; 4], guitar: false, guitar2: false, duo: false, kit: -1i32, kit_world: Vec.new<[f32; 12]>()
+        worlds: Vec.new<Vec<[f32; 12]>>(), crowd: no_crowd(), hide: Vec.new<i32>(), masked: false, hide_band: 0u32, anim_ms: 0u32, light: [1.0f32; 192]
+        lamps: gh.lamps.View { venue: 8u32, view_proj: gh.r3d.mat4_identity(), eye: v3(0.0, 0.0, 0.0), kf: 0u32, from_kf: 0u32, mix: 1.0, anim_ms: 0u32, excitement: 0u32, star_power: false }
+    }
+}
+
+const VENUE_FEST: u32 = 5u32
+/// The dome is drawn this much larger, to lie behind the whole venue.
+const SKY_SCALE: f32 = 40.0
+
+/// The festival's sky, which travels with the camera.
+fn draw_sky_dome(mut fb: [u32], mut zb: [f32], band: gh.r3d.Viewport, view_proj: gh.r3d.Mat4, eye: gh.r3d.Vec3) {
+    let mat = gh.r3d.material_opaque()
+    mat.has_texture = false
+    mat.cull_back = false
+    let i = 0u64
+    while i < stage_meta.SKY_INDEX.len() {
+        let t = [sky_vertex(stage_meta.SKY_INDEX[i], eye), sky_vertex(stage_meta.SKY_INDEX[i + 1u64], eye), sky_vertex(stage_meta.SKY_INDEX[i + 2u64], eye)]
+        let _ = gh.r3d.draw_tri_in(mut fb, mut zb, band, view_proj, t[0], t[1], t[2], mat, gh.r3d.tex_none())
+        i += 3u64
+    }
+}
+
+fn sky_vertex(index: u8, eye: gh.r3d.Vec3) -> gh.r3d.Vertex {
+    let k = index.to_u64()
+    let p = gh.scene_render.milo_pos(stage_meta.SKY_POS[k * 3u64] * SKY_SCALE, stage_meta.SKY_POS[k * 3u64 + 1u64] * SKY_SCALE, stage_meta.SKY_POS[k * 3u64 + 2u64] * SKY_SCALE)
+    gh.r3d.Vertex { pos: v3(p.x + eye.x, p.y + eye.y, p.z + eye.z), normal: v3(0.0, 1.0, 0.0), u: 0.0, v: 0.0, color: stage_meta.SKY_COLOR[k] }
+}
+
+/// Draw the rows of `band` into `fb`, which holds just those rows.
+fn draw_rows(mut fb: [u32], band: gh.r3d.Viewport, char_art: [u8], front_art: [u8], guitar_art: [u8], guitar2_art: [u8], crowd_art: [u32], mesh_art: [u8], milo_art: [u8], f: StageFrame) {
+    let zb = gh.r3d.new_zbuffer(band.w, band.y1 - band.y0)
+    if f.masked { mask_highway(mut zb, band) }
+    // Nearest first: band, crowd, then the solid venue behind them.
+    for role in 0..4u32 {
+        if (f.hide_band >> role) & 1u32 == 1u32 { continue }
+        if f.rigs[role.to_u64()] < 0i32 { continue }
+        let rig = f.rigs[role.to_u64()].to_u32()
+        let place = mark_for(f.venue, role, f.duo)
+        let env = gh.lighting.role_env(f.light, f.venue, role)
+        if role == gh.charart.ROLE_SINGER {
+            gh.charstage.draw_skinned_rig_in(mut fb, mut zb, band, f.view_proj, front_art, rig, f.worlds[role.to_u64()], place, gh.charart.HAND_NONE, env)
+            continue
+        }
+        gh.charstage.draw_skinned_rig_in(mut fb, mut zb, band, f.view_proj, char_art, rig, f.worlds[role.to_u64()], place, gh.charart.HAND_NONE, env)
+        if role == gh.charart.ROLE_GUITARIST && f.guitar { let _ = gh.charstage.draw_guitar(mut fb, mut zb, band, f.view_proj, char_art, rig, f.worlds[0], guitar_art, place, env) }
+        if role == gh.charart.ROLE_BASSIST && f.duo && f.guitar2 { let _ = gh.charstage.draw_guitar(mut fb, mut zb, band, f.view_proj, char_art, rig, f.worlds[2], guitar2_art, place, env) }
+        if role == gh.charart.ROLE_DRUMMER && f.kit >= 0i32 { let _ = gh.charstage.draw_skinned_rig_in(mut fb, mut zb, band, f.view_proj, char_art, f.kit.to_u32(), f.kit_world, place, gh.charart.HAND_NONE, env) }
+    }
+    draw_crowd(mut fb, mut zb, band, char_art, crowd_art, f.crowd, f.view_proj, f.m, gh.lighting.role_env(f.light, f.venue, gh.lighting.CROWD))
+    for pass in 0..3u32 {
+        if pass == 1u32 && f.venue == VENUE_FEST { draw_sky_dome(mut fb, mut zb, band, f.view_proj, f.eye) }
+        draw_static_pass(mut fb, mut zb, band, mesh_art, milo_art, f.venue, f.view_proj, pass, f.hide, f.m, f.light, f.anim_ms)
+    }
+    let excited = f.m.excitement >= 3u32 || f.m.star_power
+    gh.scene_render.draw_venue_dynamic_proj_in(mut fb, mut zb, band, mesh_art, milo_art, f.venue, f.view_proj, f.anim_ms, excited, true, false, f.m.excitement, f.m.star_power, f.light)
+    let _ = gh.scene_render.draw_venue_particles_in(mut fb, mut zb, band, f.view_proj, mesh_art, milo_art, f.venue, f.anim_ms, f.m.excitement, f.m.star_power)
+    gh.lamps.draw(mut fb, mut zb, band, mesh_art, milo_art, f.lamps, f.light)
+}
+
+/// Draw the live stage for the current song time into g.fb (over the black
+/// already there), rows [y0, y1) only. False = data missing, use
+/// the 2D stage.
+pub fn draw(mut g: gh.Game, venue: u32, y0: i32, y1: i32) -> bool {
+    let f = pose_frame(mut g, venue)
+    if !f.ok { return false }
+    let vp = gh.r3d.viewport_default()
+    draw_rows(mut g.fb[(y0 * vp.w).to_u64()..(y1 * vp.w).to_u64()], gh.r3d.viewport_band(vp, y0, y1), g.char_art, g.front_art, g.guitar_art, g.guitar2_art, g.crowd_art, g.mesh_art, g.milo_art, f)
+    true
+}
+
+/// `draw` on every core: rows are independent, so bands of them are drawn
+/// at the same time. One band where there is a single thread (web).
+pub fn draw_parallel(mut g: gh.Game, venue: u32) -> bool needs { std.tasks.Tasks } {
+    let f = pose_frame(mut g, venue)
+    if !f.ok { return false }
+    draw_bands(mut g.fb, g.char_art, g.front_art, g.guitar_art, g.guitar2_art, g.crowd_art, g.mesh_art, g.milo_art, f)
+    true
+}
+
+fn draw_bands(mut fb: [u32], char_art: [u8], front_art: [u8], guitar_art: [u8], guitar2_art: [u8], crowd_art: [u32], mesh_art: [u8], milo_art: [u8], f: StageFrame) needs { std.tasks.Tasks } {
+    let vp = gh.r3d.viewport_default()
+    let rows = if std.tasks.Tasks.width() > 1u64 { BAND_ROWS } else { vp.h.to_u64() }
+    let width = vp.w.to_u64()
+    std.tasks.par_for_chunks_mut(mut fb, rows * width, |b: u64, mut part: [u32]| -> () {
+        let y0 = (b * rows).to_i32()
+        draw_rows(mut part, gh.r3d.viewport_band(vp, y0, y0 + (part.len() / width).to_i32()), char_art, front_art, guitar_art, guitar2_art, crowd_art, mesh_art, milo_art, f)
+    })
+}
+
+fn pose_frame(mut g: gh.Game, venue: u32) -> StageFrame {
+    let song = g.cur_song.to_u32()
+    if song.to_u64() >= songs.COUNT || venue >= 8u32 { return no_frame() }
+    if g.char_art_loaded != 1u8 || !gh.charart.header_valid_in(g.char_art) { return no_frame() }
+    if g.mesh_art_loaded != 1u8 || !gh.meshart.header_valid(g) { return no_frame() }
+    let duo = g.multi_active != 0u8
+    let rigs = band_rigs(g.char_art, gh.band.wanted_outfit(g, 0u32).to_i32(), if duo { gh.band.wanted_outfit(g, 1u32).to_i32() } else { -1i32 })
+    if rigs[0] < 0i32 || rigs[2] < 0i32 || rigs[3] < 0i32 { return no_frame() }
+    if g.front_id != 0u8 && gh.charart.header_valid_in(g.front_art) { rigs[1] = 0i32 }
+    let vp = gh.r3d.viewport_default()
+    let m = step(mut g, venue)
+
+    // Pose the band first: the camera aims at their live bones.
+    let bpos_ms = (beat_position(g.stage) * 500.0).to_u32()
+    let points: [gh.r3d.Vec3; 36] = [v3(0.0, 0.0, 0.0); 36]
+    let worlds = Vec.new<Vec<[f32; 12]>>()
+    for role in 0..4u32 {
+        let place = mark_for(venue, role, duo)
+        // Player 2 moves like a guitarist, guitar or bass in hand.
+        let player2 = duo && role == gh.charart.ROLE_BASSIST
+        let guitarist = role == gh.charart.ROLE_GUITARIST || player2
+        let (ca, cb, cc) = band_clips(g.stage, if player2 { gh.charart.ROLE_GUITARIST } else { role }, m)
+        if role == gh.charart.ROLE_SINGER {
+            // The front pack has just this rig, or nobody is there.
+            let w = if rigs[1] < 0i32 { Vec.new<[f32; 12]>() } else { gh.charstage.pose_rig(g.front_art, 0u32, ca, gh.charstage.clip_phase(g.front_art, ca, bpos_ms, 2.0, 0u32), NO_CLIP, 0.0, NO_CLIP, 0.0) }
+            if rigs[1] == 0i32 && !duo {
+                let jaw = gh.charart.find_bone_in(g.front_art, 0u32, "bone_jaw.mesh")
+                if jaw >= 0i32 && g.stage.intro_left == 0u32 && g.stage.outcome == 0u8 {
+                    gh.charstage.hinge(g.front_art, 0u32, mut w, jaw.to_u32(), -gh.band.jaw_open(g.lips, g.lips_len, g.stage.time_ms))
+                }
+                gh.charstage.twist_arms(g.front_art, 0u32, mut w)
+                gh.hair.swing(g.front_art, 0u32, mut w, mut g.hair[1], g.front_id.to_u32(), g.anim_ms)
+            }
+            for k in 0..9u64 { points[9u64 + k] = band_point(g.front_art, 0u32, w, place, k) }
+            worlds.push(move w)
+            continue
+        }
+        let rig = rigs[role.to_u64()].to_u32()
+        let pa = gh.charstage.clip_phase(g.char_art, ca, bpos_ms, 2.0, 0u32)
+        let pb = if cb == NO_CLIP { 0.0 } else { gh.charstage.clip_phase(g.char_art, cb, bpos_ms, 2.0, 0u32) }
+        let w = if player2 {
+            gh.charstage.pose_guitarist(g.char_art, g.guitar2_art, rig, ca, pa, cb, pb, cc, 0.0)
+        } else if guitarist {
+            gh.charstage.pose_guitarist(g.char_art, g.guitar_art, rig, ca, pa, cb, pb, cc, 0.0)
+        } else {
+            gh.charstage.pose_rig(g.char_art, rig, ca, pa, cb, pb, cc, 0.0)
+        }
+        if guitarist { hold_guitar(g.char_art, rig, mut w, g.stage.fret, gh.charart.clip_ik_in(g.char_art, ca)) }
+        gh.charstage.twist_arms(g.char_art, rig, mut w)
+        if role == gh.charart.ROLE_GUITARIST { gh.hair.swing(g.char_art, rig, mut w, mut g.hair[0], rig + 1u32, g.anim_ms) }
+        // The singer is off stage in two-player songs: player 2 has her hair state.
+        if player2 { gh.hair.swing(g.char_art, rig, mut w, mut g.hair[1], rig + 1u32, g.anim_ms) }
+        for k in 0..9u64 { points[role.to_u64() * 9u64 + k] = band_point(g.char_art, rig, w, place, k) }
+        worlds.push(move w)
+    }
+    for role in 1..4u32 {
+        if !on_stage_in(song, role, g.front_id, duo) { rigs[role.to_u64()] = -1i32 }
+    }
+    let kit = gh.charart.find_rig_in(g.char_art, gh.charart.ROLE_KIT, venue.to_i32())
+    let kit_world = if kit >= 0i32 { gh.charstage.pose_rig(g.char_art, kit.to_u32(), NO_CLIP, 0.0, NO_CLIP, 0.0, NO_CLIP, 0.0) } else { Vec.new<[f32; 12]>() }
+    if g.stage.cut == 1u8 {
+        g.stage.shake_goal = [0.0f32; 5]
+        g.stage.shake_pos = [0.0f32; 5]
+        g.stage.shake_vel = [0.0f32; 5]
+    }
+    let aim = step_aim(mut g.stage, points, vp)
+    let at = shot_time(g.stage)
+    let still = shot_pose(g.stage.shot, at, points, aim, vp.w.to_f32() / vp.h.to_f32())
+    let (f0, f1, ft) = shot_segment(g.stage.shot, at)
+    let sh: [f32; 4] = [0.0f32; 4]
+    for k in 0..4u64 { sh[k] = frame_val(f0, 15u64 + k) + (frame_val(f1, 15u64 + k) - frame_val(f0, 15u64 + k)) * ft }
+    g.stage.view_proj = pose_view_proj(still, vp).m
+    step_shake(mut g.stage, sh[0], sh[1], sh[2], sh[3])
+    let pose = shaken(still, g.stage)
+    let view_proj = pose_view_proj(pose, vp)
+
+    let crowd = prepare_crowd(mut g, vp, venue, pose, view_proj, m)
+    let hide = hidden_meshes(g.mesh_art, venue, g.stage.shot)
+    StageFrame {
+        ok: true, venue: venue, view_proj: view_proj, eye: pose.eye, m: m, rigs: rigs, guitar: g.guitar_id != 0u8, guitar2: g.guitar2_id != 0u8, duo: duo, kit: kit, kit_world: move kit_world, worlds: move worlds, crowd: move crowd, hide: move hide
+        // Not while the track is still unrolling: it covers less then.
+        masked: (g.phase == 2u8 || g.phase == 3u8) && g.multi_active == 0u8 && track_is_out(g)
+        // Shots hide the bassist by name; player 2 in that place stays.
+        hide_band: shot_hides(stage_meta.SHOT_HIDE_BAND[g.stage.shot.to_u64()].to_u32(), duo)
+        anim_ms: g.anim_ms
+        light: g.stage.lights.now
+        lamps: gh.lamps.View { venue: venue, view_proj: view_proj, eye: pose.eye, kf: g.stage.lights.kf, from_kf: g.stage.lights.from_kf, mix: g.stage.lights.mix, anim_ms: g.anim_ms, excitement: m.excitement, star_power: m.star_power }
+    }
+}
+
+// ---- tests -------------------------------------------------------------------------
+
+test "stage clock follows the song's own tempo map" {
+    let s = StageState {}
+    // Shout at the Devil is not at 120 BPM: 60 s must not be 120 beats.
+    advance_clock(mut s, 0u32, 60000u32)
+    assert s.beat > 60u32 && s.beat != 120u32
+    assert s.beat_ms <= 60000u32 && s.next_beat_ms > 60000u32
+    let b = s.beat
+    advance_clock(mut s, 0u32, 1000u32)
+    assert s.beat < b
+}
+
+test "every song starts its clock, up to the last event" {
+    for song in 0..songs.COUNT.to_u32() {
+        let s = StageState {}
+        advance_clock(mut s, song, 0u32)
+        advance_clock(mut s, song, 600000u32)
+        assert s.song == song && s.event == stage_meta.EVENT_START[song.to_u64() + 1u64]
+    }
+}
+
+test "every venue has an intro that ends when the song starts" {
+    for venue in 0..8u32 {
+        for song in 0..5u32 {
+            let s = StageState {}
+            let total = begin_intro(mut s, song, venue, false)
+            assert total >= TRACK_EXTEND_MS && total < 30000u32
+            assert stage_meta.SHOT_CATEGORY[s.shot.to_u64()].to_u32() == stage_meta.CAT_INTRO
+            step_intro(mut s, total, total)
+            let before = beat_position(s)
+            step_intro(mut s, total, 1u32)
+            assert beat_position(s) > before && beat_position(s) < INTRO_BEATS
+            step_intro(mut s, total, 0u32)
+            assert beat_position(s) == INTRO_BEATS && stage_ms(s) == total
+            let shot = s.shot
+            advance_clock(mut s, song, 16u32)
+            assert s.shot == shot && s.song == song
+            assert begin_intro(mut s, song, venue, true) == TRACK_EXTEND_MS
+        }
+    }
+}
+
+test "win and lose shots follow the song's end" {
+    for venue in 0..8u32 {
+        for lost in 0..2u32 {
+            let s = StageState {}
+            advance_clock(mut s, 0u32, 60000u32)
+            direct(mut s, venue, Mood { excitement: 2u32, star_power: false, solo: false }, false)
+            end_song(mut s, lost == 1u32)
+            s.time_ms += WIN_CAMERA_DELAY_MS
+            direct_outcome(mut s, venue)
+            let c = stage_meta.SHOT_CATEGORY[s.shot.to_u64()].to_u32()
+            assert c == (if lost == 1u32 { stage_meta.CAT_LOSE } else { stage_meta.CAT_WIN })
+        }
+    }
+}
+
+test "director respects the shot rules" {
+    let m = Mood { excitement: 2u32, star_power: false, solo: false }
+    for venue in 0..8u32 {
+        let s = StageState {}
+        let ms = 0u32
+        while ms < 180000u32 {
+            let before = s.shot
+            let bar = advance_clock(mut s, 0u32, ms)
+            direct(mut s, venue, m, bar)
+            assert s.shot >= stage_meta.SHOT_START[venue.to_u64()].to_u32()
+            assert s.shot < stage_meta.SHOT_START[venue.to_u64() + 1u64].to_u32()
+            if s.cut == 1u8 && before != NO_SHOT {
+                assert s.shot != before
+                assert stage_meta.SHOT_SOLO[s.shot.to_u64()] != 1u8
+            }
+            ms += 100u32
+        }
+    }
+}
+
+test "camera puts its target at the authored screen offset" {
+    let points: [gh.r3d.Vec3; 36] = [v3(85.0, 81.0, 60.0); 36]
+    let vp = gh.r3d.viewport_default()
+    let checked = 0u32
+    for shot in 0..stage_meta.SHOT_COUNT.to_u32() {
+        let (f, _g, _t) = shot_segment(shot, 0.0)
+        let (target, has) = frame_target(f, points)
+        if !has || stage_meta.FRAME_PARENT[f.to_u64()] != 0u8 { continue }
+        let p = shot_pose(shot, 0.0, points, target, 16.0 / 9.0)
+        let (sx, sy, _z, _v) = gh.r3d.project_to_screen(pose_view_proj(p, vp), vp, gh.scene_render.milo_pos(target.x, target.y, target.z))
+        assert std.f32.abs(sx / 480.0 - 1.0 - frame_val(f, 13u64)) < 0.02
+        assert std.f32.abs(1.0 - sy / 270.0 - frame_val(f, 14u64)) < 0.02
+        checked += 1u32
+    }
+    assert checked > 80u32
+}
+
+test "shots without a duration hold their first frame" {
+    let still = 0u32
+    for shot in 0..stage_meta.SHOT_COUNT.to_u32() {
+        let first = stage_meta.FRAME_START[shot.to_u64()].to_u32()
+        let last = stage_meta.FRAME_START[shot.to_u64() + 1u64].to_u32()
+        let total = 0.0f32
+        for f in first..last { total += frame_val(f, 0u64) + frame_val(f, 1u64) }
+        if total > 0.0 || last - first < 2u32 { continue }
+        let (a, b, _t) = shot_segment(shot, 150.0)
+        assert a == first && b == first
+        still += 1u32
+    }
+    assert still > 20u32
+}
+
+test "no camera shot jumps back once it has run out" {
+    for shot in 0..stage_meta.SHOT_COUNT.to_u32() {
+        let (f, g, t) = shot_segment(shot, 1000000.0)
+        for at in 0..8u32 {
+            let (a, b, u) = shot_segment(shot, 1000000.0 + at.to_f32())
+            assert a == f && b == g && u == t
+        }
+    }
+}
+
+test "beat-timed shots follow the song's beat" {
+    let shot = 0u32
+    while (stage_meta.SHOT_FLAGS[shot.to_u64()].to_u32() & stage_meta.FLAG_BEATS) == 0u32 { shot += 1u32 }
+    let s = StageState {}
+    advance_clock(mut s, 0u32, 10000u32)
+    cut_to(mut s, shot)
+    let beat = beat_position(s)
+    advance_clock(mut s, 0u32, 18000u32)
+    assert std.f32.abs(shot_time(s) - (beat_position(s) - beat) * 480.0) < 0.1
+}
+
+test "blend ease is an S-curve through the ends" {
+    assert std.f32.abs(ease_blend(0.0, 1.5)) < 0.001
+    assert std.f32.abs(ease_blend(1.0, 1.5) - 1.0) < 0.001
+    assert std.f32.abs(ease_blend(0.5, 2.0) - 0.5) < 0.001
+    assert ease_blend(0.2, 2.0) < 0.2
+    assert ease_blend(0.3, 0.0) == 0.3f32
+}
+
+test "crowd fills and changes moves with excitement" {
+    assert crowd_fullness(0u32) < crowd_fullness(2u32)
+    assert crowd_fullness(4u32) == 1.0f32
+    assert crowd_group(0u32, 4u32, true) == 0u32
+    assert crowd_group(2u32, 0u32, true) == 1u32
+    assert crowd_group(4u32, 0u32, false) == 2u32
+    assert crowd_group(4u32, 0u32, true) == 3u32
+}
+
+test "two-player songs show both players and no bassist or singer" {
+    for i in 0..songs.COUNT {
+        assert on_stage_in(i.to_u32(), gh.charart.ROLE_BASSIST, 1u8, true)
+        assert !on_stage_in(i.to_u32(), gh.charart.ROLE_SINGER, 1u8, true)
+        assert on_stage_in(i.to_u32(), gh.charart.ROLE_DRUMMER, 1u8, true)
+    }
+    assert shot_hides(5u32, true) == 1u32 && shot_hides(5u32, false) == 5u32
+}
+
+test "crowd picture size has a dead band so it does not flip" {
+    assert !picture_wants_hi(150.0, false) && picture_wants_hi(150.0, true)
+    assert picture_wants_hi(200.0, false) && !picture_wants_hi(100.0, true)
+}
+
+test "crowd filtering blends opaque texels and keeps edges" {
+    let a = 0xff000000u32
+    let b = 0xff0000ffu32
+    assert smooth_texel(a, b, a, b, 0u32, 0u32) == a
+    let half = smooth_texel(a, b, a, b, 128u32, 0u32)
+    assert half % 256u32 >= 126u32 && half % 256u32 <= 128u32
+    // A see-through neighbour does not darken the colour.
+    assert smooth_texel(b, 0u32, b, 0u32, 100u32, 0u32) == b
+    assert smooth_texel(b, 0u32, b, 0u32, 200u32, 0u32) == 0u32
+}

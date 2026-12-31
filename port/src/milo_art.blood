@@ -1,0 +1,708 @@
+namespace gh.miloart
+
+// Runtime sampling/blitting for the trailing ui.bin milo_art section
+// (tools/build_milo_art.py; exact layout in milo_art_meta.blood).
+//
+// `g.milo_art` holds one record per unique original .milo_ps2 texture
+// (decoded by tools/milo_ps2_decomp.py: 4bpp expanded to 8-bit, 8bpp
+// palette permutation applied, palette alpha already expanded from
+// the engine 7-bit form with stored*255>>7). Each record is a
+// 1024-byte RGBA palette (256 entries, R,G,B,A per entry, zero-padded
+// past the used colours) followed by width*height 8-bit palette
+// indices in row-major, top-to-bottom order. Records are concatenated
+// in milo_art_meta.TEX_IDS sorted order; TEX_OFFSETS / TEX_WIDTHS /
+// TEX_HEIGHTS / TEX_STRIDES give each record's bounds. Duplicate-
+// content textures from several source files are stored once;
+// occurrence IDs that are not canonical live in milo_art_meta
+// .ALIAS_IDS and resolve through tex_index.
+//
+// Colour return values use the gh.draw pixel layout: alpha in the top
+// byte and RGB in gh.draw.rgb byte order ((a<<24)|(b<<16)|(g<<8)|r),
+// so tex_rgba results are directly blendable with gh.draw.blend_px --
+// tex_rgba returns the texel alpha, tex_color forces alpha to opaque
+// (like the visuals *_color helpers).
+//
+// Sampling semantics (nearest neighbour):
+//   * an out-of-range texture index (or a buffer too short for the
+//     record) makes tex_rgba return 0 and tex_color return opaque
+//     black (0xff000000);
+//   * texel coordinates u/v are clamped to the texture bounds.
+// Blitters scale nearest-neighbour into the framebuffer with per-
+// texel alpha (effective alpha = texel_alpha * alpha / 255, so fully
+// transparent texels are no-ops -- which also makes drawing with no
+// milo_art section loaded a no-op, as the zeroed buffer holds only
+// alpha-0 palette entries) and clip to the 960x540 framebuffer.
+// They do not gate on `milo_art_loaded`, matching gh.visuals /
+// gh.draw.draw_status.
+//
+// Each Game entry point is a thin wrapper over a slice-based `_in`
+// core (`tex_rgba_in(art, ...)`, `draw_tex_in(art, mut fb, ...)`,
+// ...), so tests can exercise the exact code with heap-allocated
+// synthetic art/framebuffer slices: a whole gh.Game value (~13.7 MB
+// with milo_art) cannot be materialised on a blood-test thread's
+// stack.
+
+/// Number of unique textures in the milo_art section.
+pub fn tex_count() -> u64 {
+    milo_art_meta.TEX_COUNT
+}
+
+/// Canonical (or alias) index of texture id `id` in
+/// milo_art_meta.TEX_IDS, or -1 when unknown. Duplicate-content
+/// occurrence IDs (milo_art_meta.ALIAS_IDS, e.g. "main_brick",
+/// "hud_meter_top_glow") resolve to their canonical texture.
+pub fn tex_index(id: str) -> i32 {
+    for i in 0..milo_art_meta.TEX_COUNT {
+        if milo_art_meta.TEX_IDS[i] == id { return i.to_i32() }
+    }
+    for i in 0..milo_art_meta.ALIAS_COUNT {
+        if milo_art_meta.ALIAS_IDS[i] == id {
+            return milo_art_meta.ALIAS_INDEX[i].to_i32()
+        }
+    }
+    -1i32
+}
+
+pub fn tex_index_or(id: str, fallback: u32) -> u32 {
+    let idx = tex_index(id)
+    if idx < 0i32 { fallback } else { idx.to_u32() }
+}
+
+/// Canonical texture ID for index `idx`, or "" when out of range.
+pub fn tex_id(idx: u32) -> str {
+    if idx.to_u64() >= milo_art_meta.TEX_COUNT { return "" }
+    milo_art_meta.TEX_IDS[idx.to_u64()]
+}
+
+/// Width in texels of texture `idx`, or 0 when out of range.
+pub fn tex_width(idx: u32) -> u32 {
+    if idx.to_u64() >= milo_art_meta.TEX_COUNT { return 0u32 }
+    milo_art_meta.TEX_WIDTHS[idx.to_u64()]
+}
+
+/// Height in texels of texture `idx`, or 0 when out of range.
+pub fn tex_height(idx: u32) -> u32 {
+    if idx.to_u64() >= milo_art_meta.TEX_COUNT { return 0u32 }
+    milo_art_meta.TEX_HEIGHTS[idx.to_u64()]
+}
+
+fn tex_rgba_packed(art: [u8], idx: u32, u: u32, v: u32) -> u32 {
+    if idx.to_u64() >= milo_art_meta.TEX_COUNT { return 0u32 }
+    let i = idx.to_u64()
+    let w = milo_art_meta.TEX_WIDTHS[i].to_u64()
+    let h = milo_art_meta.TEX_HEIGHTS[i].to_u64()
+    let rec = milo_art_meta.TEX_OFFSETS[i]
+    if rec + milo_art_meta.PALETTE_BYTES + w * h > art.len() { return 0u32 }
+    let cu = if u.to_u64() >= w { w - 1u64 } else { u.to_u64() }
+    let cv = if v.to_u64() >= h { h - 1u64 } else { v.to_u64() }
+    let pix = art[rec + milo_art_meta.PIXEL_OFFSET + cv * w + cu].to_u64()
+    let pal = rec + pix * 4u64
+    let r = art[pal].to_u32()
+    let g = art[pal + 1u64].to_u32()
+    let b = art[pal + 2u64].to_u32()
+    let a = art[pal + 3u64].to_u32()
+    (a << 24u32) | (b << 16u32) | (g << 8u32) | r
+}
+
+/// Texel of texture `idx` at (u, v) in a raw milo_art buffer, with
+/// the texel's own alpha in the top byte (gh.draw byte order).
+pub fn tex_rgba_in(art: [u8], idx: u32, u: u32, v: u32) -> u32 {
+    tex_rgba_packed(art, idx, u, v)
+}
+
+/// Texel of texture `idx` in `g.milo_art` at (u, v), with alpha.
+pub fn tex_rgba(g: gh.Game, idx: u32, u: u32, v: u32) -> u32 {
+    tex_rgba_packed(g.milo_art, idx, u, v)
+}
+
+/// Opaque texel of texture `idx` at (u, v) in a raw milo_art buffer
+/// (texel alpha discarded, like gh.visuals photo_color).
+pub fn tex_color_in(art: [u8], idx: u32, u: u32, v: u32) -> u32 {
+    (tex_rgba_packed(art, idx, u, v) & 0x00ffffffu32) | 0xff000000u32
+}
+
+/// Opaque texel of texture `idx` in `g.milo_art` at (u, v).
+pub fn tex_color(g: gh.Game, idx: u32, u: u32, v: u32) -> u32 {
+    tex_color_in(g.milo_art, idx, u, v)
+}
+
+fn draw_tex_mode_in(art: [u8], mut fb: [u32], idx: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32, tint_r: u32, tint_g: u32, tint_b: u32, additive: bool, flip_x: bool) {
+    if idx.to_u64() >= milo_art_meta.TEX_COUNT || w <= 0 || h <= 0 || alpha == 0u32 { return }
+    if fb.len() < 518400u64 { return }
+    let i = idx.to_u64()
+    let tw = milo_art_meta.TEX_WIDTHS[i]
+    let th = milo_art_meta.TEX_HEIGHTS[i]
+    let rec = milo_art_meta.TEX_OFFSETS[i]
+    if rec + milo_art_meta.PALETTE_BYTES + tw.to_u64() * th.to_u64() > art.len() { return }
+    let a = if alpha > 255u32 { 255u32 } else { alpha }
+    let tr = if tint_r > 255u32 { 255u32 } else { tint_r }
+    let tg = if tint_g > 255u32 { 255u32 } else { tint_g }
+    let tb = if tint_b > 255u32 { 255u32 } else { tint_b }
+    let twi = tw.to_i32()
+    let thi = th.to_i32()
+    let pixbase = rec + milo_art_meta.PIXEL_OFFSET
+    for dy in 0..h {
+        let sy = (dy * thi) / h
+        let py = y + dy
+        if py < 0 || py >= 540 { continue }
+        let row = (py * 960).to_u64()
+        for dx in 0..w {
+            // flip_x mirrors the sampling (tut_script_lefty: the
+            // original mirrors the frame meshes, the embedded
+            // bitmaps are identical to the right-handed ones).
+            let sx0 = (dx * twi) / w
+            let sx = if flip_x { twi - 1 - sx0 } else { sx0 }
+            let px = x + dx
+            if px < 0 || px >= 960 { continue }
+            let pix = art[pixbase + (sy * twi + sx).to_u64()].to_u64()
+            let pal = rec + pix * 4u64
+            let ta = art[pal + 3u64].to_u32()
+            if ta == 0u32 { continue }
+            let eff = (ta * a) / 255u32
+            if eff == 0u32 { continue }
+            let r = (art[pal].to_u32() * tr) / 255u32
+            let g = (art[pal + 1u64].to_u32() * tg) / 255u32
+            let b = (art[pal + 2u64].to_u32() * tb) / 255u32
+            let pi = row + px.to_u64()
+            if additive {
+                let dr = (fb[pi] & 255u32) + (r * eff) / 255u32
+                let dg = ((fb[pi] >> 8u32) & 255u32) + (g * eff) / 255u32
+                let db = ((fb[pi] >> 16u32) & 255u32) + (b * eff) / 255u32
+                let cdr = if dr > 255u32 { 255u32 } else { dr }
+                let cdg = if dg > 255u32 { 255u32 } else { dg }
+                let cdb = if db > 255u32 { 255u32 } else { db }
+                fb[pi] = 0xff000000u32 | (cdb << 16u32) | (cdg << 8u32) | cdr
+            } else {
+                let src = gh.draw.rgb(r, g, b)
+                fb[pi] = gh.draw.blend_px(fb[pi], src, eff)
+            }
+        }
+    }
+}
+
+/// Alpha-blended scaled blit into a raw framebuffer slice: `idx`
+/// into milo_art_meta.TEX_IDS, destination rect (x, y, w, h),
+/// global `alpha` 0..255 multiplied by each texel's alpha.
+pub fn draw_tex_in(art: [u8], mut fb: [u32], idx: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    draw_tex_mode_in(art, mut fb, idx, x, y, w, h, alpha, 255u32, 255u32, 255u32, false, false)
+}
+
+/// Alpha-blended scaled blit into `g.fb` (see draw_tex_in).
+pub fn draw_tex(mut g: gh.Game, idx: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    draw_tex_in(g.milo_art, mut g.fb, idx, x, y, w, h, alpha)
+}
+
+/// Additive scaled blit into a raw framebuffer slice (glows/flares):
+/// each channel saturates at 255 instead of blending toward the
+/// texel colour; global alpha still scales texel alpha.
+pub fn draw_tex_add_in(art: [u8], mut fb: [u32], idx: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    draw_tex_mode_in(art, mut fb, idx, x, y, w, h, alpha, 255u32, 255u32, 255u32, true, false)
+}
+
+/// Horizontally flipped alpha-blended scaled blit into a raw
+/// framebuffer slice (mirror-X sampling of draw_tex_in; used for
+/// the tut_script_lefty tutorial frames, whose original scene
+/// mirrors the frame meshes while reusing identical bitmaps).
+pub fn draw_tex_flip_in(art: [u8], mut fb: [u32], idx: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    draw_tex_mode_in(art, mut fb, idx, x, y, w, h, alpha, 255u32, 255u32, 255u32, false, true)
+}
+
+/// Horizontally flipped alpha-blended scaled blit into `g.fb`.
+pub fn draw_tex_flip(mut g: gh.Game, idx: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    draw_tex_flip_in(g.milo_art, mut g.fb, idx, x, y, w, h, alpha)
+}
+
+/// Additive scaled blit into `g.fb` (see draw_tex_add_in).
+pub fn draw_tex_add(mut g: gh.Game, idx: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    draw_tex_add_in(g.milo_art, mut g.fb, idx, x, y, w, h, alpha)
+}
+
+/// Tint-multiplied alpha-blended scaled blit into a raw framebuffer
+/// slice: texel channels are multiplied by the corresponding
+/// gh.draw.rgb channel of `tint` (255 keeps a channel, 0 drops it),
+/// then blended with texel_alpha * alpha.
+pub fn draw_tex_tint_in(art: [u8], mut fb: [u32], idx: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32, tint: u32) {
+    draw_tex_mode_in(art, mut fb, idx, x, y, w, h, alpha, tint & 255u32, (tint >> 8u32) & 255u32, (tint >> 16u32) & 255u32, false, false)
+}
+
+/// Tint-multiplied alpha-blended scaled blit into `g.fb`
+/// (see draw_tex_tint_in).
+pub fn draw_tex_tint(mut g: gh.Game, idx: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32, tint: u32) {
+    draw_tex_tint_in(g.milo_art, mut g.fb, idx, x, y, w, h, alpha, tint)
+}
+
+/// Rotated tint-multiplied blit into a raw framebuffer slice: the
+/// (w, h) texture quad is centred on (cx, cy) and rotated by
+/// `angle_rad` (positive = clockwise in screen space, y down) --
+/// the approximation for Milo quads whose world transform is a
+/// Z-rotation (loading_word.mesh nets ~-10deg; masking tapes).
+/// Inverse-mapped nearest-neighbour over the quad's bounding box,
+/// per-texel alpha * global alpha, tint-multiplied like
+/// draw_tex_tint_in, clipped to the 960x540 framebuffer.
+pub fn draw_tex_rot_in(art: [u8], mut fb: [u32], idx: u32, cx: i32, cy: i32, w: i32, h: i32, alpha: u32, tint: u32, angle_rad: f32) {
+    if idx.to_u64() >= milo_art_meta.TEX_COUNT || w <= 0 || h <= 0 || alpha == 0u32 { return }
+    if fb.len() < 518400u64 { return }
+    let i = idx.to_u64()
+    let tw = milo_art_meta.TEX_WIDTHS[i]
+    let th = milo_art_meta.TEX_HEIGHTS[i]
+    let rec = milo_art_meta.TEX_OFFSETS[i]
+    if rec + milo_art_meta.PALETTE_BYTES + tw.to_u64() * th.to_u64() > art.len() { return }
+    let a = if alpha > 255u32 { 255u32 } else { alpha }
+    let tr = tint & 255u32
+    let tg = (tint >> 8u32) & 255u32
+    let tb = (tint >> 16u32) & 255u32
+    let ca = std.f32.cos(angle_rad)
+    let sa = std.f32.sin(angle_rad)
+    let hw = w.to_f32() / 2.0
+    let hh = h.to_f32() / 2.0
+    let reach = (std.f32.sqrt(hw * hw + hh * hh) + 1.0).to_i32()
+    let twi = tw.to_i32()
+    let thi = th.to_i32()
+    let pixbase = rec + milo_art_meta.PIXEL_OFFSET
+    let dy = -reach
+    while dy <= reach {
+        let py = cy + dy
+        if py >= 0 && py < 540 {
+            let row = (py * 960).to_u64()
+            let dx = -reach
+            while dx <= reach {
+                let px = cx + dx
+                if px >= 0 && px < 960 {
+                    let lx = dx.to_f32() * ca + dy.to_f32() * sa
+                    let ly = -dx.to_f32() * sa + dy.to_f32() * ca
+                    if lx >= -hw && lx < hw && ly >= -hh && ly < hh {
+                        // +epsilon guards exact texel-edge landings
+                        // against float truncation (31.9999 -> 31).
+                        let sx = ((lx + hw) * tw.to_f32() / w.to_f32() + 0.0001).to_i32()
+                        let sy = ((ly + hh) * th.to_f32() / h.to_f32() + 0.0001).to_i32()
+                        if sx >= 0 && sx < twi && sy >= 0 && sy < thi {
+                            let pix = art[pixbase + (sy * twi + sx).to_u64()].to_u64()
+                            let pal = rec + pix * 4u64
+                            let ta = art[pal + 3u64].to_u32()
+                            if ta != 0u32 {
+                                let eff = (ta * a) / 255u32
+                                if eff != 0u32 {
+                                    let r = (art[pal].to_u32() * tr) / 255u32
+                                    let gch = (art[pal + 1u64].to_u32() * tg) / 255u32
+                                    let b = (art[pal + 2u64].to_u32() * tb) / 255u32
+                                    let pi = row + px.to_u64()
+                                    fb[pi] = gh.draw.blend_px(fb[pi], gh.draw.rgb(r, gch, b), eff)
+                                }
+                            }
+                        }
+                    }
+                }
+                dx += 1
+            }
+        }
+        dy += 1
+    }
+}
+
+/// Rotated tint-multiplied blit into `g.fb` (see draw_tex_rot_in).
+pub fn draw_tex_rot(mut g: gh.Game, idx: u32, cx: i32, cy: i32, w: i32, h: i32, alpha: u32, tint: u32, angle_rad: f32) {
+    draw_tex_rot_in(g.milo_art, mut g.fb, idx, cx, cy, w, h, alpha, tint, angle_rad)
+}
+
+fn put_rgba(mut art: [u8], rec: u64, pal_idx: u64, r: u8, g: u8, b: u8, a: u8) {
+    let p = rec + pal_idx * 4u64
+    art[p] = r
+    art[p + 1u64] = g
+    art[p + 2u64] = b
+    art[p + 3u64] = a
+}
+
+fn fb_at(fb: [u32], x: i32, y: i32) -> u32 {
+    fb[(y * 960 + x).to_u64()]
+}
+
+fn fill_fb(mut fb: [u32], c: u32) {
+    for i in 0..518400u64 {
+        fb[i] = c
+    }
+}
+
+test "milo_art_meta counts offsets and ids match build_milo_art.py" {
+    assert milo_art_meta.MILO_ART_BYTES == 34183808u64
+    assert milo_art_meta.MILO_ART_FILE_OFFSET == 4496916u64
+    // gh_size() grew by exactly MILO_ART_BYTES (6629072 -> 13748176)
+    // when milo_art was appended after visual_art in Game (the
+    // milo_art_loaded byte fits in the former trailing padding), plus the
+    // ui-content/ui-flow trailing fields (13748592), plus the font_art
+    // section (13748592 -> 14993776; see font_art.blood), plus the
+    // curated world/venue textures (14993776 -> 16616816, then practice fields (+296 -> 16617112); the new
+    // "world_*" IDs sort after "track_wood", so indices 0..228 are
+
+
+
+    // unchanged and the 68 world textures occupy 229..296), plus the
+    // mesh_art section (+250374) and audio-engine fields (+144 ->
+
+
+    assert std.mem.size_of<gh.Game>() == 60849816u64
+    assert std.mem.size_of<gh.Game>() < 67108864u64
+
+    assert milo_art_meta.PALETTE_BYTES == 1024u64
+    assert milo_art_meta.PIXEL_OFFSET == 1024u64
+    assert milo_art_meta.TEX_COUNT == 1041u64
+    assert milo_art_meta.ALIAS_COUNT == 550u64
+    assert milo_art_meta.TEX_OFFSETS[0u64] == 0u64
+    assert milo_art_meta.TEX_OFFSETS[0u64] + milo_art_meta.TEX_STRIDES[0u64] == milo_art_meta.TEX_OFFSETS[1u64]
+    assert milo_art_meta.TEX_OFFSETS[1040u64] + milo_art_meta.TEX_STRIDES[1040u64] == milo_art_meta.MILO_ART_BYTES    // Records are contiguous and strides match 1024 + w*h throughout.
+    let total = 0u64
+    for i in 0..milo_art_meta.TEX_COUNT {
+        assert milo_art_meta.TEX_OFFSETS[i] == total
+        assert milo_art_meta.TEX_STRIDES[i] == 1024u64 + milo_art_meta.TEX_WIDTHS[i].to_u64() * milo_art_meta.TEX_HEIGHTS[i].to_u64()
+        assert milo_art_meta.TEX_WIDTHS[i] > 0u32
+        assert milo_art_meta.TEX_HEIGHTS[i] > 0u32
+        total += milo_art_meta.TEX_STRIDES[i]
+    }
+    assert total == milo_art_meta.MILO_ART_BYTES
+    assert milo_art_meta.TEX_IDS[0u64] == "career_gunsho_bottom"
+    assert milo_art_meta.TEX_IDS[228u64] == "track_wood"
+    assert milo_art_meta.TEX_IDS[242u64] == "world_arena_city_hills"
+    assert milo_art_meta.TEX_IDS[471u64] == "world_shared_crowd_still"
+    assert milo_art_meta.TEX_IDS[661u64] == "world_theatre_stage_floor"
+    assert milo_art_meta.TEX_IDS[666u64] == "world_theatre_wall_trim"
+    assert milo_art_meta.TEX_IDS[667u64] == "xloc_bonus_material_mediaposter"
+    assert milo_art_meta.TEX_IDS[707u64] == "xloc_you_rock_yourock"
+    assert milo_art_meta.TEX_IDS[140u64] == "splash_splash"
+    assert milo_art_meta.TEX_IDS[48u64] == "hud_score_0"
+    assert milo_art_meta.TEX_IDS[156u64] == "track_gem_green"
+}
+
+test "milo tex index lookups canonical alias and dims" {
+    assert tex_count() == 1041u64
+    assert tex_index("splash_splash") == 140i32
+    assert tex_index("hud_score_0") == 48i32
+    assert tex_index("track_gem_green") == 156i32
+    assert tex_index("career_gunsho_bottom") == 0i32
+    assert tex_index("track_wood") == 228i32
+    // World textures appended after the pre-existing sorted IDs.
+    assert tex_index("world_arena_city_hills") == 242i32
+    assert tex_index("world_shared_crowd_still") == 471i32
+    assert tex_index("world_battle_bat_battle") == 297i32
+    assert tex_index("world_theatre_stage_floor") == 661i32
+    // Localized eng + extra ui/gen textures appended after world_*.
+    assert tex_index("xloc_bonus_material_mediaposter") == 667i32
+    assert tex_index("xloc_loading_word_loading_word_gw") == 675i32
+    assert tex_index("xloc_loading_word_loading_word2_gw") == 674i32
+    assert tex_index("xloc_newspaper_logo_newspaper_logo_gw") == 676i32
+    assert tex_index("xloc_setlist_top_setlist_top") == 680i32
+    assert tex_index("xloc_soldtag_soldsticker_01") == 683i32
+    assert tex_index("xloc_sd_poster_diff2p") == 679i32
+    assert tex_index("xloc_you_rock_yourock") == 707i32
+    assert tex_index("xloc_store_us_bg") == 692i32
+    assert tex_index("xloc_practice_panel_practice_space1") == 677i32
+    assert tex_index("xloc_tutorials_tutorials") == 698i32
+    assert tex_index("no_such_texture") == -1i32
+    // Duplicate-content occurrences resolve to the canonical texture.
+    assert tex_index("main_brick") == tex_index("splash_brick")
+    assert tex_index("sel_venue_brick") == tex_index("splash_brick")
+    assert tex_index("hud_meter_top_glow") == tex_index("hud_score_streak_glow")
+    assert tex_index("list_song2_song_checkmark") == tex_index("list_song_song_checkmark")
+    assert tex_index("track_fuse") == tex_index("hud_amp_spark")
+    // Localized duplicate-content occurrences resolve to canonicals:
+    // meta_loading's chalkboard is loading's, the win_*/cashaward
+    // newspaper+letter sheets are endgame's / endgame_encore's.
+    assert tex_index("xloc_meta_loading_chalkboard") == tex_index("loading_chalkboard")
+    assert tex_index("xloc_win_easy_newspaper") == tex_index("endgame_newspaper")
+    assert tex_index("xloc_win_hard_skull_gw") == tex_index("xloc_win_easy_skull_gw")
+    assert tex_index("xloc_cashaward_letter") == tex_index("xloc_endgame_encore_letter")
+    assert tex_index("xloc_cashaward_newspaper") == tex_index("endgame_newspaper")
+    assert tex_index_or("hud_score_9", 7u32) == 57u32
+    assert tex_index_or("no_such_texture", 7u32) == 7u32
+    assert tex_id(140u32) == "splash_splash"
+    assert tex_id(653u32) == "world_theatre_scaffold"
+    // Remaining-UI-art (xlocz_) textures sort after every xloc_ id,
+    // so all pre-existing indices above are unchanged. Their dims
+    // are the builder's smart-converted sizes (box-halved to the
+    // source cap; track mop median-cut quantised to 256 colours).
+    assert tex_id(655u32) == "world_theatre_smoke_field_2"
+    assert tex_id(852u32) == "xlocz_tut_script_tutorial_tune_button_yellow"
+    assert tex_id(853u32) == "xlocz_tut_script_tutorial_tune_done"
+    assert tex_index("xlocz_soldtag_soldtag") == 804i32
+    assert tex_width(tex_index("xlocz_soldtag_soldtag").to_u32()) == 512u32
+    assert tex_height(tex_index("xlocz_soldtag_soldtag").to_u32()) == 256u32
+    assert tex_index("xlocz_unlockvenue1_map_texas") == 878i32
+    assert tex_width(tex_index("xlocz_unlockvenue1_map_texas").to_u32()) == 256u32
+    assert tex_height(tex_index("xlocz_unlockvenue1_map_texas").to_u32()) == 512u32
+    assert tex_index("xlocz_tut_script_tutorial_pick_up") == 842i32
+    assert tex_width(tex_index("xlocz_tut_script_tutorial_pick_up").to_u32()) == 128u32
+    assert tex_height(tex_index("xlocz_tut_script_tutorial_pick_up").to_u32()) == 256u32
+    assert tex_index("xlocz_trackmop_mop") == 831i32
+    assert tex_width(tex_index("xlocz_trackmop_mop").to_u32()) == 64u32
+    assert tex_index("xlocz_lag_syncoff_gem") == 754i32
+    assert tex_index("xlocz_endgame_encore_backstage") == 743i32
+    assert tex_index("xlocz_sponsorship2_line6_pic") == 807i32
+    assert tex_index("xlocz_complete_gunsho") == 716i32
+    assert tex_index("xlocz_picture_venue_venue_vegas") == 766i32
+    assert tex_index("xlocz_practice_sel_section_deez") == 769i32
+    // Smart-conversion duplicates alias to the full-resolution
+    // canonical when the texture was already packed losslessly.
+    assert tex_index("xlocz_unlockvenue1_vehicle1") == tex_index("xloc_unlockvenue1_vehicle1")
+    assert tex_index("xlocz_cashaward_backstage") == tex_index("xlocz_endgame_encore_backstage")
+    assert tex_index("xlocz_endgame_stats_multi_printerpaper1") == tex_index("xloc_endgame_stats_printerpaper1")
+    assert tex_width(tex_index("splash_splash").to_u32()) == 512u32
+    assert tex_height(tex_index("splash_splash").to_u32()) == 512u32
+    assert tex_width(tex_index("hud_score_0").to_u32()) == 32u32
+    assert tex_height(tex_index("hud_score_0").to_u32()) == 64u32
+    assert tex_width(tex_index("track_gem_green").to_u32()) == 64u32
+    assert tex_height(tex_index("track_gem_green").to_u32()) == 64u32
+    assert tex_width(tex_index("track_barline_gw").to_u32()) == 8u32
+    assert tex_width(tex_index("xloc_loading_word_loading_word_gw").to_u32()) == 128u32
+    assert tex_height(tex_index("xloc_loading_word_loading_word_gw").to_u32()) == 64u32
+    assert tex_width(tex_index("xloc_newspaper_logo_newspaper_logo_gw").to_u32()) == 256u32
+    assert tex_height(tex_index("xloc_newspaper_logo_newspaper_logo_gw").to_u32()) == 64u32
+    assert tex_width(tex_index("xloc_setlist_top_setlist_top").to_u32()) == 512u32
+    assert tex_height(tex_index("xloc_setlist_top_setlist_top").to_u32()) == 256u32
+    assert tex_width(tex_index("xloc_you_rock_yourock").to_u32()) == 256u32
+    assert tex_height(tex_index("xloc_you_rock_yourock").to_u32()) == 128u32
+    assert tex_width(tex_index("xloc_store_us_bg").to_u32()) == 512u32
+    assert tex_height(tex_index("xloc_store_us_bg").to_u32()) == 512u32
+    assert tex_width(1041u32) == 0u32
+    assert tex_height(1041u32) == 0u32
+    // Final sweep (xloczz_) sorts after every xlocz_ id: indices
+    // 0..753 are unchanged (tex_id(753) is the old last texture)
+    // and the 53 new uniques occupy 754..806.
+    assert tex_id(905u32) == "xlocz_unlockvenue7_stonehenge_gw"
+    assert tex_id(906u32) == "xloczz_bars_bars"
+    assert tex_id(958u32) == "xloczz_video_settings_videosettings"
+    assert tex_index("xloczz_hud_1p_nocam_faketrack_1") == 932i32
+    assert tex_width(tex_index("xloczz_hud_1p_nocam_faketrack_1").to_u32()) == 128u32
+    assert tex_index("xloczz_hud_2p_nocam_faketrack_2") == 933i32
+    assert tex_index("xloczz_nameprof_test_bubbles") == 950i32
+    assert tex_width(tex_index("xloczz_nameprof_test_bubbles").to_u32()) == 256u32
+    assert tex_index("xloczz_nameprof_test_top") == 954i32
+    assert tex_index("xloczz_deu_loading_word_loading_word_gw") == 909i32
+    assert tex_index("xloczz_deu_sd_poster_diff2p") == 911i32
+    assert tex_width(tex_index("xloczz_deu_sd_poster_diff2p").to_u32()) == 256u32
+    assert tex_index("xloczz_esl_you_rock_yourock") == 923i32
+    assert tex_index("xloczz_mem_card_datasettings") == 942i32
+    assert tex_index("xloczz_game_settings_audiovideo") == 931i32
+    assert tex_index("xloczz_bubble_test_bubbletest_gw") == 907i32
+    // Duplicate-content occurrences in the final sweep alias to
+    // their canonicals at zero pixel cost: tut_script_lefty's
+    // bitmaps are pixel-identical to tut_script's (the original
+    // mirrors with mesh transforms), the nocam HUD sheets are the
+    // hud_* sheets, hud_coop/hud_blank embed only rokk_gw, and
+    // fre newspaper_logo matches eng pixel-for-pixel.
+    assert tex_index("xloczz_tut_script_lefty_tutorial_pick_up") == tex_index("xlocz_tut_script_tutorial_pick_up")
+    assert tex_index("xloczz_tut_script_lefty_tutorial_guitar_hands_green") == tex_index("xloc_tut_script_tutorial_guitar_hands_green")
+    assert tex_index("xloczz_hud_1p_nocam_multi_hud_frame") == tex_index("hud_multi_hud_frame")
+    assert tex_index("xloczz_hud_2p_nocam_score_0") == tex_index("hud_score_0")
+    assert tex_index("xloczz_hud_coop_rokk_gw") == tex_index("hud_rokk_gw")
+    assert tex_index("xloczz_hud_blank_rokk_gw") == tex_index("hud_rokk_gw")
+    assert tex_index("xloczz_fre_newspaper_logo_newspaper_logo_gw") == tex_index("xloc_newspaper_logo_newspaper_logo_gw")
+    assert tex_index("xloczz_pscan_warning_shep") == tex_index("xlocz_dialog_shep")
+    assert tex_index("xloczz_lefty_restart_fancy") == tex_index("xlocz_practice_end_fancy")    // Baked guitar thumbnails (zgtr_*) sort after every xloczz_ id, so
+    // all preceding indices are unchanged; 45 new unique renders.
+    assert tex_id(958u32) == "xloczz_video_settings_videosettings"
+    assert tex_id(959u32) == "zgtr_guitar0"
+    assert tex_id(1003u32) == "zgtr_stock"
+    assert tex_id(1041u32) == ""
+    assert tex_index("zgtr_stock") == 1003i32
+    assert tex_index("zgtr_guitar0") == 959i32
+    assert tex_index("zgtr_guitar23") >= 0i32
+    assert tex_index("zgtr_skin0") >= 0i32
+    assert tex_index("zgtr_skin26") >= 0i32
+    assert tex_width(tex_index("zgtr_guitar0").to_u32()) == 256u32
+    assert tex_height(tex_index("zgtr_guitar0").to_u32()) == 160u32
+    assert tex_index("zgtr_skin9") == tex_index("zgtr_guitar0")
+}
+
+test "milo tex sampling with synthetic art" {
+    // Heap slice at the real milo_art_meta offsets: same buffer the
+    // Game wrappers pass (g.milo_art), without materialising gh.Game.
+    let art = Vec.filled<u8>(milo_art_meta.MILO_ART_BYTES, 0u8)
+    let idx = tex_index("track_gem_green").to_u32()
+    let rec = milo_art_meta.TEX_OFFSETS[idx.to_u64()]
+    let c1 = gh.draw.rgb(10u32, 20u32, 30u32)
+    let c2 = gh.draw.rgb(200u32, 100u32, 50u32)
+    // Palette 1: opaque (10,20,30); 2: half-alpha (200,100,50);
+    // 3: fully transparent (1,2,3,0).
+    put_rgba(mut art, rec, 1u64, 10u8, 20u8, 30u8, 255u8)
+    put_rgba(mut art, rec, 2u64, 200u8, 100u8, 50u8, 128u8)
+    put_rgba(mut art, rec, 3u64, 1u8, 2u8, 3u8, 0u8)
+    for i in 0..4096u64 {
+        art[rec + 1024u64 + i] = 1u8
+    }
+    art[rec + 1024u64 + 63u64 * 64u64 + 63u64] = 2u8
+    art[rec + 1024u64 + 10u64 * 64u64 + 10u64] = 3u8
+    art[rec + 1024u64 + 2u64] = 2u8
+    // tex_rgba keeps texel alpha in the top byte (gh.draw order);
+    // tex_color forces opaque, like the visuals helpers.
+    assert tex_rgba_in(art, idx, 0u32, 0u32) == (255u32 << 24u32) | c1 & 0x00ffffffu32
+    assert tex_color_in(art, idx, 0u32, 0u32) == c1
+    assert tex_rgba_in(art, idx, 63u32, 63u32) == (128u32 << 24u32) | (c2 & 0x00ffffffu32)
+    assert tex_color_in(art, idx, 63u32, 63u32) == c2
+    assert tex_rgba_in(art, idx, 10u32, 10u32) == 0x00030201u32
+    assert tex_color_in(art, idx, 10u32, 10u32) == gh.draw.rgb(1u32, 2u32, 3u32)
+    // Texel coords clamp to the texture bounds.
+    assert tex_rgba_in(art, idx, 999u32, 999u32) == tex_rgba_in(art, idx, 63u32, 63u32)
+    assert tex_color_in(art, idx, 999u32, 0u32) == c1
+    // Out-of-range index guards.
+    assert tex_rgba_in(art, 338u32, 0u32, 0u32) == 0u32
+    assert tex_color_in(art, 338u32, 0u32, 0u32) == 0xff000000u32
+    // A buffer too short for the record is guarded the same way.
+    let short_art = Vec.filled<u8>(2048u64, 7u8)
+    assert tex_rgba_in(short_art, idx, 0u32, 0u32) == 0u32
+    assert tex_color_in(short_art, idx, 0u32, 0u32) == 0xff000000u32
+}
+
+test "milo draw_tex scaled alpha tint and additive with synthetic art" {
+    let art = Vec.filled<u8>(milo_art_meta.MILO_ART_BYTES, 0u8)
+    let fb = Vec.filled<u32>(518400u64, 0u32)
+    let idx = tex_index("track_gem_green").to_u32()
+    let rec = milo_art_meta.TEX_OFFSETS[idx.to_u64()]
+    let black = gh.draw.rgb(0u32, 0u32, 0u32)
+    let sentinel = gh.draw.rgb(255u32, 0u32, 255u32)
+    let c1 = gh.draw.rgb(10u32, 20u32, 30u32)
+    let c2 = gh.draw.rgb(200u32, 100u32, 50u32)
+    put_rgba(mut art, rec, 1u64, 10u8, 20u8, 30u8, 255u8)
+    put_rgba(mut art, rec, 2u64, 200u8, 100u8, 50u8, 128u8)
+    put_rgba(mut art, rec, 3u64, 1u8, 2u8, 3u8, 0u8)
+    for i in 0..4096u64 {
+        art[rec + 1024u64 + i] = 1u8
+    }
+    art[rec + 1024u64 + 63u64 * 64u64 + 63u64] = 2u8
+    art[rec + 1024u64 + 10u64 * 64u64 + 10u64] = 3u8
+    art[rec + 1024u64 + 2u64] = 2u8
+    // 1:1 blit: opaque texel lands verbatim, half-alpha texel blends
+    // at 128, transparent texel (10,10) leaves the sentinel.
+    fill_fb(mut fb, sentinel)
+    draw_tex_in(art, mut fb, idx, 10, 20, 64, 64, 255u32)
+    assert fb_at(fb, 10, 20) == c1
+    assert fb_at(fb, 12, 20) == gh.draw.blend_px(sentinel, c2, 128u32)
+    assert fb_at(fb, 20, 30) == sentinel
+    assert fb_at(fb, 73, 83) == gh.draw.blend_px(sentinel, c2, 128u32)
+    // Scaled 2:1 down: dst x=1 samples texel x=2 (the c2 marker).
+    fill_fb(mut fb, black)
+    draw_tex_in(art, mut fb, idx, 0, 0, 32, 32, 255u32)
+    assert fb_at(fb, 0, 0) == c1
+    assert fb_at(fb, 1, 0) == gh.draw.blend_px(black, c2, 128u32)
+    // Global alpha multiplies texel alpha (white over black at 128
+    // for texel alpha 255 * alpha 128 / 255 = 128).
+    fill_fb(mut fb, black)
+    draw_tex_in(art, mut fb, idx, 0, 0, 64, 64, 128u32)
+    assert fb_at(fb, 0, 0) == gh.draw.blend_px(black, c1, 128u32)
+    // Clipped blit keeps the unclipped texel alignment.
+    fill_fb(mut fb, sentinel)
+    draw_tex_in(art, mut fb, idx, -2, -10, 64, 64, 255u32)
+    assert fb_at(fb, 0, 0) == c1
+    assert fb_at(fb, 8, 0) == sentinel
+    assert fb_at(fb, 61, 53) == gh.draw.blend_px(sentinel, c2, 128u32)
+    // Additive: dst + texel*eff/255 saturating per channel.
+    fill_fb(mut fb, gh.draw.rgb(100u32, 100u32, 100u32))
+    draw_tex_add_in(art, mut fb, idx, 0, 0, 64, 64, 255u32)
+    let added = fb_at(fb, 0, 0)
+    assert (added & 255u32) == 110u32
+    assert ((added >> 8u32) & 255u32) == 120u32
+    assert ((added >> 16u32) & 255u32) == 130u32
+    assert fb_at(fb, 10, 10) == gh.draw.rgb(100u32, 100u32, 100u32)
+    // Additive saturation: white plus any texel stays white (255),
+    // it must not wrap modulo 256.
+    fill_fb(mut fb, gh.draw.rgb(255u32, 255u32, 255u32))
+    draw_tex_add_in(art, mut fb, idx, 0, 0, 64, 64, 255u32)
+    assert fb_at(fb, 0, 0) == gh.draw.rgb(255u32, 255u32, 255u32)
+    assert fb_at(fb, 63, 63) == gh.draw.rgb(255u32, 255u32, 255u32)
+    // Tint: red-only tint drops green/blue of the texel colour.
+    fill_fb(mut fb, black)
+    draw_tex_tint_in(art, mut fb, idx, 0, 0, 64, 64, 255u32, gh.draw.rgb(255u32, 0u32, 0u32))
+    assert fb_at(fb, 0, 0) == gh.draw.rgb(10u32, 0u32, 0u32)
+    // Flipped blit mirrors sampling: dst x=61 takes texel x=2 (the
+    // c2 marker), dst x=63 takes texel 0, dst x=0 takes texel 63.
+    fill_fb(mut fb, black)
+    draw_tex_flip_in(art, mut fb, idx, 0, 0, 64, 64, 255u32)
+    assert fb_at(fb, 61, 0) == gh.draw.blend_px(black, c2, 128u32)
+    assert fb_at(fb, 63, 0) == c1
+    assert fb_at(fb, 0, 0) == c1
+    // Guards: bad index, zero alpha, zero size all draw nothing.
+    fill_fb(mut fb, sentinel)
+    draw_tex_in(art, mut fb, 338u32, 0, 0, 64, 64, 255u32)
+    draw_tex_in(art, mut fb, idx, 0, 0, 64, 64, 0u32)
+    draw_tex_in(art, mut fb, idx, 0, 0, 0, 64, 255u32)
+    draw_tex_add_in(art, mut fb, 338u32, 0, 0, 64, 64, 255u32)
+    draw_tex_tint_in(art, mut fb, 338u32, 0, 0, 64, 64, 255u32, gh.draw.rgb(255u32, 255u32, 255u32))
+    assert fb_at(fb, 0, 0) == sentinel
+    assert fb_at(fb, 63, 63) == sentinel
+}
+
+test "milo draw_tex_rot rotates quad with inverse mapping" {
+    let art = Vec.filled<u8>(milo_art_meta.MILO_ART_BYTES, 0u8)
+    let fb = Vec.filled<u32>(518400u64, 0u32)
+    let idx = tex_index("track_gem_green").to_u32()
+    let rec = milo_art_meta.TEX_OFFSETS[idx.to_u64()]
+    let c1 = gh.draw.rgb(10u32, 20u32, 30u32)
+    let c2 = gh.draw.rgb(200u32, 100u32, 50u32)
+    let sentinel = gh.draw.rgb(255u32, 0u32, 255u32)
+    put_rgba(mut art, rec, 1u64, 10u8, 20u8, 30u8, 255u8)
+    put_rgba(mut art, rec, 2u64, 200u8, 100u8, 50u8, 255u8)
+    for i in 0..4096u64 {
+        art[rec + 1024u64 + i] = 1u8
+    }
+    // Marker texel at (63, 32): quad centre (32, 32), 64x64.
+    art[rec + 1024u64 + 32u64 * 64u64 + 63u64] = 2u8
+    fill_fb(mut fb, sentinel)
+    // Angle 0: marker lands at the quad's right-centre pixel.
+    draw_tex_rot_in(art, mut fb, idx, 32, 32, 64, 64, 255u32, gh.draw.rgb(255u32, 255u32, 255u32), 0.0)
+    assert fb_at(fb, 63, 32) == c2
+    assert fb_at(fb, 32, 32) == c1
+    assert fb_at(fb, 0, 32) == c1
+    // +90deg (clockwise, y down): right-centre marker rotates to
+    // bottom-centre; the corner outside the rotated quad is blank.
+    fill_fb(mut fb, sentinel)
+    draw_tex_rot_in(art, mut fb, idx, 32, 32, 64, 64, 255u32, gh.draw.rgb(255u32, 255u32, 255u32), 1.5707963)
+    assert fb_at(fb, 32, 63) == c2
+    assert fb_at(fb, 63, 32) == c1
+    assert fb_at(fb, 32, 32) == c1
+    // -90deg: marker goes to top-centre.
+    fill_fb(mut fb, sentinel)
+    draw_tex_rot_in(art, mut fb, idx, 32, 32, 64, 64, 255u32, gh.draw.rgb(255u32, 255u32, 255u32), -1.5707963)
+    assert fb_at(fb, 32, 1) == c2
+    // Guards: bad index / zero alpha draw nothing.
+    fill_fb(mut fb, sentinel)
+    draw_tex_rot_in(art, mut fb, 338u32, 32, 32, 64, 64, 255u32, gh.draw.rgb(255u32, 255u32, 255u32), 0.5)
+    draw_tex_rot_in(art, mut fb, idx, 32, 32, 64, 64, 0u32, gh.draw.rgb(255u32, 255u32, 255u32), 0.5)
+    assert fb_at(fb, 32, 32) == sentinel
+}
+
+test "milo draw_tex_flip mirrors sampling (tut_script_lefty)" {
+    let art = Vec.filled<u8>(milo_art_meta.MILO_ART_BYTES, 0u8)
+    let fb = Vec.filled<u32>(518400u64, 0u32)
+    let idx = tex_index("track_gem_green").to_u32()
+    let rec = milo_art_meta.TEX_OFFSETS[idx.to_u64()]
+    let c1 = gh.draw.rgb(10u32, 20u32, 30u32)
+    let c2 = gh.draw.rgb(200u32, 100u32, 50u32)
+    let sentinel = gh.draw.rgb(255u32, 0u32, 255u32)
+    put_rgba(mut art, rec, 1u64, 10u8, 20u8, 30u8, 255u8)
+    put_rgba(mut art, rec, 2u64, 200u8, 100u8, 50u8, 255u8)
+    for i in 0..4096u64 {
+        art[rec + 1024u64 + i] = 1u8
+    }
+    // Marker texel at the right edge (63, 32).
+    art[rec + 1024u64 + 32u64 * 64u64 + 63u64] = 2u8
+    // Unflipped 1:1 blit: marker at the quad's right-centre pixel.
+    fill_fb(mut fb, sentinel)
+    draw_tex_in(art, mut fb, idx, 10, 20, 64, 64, 255u32)
+    assert fb_at(fb, 73, 52) == c2
+    assert fb_at(fb, 10, 52) == c1
+    // Flipped 1:1 blit: marker moves to the quad's left-centre pixel
+    // and the plain texel to its right edge (the lefty mirror).
+    fill_fb(mut fb, sentinel)
+    draw_tex_flip_in(art, mut fb, idx, 10, 20, 64, 64, 255u32)
+    assert fb_at(fb, 10, 52) == c2
+    assert fb_at(fb, 73, 52) == c1
+    assert fb_at(fb, 42, 52) == c1
+    // Flipped 2:1 downscale: dst x=0 samples texel x=63 (marker).
+    fill_fb(mut fb, sentinel)
+    draw_tex_flip_in(art, mut fb, idx, 0, 0, 32, 32, 255u32)
+    assert fb_at(fb, 0, 16) == c2
+    assert fb_at(fb, 31, 16) == c1
+    // Guards: bad index / zero alpha draw nothing, as unflipped.
+    fill_fb(mut fb, sentinel)
+    draw_tex_flip_in(art, mut fb, 338u32, 0, 0, 64, 64, 255u32)
+    draw_tex_flip_in(art, mut fb, idx, 0, 0, 64, 64, 0u32)
+    assert fb_at(fb, 0, 0) == sentinel
+    assert fb_at(fb, 63, 32) == sentinel
+}

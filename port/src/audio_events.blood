@@ -1,0 +1,2261 @@
+namespace gh.audio_events
+
+// Audio event queue + SFX trigger IDs (audio-engine).
+//
+// Gameplay/menu code pushes small integer event IDs here; the hosts
+// (port/web/main.js, port/native/host.c via main.c) drain the queue once
+// per frame through the gh_audio_sfx_* exports in game.blood and play the
+// matching file. There are no allocations on the push path: the queue is
+// a fixed 32-entry ring stored in gh.Game (state.blood trailing fields).
+//
+// File contract (see docs/audio_sfx_integration.md): an oneshot ID plays
+// `data/sfx/<sfx_name>.ogg` (web: `./data/sfx/<name>.ogg`, native:
+// `web/data/sfx/<name>.ogg` relative to port/, override GH2_SFX_DIR).
+// Loop-start IDs play that file looped; the matching loop-stop ID stops
+// it and never loads a file. Unknown IDs and missing files are no-ops in
+// the hosts, so this queue is safe to fill before any assets exist.
+//
+// Real-SFX integration (audio-integrate): the semantic IDs below now map
+// to the 226 real decoded files inventoried in port/src/sfx_meta.blood
+// / docs/sfx_audio_manifest.md (built by tools/build_sfx_assets.py).
+// Where the original has a dedicated cue it is used verbatim
+// (menu scroll = button_toggle1 per ui/gen/sfx.dtb, star-power cues
+// sp_available/sp_deployed/sp_depleted/sp_deploystart, miss =
+// miss_chink4 from the miss_gtr group, streak breaks =
+// streak_broken_2x/3x/4x). Where it has none, the closest named sample
+// is used and the choice is documented at the mapping: there is no
+// per-note hit sample (the guitar stem IS the hit sound; the only
+// per-hit sparkle is sp_gemhit*, so SFX_NOTE_HIT fires only for
+// star gems / deployed star power), no pause jingle (pause reuses
+// the button_back/button_select defaults) and no cheer sample (the
+// short slider_crowd1 crowd sample stands in for SFX_CROWD_CHEER).
+// Song fail uses song_lose1, the centre layer of every venue bank's
+// crowd_lose cue (G2-audio; the venue banks were not decoded before).
+//
+// Dynamic per-venue crowd loops: IDs 100..131 (start) and 200..231
+// (stop) encode venue*4+state (states below) and resolve to the real
+// `<venue>_crowd_<state>.ogg` stream for the current song's venue
+// (songs.VENUE_OF) and rock-meter band. Hosts decode the same ranges
+// generatively; sfx_name() here is the reference. Menu music is the
+// synth.dtb metamusic rotation (dynamic metaloop IDs 300..308,
+// -6 dB): it loops on the title screen and on phase-1 meta screens
+// (main/hub/options/store/training/...), while the hosts' song
+// preview owns the song-select screens (setlist/difficulty/venue);
+// gh_stat 136/137 tell the hosts when to suppress the preview.
+// Panel loops (credits stream, tutorial bkgd_music, multiplayer
+// postshow_loop, wingame, per-venue encore intro/outro) use the
+// latched start/stop helpers below at their owning screens.
+//
+// G2-audio parity additions: the venue-bank cues decoded by
+// tools/build_sfx_assets.py (world/<venue>/gen/<venue>_bank.milo_ps2)
+// are wired here — per-venue blewbignote variants for big notes
+// (dynamic IDs 260..299; the `blew_bignote.cue` SerialGroupSeq in
+// each venue bank), the song_lose1 sting for song fail (the centre
+// layer of each venue's crowd_lose cue), crowd reaction one-shots on
+// excitement transitions (dynamic IDs 132..179, sound.dtb
+// crowd_reactions), a distinct Peak crowd state (dynamic IDs
+// 240..255, same `good` file at the venue-dtb Peak volume), the
+// tutorial bkgd_hum layer under bkgd_music (IDs 76/77), and the
+// four-stem song layer roles (drums/guitar/bass/rhythm) whose gain/
+// rate math the native + web hosts mirror. See
+// docs/audio_sfx_integration.md.
+//
+// g3-audioevents additions (gameplay audit vs ui/gen/game.dtb +
+// config/gen/sfx_macros.dtb, decoded with tools/dtb.py):
+// - fixed IDs 31..34 star-awarded slides on star-phrase completion
+//   (replacing the slider_crowd1 stand-in cheer), 35..38 rotating
+//   sp_gemhit sparkles for star gems / deployed hits, 39 meter_slide
+//   1.8 s after playback start (intro_start_msg slide_meter_in).
+// - dynamic crowd-win one-shots 232..239 on the win path (venue
+//   crowd_win samples; replaces the flush stand-in there).
+// - dynamic star-mode claps 309..356 on the 500 ms beat grid while
+//   any player is in star mode (game.dtb `beat` handler +
+//   CLAP_SEQUENCE/CLAP_DELAY_BEATS 0.9 from sfx_macros.dtb).
+// Hosts must mirror IDs 31..39 / 232..239 / 309..356 (exact tables in
+// HANDOVER.md "g3-audioevents" notes); until then they are silent.
+
+pub const SFX_NONE: u32 = 0u32
+pub const SFX_MENU_MOVE: u32 = 1u32
+pub const SFX_MENU_CONFIRM: u32 = 2u32
+pub const SFX_MENU_BACK: u32 = 3u32
+pub const SFX_NOTE_HIT: u32 = 4u32
+pub const SFX_NOTE_MISS: u32 = 5u32
+pub const SFX_NOTE_OVERSTRUM: u32 = 6u32
+pub const SFX_STAR_READY: u32 = 7u32
+pub const SFX_STAR_DEPLOY: u32 = 8u32
+pub const SFX_STAR_END: u32 = 9u32
+pub const SFX_PAUSE_OPEN: u32 = 10u32
+pub const SFX_PAUSE_RESUME: u32 = 11u32
+pub const SFX_SONG_FAIL: u32 = 12u32
+pub const SFX_SONG_FINISH: u32 = 13u32
+pub const SFX_CROWD_CHEER: u32 = 14u32
+pub const SFX_BIG_NOTE: u32 = 15u32
+pub const SFX_MENU_ERROR: u32 = 16u32
+pub const SFX_SONG_START: u32 = 17u32
+pub const SFX_SLIDER_BAND: u32 = 18u32
+pub const SFX_SLIDER_GTR: u32 = 19u32
+pub const SFX_CROWD_LOOP_START: u32 = 20u32
+pub const SFX_CROWD_LOOP_STOP: u32 = 21u32
+pub const SFX_STAR_LOOP_START: u32 = 22u32
+pub const SFX_STAR_LOOP_STOP: u32 = 23u32
+pub const SFX_SLIDER_FX: u32 = 24u32
+pub const SFX_MENU_MUSIC_START: u32 = 25u32
+pub const SFX_MENU_MUSIC_STOP: u32 = 26u32
+pub const SFX_STREAK_BROKEN_2X: u32 = 27u32
+pub const SFX_STREAK_BROKEN_3X: u32 = 28u32
+pub const SFX_STREAK_BROKEN_4X: u32 = 29u32
+pub const SFX_TUTORIAL_INTRO: u32 = 30u32
+// g3-audioevents gameplay additions (free fixed slots 31..39; hosts
+// mirror these in their SFX_EVENTS tables, see HANDOVER.md):
+// - star-awarded slides: the ingame bank's sp_awarded1..4 cues played
+//   when a star phrase completes (variant rotates by phrase ordinal).
+// - gem-hit sparkles: the ingame bank's sp_gemhit1..4 cues (variant
+//   rotates by combo); gameplay fires these instead of the single
+//   legacy SFX_NOTE_HIT (4, kept mapped for compatibility).
+// - meter slide: the ingame meter_slide cue on the HUD slide-in,
+//   1.8 s after playback starts (game.dtb intro_start_msg ->
+//   extend_track, script_task delay 1.8 -> handle slide_meter_in).
+pub const SFX_STAR_AWARDED_BASE: u32 = 31u32
+pub const STAR_AWARDED_COUNT: u32 = 4u32
+pub const SFX_GEMHIT_BASE: u32 = 35u32
+pub const GEMHIT_COUNT: u32 = 4u32
+pub const SFX_METER_SLIDE: u32 = 39u32
+pub const METER_SLIDE_DELAY_MS: u32 = 1800u32
+// Tutorial lesson-intro VO: IDs 40..53 encode the flat lesson index
+// (group 0 lessons 0..5, group 1 lessons 0..3, group 2 lessons 0..3;
+// see tutorial_lesson_start_id). Each plays that lesson's first VO
+// stream (`tutorial/eng/<id>`) when its detail screen opens.
+pub const SFX_TUTORIAL_LESSON_BASE: u32 = 40u32
+pub const SFX_TUTORIAL_LESSON_COUNT: u32 = 14u32
+// Stop every playing tutorial VO one-shot (lesson detail back-out).
+// Carries no file name; hosts special-case this ID in their drain.
+pub const SFX_TUTORIAL_STOP: u32 = 54u32
+// Tutorial-bank `tuning_complete` cue (tutorial_11 plays it when the
+// tuning trainer ends); file is the sfx_meta alias `tuning_complete`.
+pub const SFX_TUNING_COMPLETE: u32 = 63u32
+// Tutorial-bank `bkgd_music` cue side layers: bkgd_hum at -18 dB
+// panned hard L and hard R (two layers of the same mono sample).
+// One centred host voice at the layer gain is per-ear identical to
+// the hard-panned pair on a mono sample, so hosts play a single
+// bkgd_hum loop at 126 permille alongside bkgd_music (started/stopped
+// by backing_loop_start/stop below).
+pub const SFX_TUT_HUM_START: u32 = 76u32
+pub const SFX_TUT_HUM_STOP: u32 = 77u32
+// Dynamic tutorial VO: IDs 1000..1124 (free range above the audio dynamic ranges) (base + stream index into
+// sfx_meta.TUTORIAL_FILE / TUTORIAL_IDS order) play that lesson VO
+// stream (`tutorial/eng/<id>`). The lesson state machine in
+// ui_tutorial.blood queues timed intro steps, feedback banks
+// (hit_vo/great/near-miss/timeout) and done lines through this range;
+// hosts resolve the stream id from their mirrored TUTORIAL_VO_IDS
+// tables (tools/build_tutorial_data.py generates both). Placeholder
+// bleeps are never queued (tutorial_vo_event_id returns SFX_NONE).
+pub const SFX_TUTORIAL_VO_BASE: u32 = 1000u32
+pub const SFX_TUTORIAL_VO_COUNT: u32 = 125u32
+
+// Panel/stream loops (goal-audio parity pass), each driven from the
+// screen that owns it in the original scripts:
+// - credits: ui/gen/options.dtb credits_panel enter stops meta_music
+//   and plays the credits stream; exit restarts meta_music.
+// - tutorial backing: ui/gen/tutorials.dtb START_BG_MUSIC and every
+//   tutorial_*.dtb lesson play the looping `bkgd_music` bank cue
+//   (tutorial bank layers: bkgd_music -6.02 dB centre + bkgd_hum
+//   -18 dB L/R; backing_loop_start/stop ride both layers).
+// - postshow: ui/gen/multiplayer.dtb endgame panels play
+//   `postshow_loop` (bank cue layers -4.44 dB L/R) on entry.
+// - wingame: world/stone/streams/wingame.vgs on the campaign-complete
+//   (win_game_screen) flow.
+pub const SFX_CREDITS_START: u32 = 55u32
+pub const SFX_CREDITS_STOP: u32 = 56u32
+pub const SFX_TUT_BACKING_START: u32 = 57u32
+pub const SFX_TUT_BACKING_STOP: u32 = 58u32
+pub const SFX_POSTSHOW_START: u32 = 59u32
+pub const SFX_POSTSHOW_STOP: u32 = 60u32
+pub const SFX_WINGAME_START: u32 = 61u32
+pub const SFX_WINGAME_STOP: u32 = 62u32
+
+// Dynamic metamusic ranges (synth.dtb metamusic.music: the 9
+// sfx/streams/metaloop*.vgs in disc order, volume -6 dB, fade_rate
+// 1.0). Start IDs rotate through the list across menu-music starts
+// (see loop_start); stop IDs name the loop they stop. Venue encore
+// ranges resolve to the per-venue streams from
+// world/<venue>/gen/<venue>.dtb sound.crowd (encore vol 0 dB, pan 1,
+// encore_outro loop_ms window in sfx_meta CROWD_LOOP_*_MS). The
+// crowd-intro range is a one-shot per venue (sound.crowd intro).
+pub const SFX_METALOOP_START_BASE: u32 = 300u32
+pub const SFX_METALOOP_STOP_BASE: u32 = 400u32
+pub const METALOOP_COUNT: u32 = 9u32
+pub const SFX_ENCORE_INTRO_START_BASE: u32 = 500u32
+pub const SFX_ENCORE_INTRO_STOP_BASE: u32 = 600u32
+pub const SFX_CROWD_INTRO_BASE: u32 = 700u32
+pub const SFX_ENCORE_OUTRO_START_BASE: u32 = 800u32
+pub const SFX_ENCORE_OUTRO_STOP_BASE: u32 = 900u32
+
+// Crowd Peak state (kExcitementPeak in world/<venue>/gen/<venue>.dtb
+// sound.crowd levels): the same `good` stream file as Great at the
+// venue's Peak volume (sfx_meta CROWD_PEAK_DB_X10). Dynamic IDs
+// 240+venue (start) / 248+venue (stop); the 232..239 slot stays free.
+pub const SFX_CROWD_PEAK_START_BASE: u32 = 240u32
+pub const SFX_CROWD_PEAK_STOP_BASE: u32 = 248u32
+pub const CROWD_STATE_PEAK: u32 = 4u32
+// Crowd reaction one-shots (sound.dtb crowd_reactions=TRUE; venue-bank
+// cues crowd_upto_*/crowd_dnto_*): dynamic IDs 132+venue*6+kind fired
+// by sync_crowd_loop when the excitement state changes.
+pub const SFX_CROWD_REACTION_BASE: u32 = 132u32
+pub const CROWD_REACTION_KIND_COUNT: u32 = 6u32
+pub const CROWD_REACTION_UPTO_POOR: u32 = 0u32
+pub const CROWD_REACTION_UPTO_NORM: u32 = 1u32
+pub const CROWD_REACTION_UPTO_GOOD: u32 = 2u32
+pub const CROWD_REACTION_DNTO_DANGER: u32 = 3u32
+pub const CROWD_REACTION_DNTO_POOR: u32 = 4u32
+pub const CROWD_REACTION_DNTO_NORM: u32 = 5u32
+// Crowd win one-shots (venue-bank crowd_win cues; game.dtb
+// game_won_msg -> guitarist0 game_won_msg plays the world crowd win):
+// dynamic IDs 232+venue over the crowd_v<N>_win samples. The 232..239
+// slot is exactly eight venues wide; these are one-shots, not loops.
+pub const SFX_CROWD_WIN_BASE: u32 = 232u32
+// Star-mode claps (sfx_macros.dtb CLAP_SEQUENCE -> claps; game.dtb
+// `beat` handler plays it on beats while any player is in star mode,
+// after CLAP_DELAY_BEATS 0.9): dynamic IDs 309+venue*6+variant over
+// the per-venue clap samples (the clap1..6 cues each layer two clap
+// samples; the shipped single files are those samples). Variant
+// rotates by beat index (the disc RandomGroupSeq picks at random).
+pub const SFX_CLAP_BASE: u32 = 309u32
+pub const CLAP_VARIANT_COUNT: u32 = 6u32
+// Port beat grid for claps: 500 ms per beat (the same grid the
+// star-power deploy math assumes, gh.orig.deploy_on_input).
+pub const CLAP_BEAT_MS: u32 = 500u32
+// Big-note venue variants (game.dtb `blew_big_note` ->
+// world play_sfx `blew_bignote.cue`, the venue banks' SerialGroupSeq
+// over blewbignote_v<N>_1..5 samples): dynamic IDs
+// 260+venue*5+variant. Variant rotates by big-note ordinal.
+pub const SFX_BIG_NOTE_BASE: u32 = 260u32
+pub const BIG_NOTE_VARIANT_COUNT: u32 = 5u32
+// Song stem layer roles for the four-layer host playback
+// (tools/build_audio.py --layers: drums/guitar/bass/rhythm OGGs with
+// the disc channel vols/pans baked in by vgs2wav). Role 1 (guitar) is
+// the performer-gated core-1 stem; roles 0/2/3 ride the band bus.
+pub const STEM_DRUMS: u32 = 0u32
+pub const STEM_GUITAR: u32 = 1u32
+pub const STEM_BASS: u32 = 2u32
+pub const STEM_RHYTHM: u32 = 3u32
+pub const STEM_COUNT: u32 = 4u32
+
+// Goal-practicepitch free-range additions (after the tutorial block):
+// tutorial lesson backing loops (tutorial102/202/205 group songs from
+// tutorials.dtb), track unfurl/explode macros (sfx_macros.dtb), and the
+// synth.dtb meta_people menu ambience rotation (every 10-20 s).
+pub const SFX_TUTORIAL_BACKING_0: u32 = 64u32
+pub const SFX_TUTORIAL_BACKING_1: u32 = 65u32
+pub const SFX_TUTORIAL_BACKING_2: u32 = 66u32
+pub const SFX_TUTORIAL_BACKING_STOP: u32 = 67u32
+pub const SFX_TRACK_UNFURL: u32 = 68u32
+pub const SFX_TRACK_EXPLODE: u32 = 69u32
+pub const SFX_META_PEOPLE_BASE: u32 = 70u32
+pub const SFX_META_PEOPLE_COUNT: u32 = 6u32
+// goal2-tutorialplus: wrapup stings s19901 (group complete banner)
+// / s19902 (lets_rock) from tutorial_19/24/33. bkgd_hum rides the same
+// backing-loop start/stop as bkgd_music (SFX_TUT_HUM_* above).
+pub const SFX_TUT_COMPLETE_STING: u32 = 78u32
+pub const SFX_TUT_LETSROCK_STING: u32 = 79u32
+
+/// Tutorial backing loop event ID for a lesson group (0 basic ->
+/// tutorial102, 1 star power -> tutorial202, 2 advanced -> tutorial205;
+/// see gh.ui_practice.tut_group_song). SFX_NONE invalid.
+pub fn tutorial_backing_id(group: u32) -> u32 {
+    if group == 0u32 { return SFX_TUTORIAL_BACKING_0 }
+    if group == 1u32 { return SFX_TUTORIAL_BACKING_1 }
+    if group == 2u32 { return SFX_TUTORIAL_BACKING_2 }
+    SFX_NONE
+}
+
+/// Meta-people ambience event ID for a rotation index (wraps mod 6).
+pub fn meta_people_id(idx: u32) -> u32 {
+    SFX_META_PEOPLE_BASE + (idx % SFX_META_PEOPLE_COUNT)
+}
+
+// Dynamic crowd-loop ID ranges: base + venue*4 + state (8 venues x the
+// 4 excitement states). Start and stop of a pair resolve to the same
+// real file name; stop IDs never load a file in the hosts.
+pub const SFX_CROWD_START_BASE: u32 = 100u32
+pub const SFX_CROWD_STOP_BASE: u32 = 200u32
+pub const CROWD_STATE_DANGER: u32 = 0u32
+pub const CROWD_STATE_POOR: u32 = 1u32
+pub const CROWD_STATE_NORM: u32 = 2u32
+pub const CROWD_STATE_GOOD: u32 = 3u32
+pub const CROWD_VENUE_COUNT: u32 = 8u32
+
+pub const QUEUE_CAPACITY: u32 = 32u32
+
+/// Excitement-state name for a dynamic crowd state index (0..3), or ""
+/// out of range. Matches sfx_meta CROWD_STATE / the stream file names.
+pub fn crowd_state_name(state: u32) -> str {
+    if state == CROWD_STATE_DANGER { return "danger" }
+    if state == CROWD_STATE_POOR { return "poor" }
+    if state == CROWD_STATE_NORM { return "norm" }
+    if state == CROWD_STATE_GOOD { return "good" }
+    ""
+}
+
+/// Rock-meter band -> crowd excitement state. The normalized meter
+/// level starts at 0.5 (norm); warning_level is 0.15 in scoring.dtb.
+/// Bands: <0.15 danger (Boot), <0.35 poor (Bad), <0.65 norm (Okay),
+/// <0.85 good (Great), else peak (Peak — same stream file as Great at
+/// the venue Peak volume). The exact original excitement thresholds
+/// are not in the manifest, so these port bands are documented here;
+/// the Peak band (>=0.85) is the G2 addition that gives the disc
+/// Peak volume its own state instead of folding it into Great.
+pub fn crowd_state_for_level(level: f32) -> u32 {
+    if level < 0.15 { return CROWD_STATE_DANGER }
+    if level < 0.35 { return CROWD_STATE_POOR }
+    if level < 0.65 { return CROWD_STATE_NORM }
+    if level < 0.85 { return CROWD_STATE_GOOD }
+    CROWD_STATE_PEAK
+}
+
+/// Real stream basename for a dynamic crowd loop, "" when out of range.
+/// Peak resolves to the same `good` file as Great (the venue dtb lists
+/// one file for both, at two volumes).
+pub fn crowd_loop_name(venue: u32, state: u32) -> str {
+    if venue >= CROWD_VENUE_COUNT || state > CROWD_STATE_PEAK { return "" }
+    let v = songs.VENUES[venue.to_u64()]
+    let eff = if state == CROWD_STATE_PEAK { CROWD_STATE_GOOD } else { state }
+    let s = crowd_state_name(eff)
+    "${v}_crowd_${s}"
+}
+
+pub fn crowd_loop_start_id(venue: u32, state: u32) -> u32 {
+    if venue >= CROWD_VENUE_COUNT || state > CROWD_STATE_PEAK { return SFX_NONE }
+    if state == CROWD_STATE_PEAK { return SFX_CROWD_PEAK_START_BASE + venue }
+    SFX_CROWD_START_BASE + venue * 4u32 + state
+}
+
+pub fn crowd_loop_stop_id(venue: u32, state: u32) -> u32 {
+    if venue >= CROWD_VENUE_COUNT || state > CROWD_STATE_PEAK { return SFX_NONE }
+    if state == CROWD_STATE_PEAK { return SFX_CROWD_PEAK_STOP_BASE + venue }
+    SFX_CROWD_STOP_BASE + venue * 4u32 + state
+}
+
+/// Per-channel pan (centi-units, -100..100) the original CrowdAudio
+/// loader applies for a venue-dtb crowd stream: FUN_00123c60 reads
+/// the raw `pan` token as a float and FUN_00123d08 calls
+/// SetPan(-token, channel 0) / SetPan(+token, channel 1) — the same
+/// SetPan the song-track code drives with -1/+1 for hard channels —
+/// so the token clamps to [-1, 1] here (centi: token*100 clamped).
+/// Every disc token is >= 1 (values 1/3/34, plus the 9999 none
+/// sentinel), so each stereo channel lands hard on its own side:
+/// identity on the stereo recording, which the hosts render as a
+/// centred voice. Token 0 (or none) pans both channels centre.
+pub fn crowd_pan_channel_centi(raw_token: i32, channel: u32) -> i32 {
+    if raw_token == 9999i32 || raw_token <= 0i32 { return 0i32 }
+    let clamped = if raw_token > 1i32 { 1i32 } else { raw_token }
+    if channel == 0u32 { return -clamped * 100i32 }
+    clamped * 100i32
+}
+
+/// Overall host pan (centi) for a generated crowd stream by its
+/// sfx_meta CROWD_PAN_RAW token: 0 (centred) whenever the per-channel
+/// law above resolves to the identity hard-L/hard-R pair, which is
+/// every disc token. Kept as the single funnel hosts/tests read.
+pub fn crowd_pan_centi(raw_token: i32) -> i32 {
+    let l = crowd_pan_channel_centi(raw_token, 0u32)
+    let r = crowd_pan_channel_centi(raw_token, 1u32)
+    if l == -100i32 && r == 100i32 { return 0i32 }
+    if l == 0i32 && r == 0i32 { return 0i32 }
+    // Any other pair would be a narrowed image, not a shift; the
+    // disc tokens never produce one. Centre is the safe host pan.
+    0i32
+}
+
+// ---- song stem layers (four-layer host playback) --------------------------
+// tools/build_audio.py --layers splits each song VGS into per-group
+// stems (drums = the unnamed channels, guitar/bass/rhythm = the named
+// song.tracks groups) with the disc channel vols/pans baked in by
+// vgs2wav; the groups partition the channels, so the layers sum to
+// the full mix. Original core assignment (songs.dtb song.cores):
+// guitar channels are core 1 (performer-gated + whammy-bent), every
+// other channel is core -1 (band bus). Layering therefore changes
+// only which buffer a role reads, never its gain or rate law — the
+// pure helpers below pin that math for the hosts (native host.c
+// stem arrays, web main.js role sources) and the tests. mute_fx does
+// not touch song stems (it silences the fx/SFX bus only, -96 dB).
+
+/// True for the performer-gated lead-guitar stem role.
+pub fn stem_is_guitar(role: u32) -> bool {
+    role == STEM_GUITAR
+}
+
+/// Gain (permille) for a stem role: the guitar role rides the
+/// performer gate (gh_guitar_gain scale, percent*10), drums/bass/
+/// rhythm ride the band bus (gh_band_gain scale). Identical in
+/// two-stem and four-layer modes.
+pub fn stem_gain_milli(role: u32, band_milli: u32, guitar_milli: u32) -> u32 {
+    if role == STEM_GUITAR { return guitar_milli }
+    band_milli
+}
+
+/// Source playback rate (milli) for a stem role.
+/// Varispeed mode: every stem at the practice tempo, the guitar
+/// additionally multiplied by the whammy bend (tempo*whammy/1000).
+/// Pitch-correct mode: source rate is tempo*(1/tempo)=1.0 for the
+/// band-like stems and the whammy ratio for the guitar (the tempo is
+/// applied by slice repeats in the hosts, pitch stays correct).
+pub fn stem_source_rate_milli(role: u32, tempo_milli: u32, whammy_milli: u32, pitch_correct: bool) -> u32 {
+    if pitch_correct {
+        if role == STEM_GUITAR { return whammy_milli }
+        return 1000u32
+    }
+    if role == STEM_GUITAR { return tempo_milli * whammy_milli / 1000u32 }
+    tempo_milli
+}
+
+// ---- crowd reactions + big-note venue variants ----------------------------
+pub const CROWD_REACTION_PREFIX: [str; 8] = ["crowd_v1_", "crowd_v2_", "crowd_s2_", "crowd_v3_", "crowd_v4_", "crowd_v5_", "crowd_v6_", "crowd_v5_"]
+pub const CROWD_REACTION_SUFFIX: [str; 6] = ["upto_poor1", "upto_norm1", "upto_good1", "dnto_danger1", "dnto_poor1", "dnto_norm1"]
+// Reaction gains (permille): venue-bank cue layer volume averaged
+// over the cue's layers plus the sound.dtb crowd_volume bus (-2 dB),
+// indexed venue*6+kind (upto_poor, upto_norm, upto_good, dnto_danger,
+// dnto_poor, dnto_norm). Hosts mirror this table.
+pub const CROWD_REACTION_GAIN_MILLI: [u32; 48] = [
+    318u32, 318u32, 318u32, 280u32, 278u32, 238u32,
+    278u32, 278u32, 397u32, 318u32, 278u32, 278u32,
+    278u32, 278u32, 397u32, 318u32, 278u32, 278u32,
+    238u32, 318u32, 357u32, 318u32, 278u32, 238u32,
+    318u32, 278u32, 437u32, 318u32, 318u32, 199u32,
+    278u32, 278u32, 357u32, 238u32, 238u32, 238u32,
+    318u32, 318u32, 397u32, 238u32, 238u32, 238u32,
+    278u32, 278u32, 357u32, 238u32, 238u32, 238u32,
+]
+
+/// Effective excitement for reaction naming: Peak counts as Good
+/// (there is no crowd_dnto_good / crowd_upto_peak cue on disc).
+pub fn crowd_reaction_effective(state: u32) -> u32 {
+    if state == CROWD_STATE_PEAK { return CROWD_STATE_GOOD }
+    state
+}
+
+/// Reaction kind for an excitement transition, or -1 when there is
+/// no cue (same effective level, or falling from Peak to Great).
+/// Up: ->poor upto_poor, ->norm upto_norm, ->good/peak upto_good.
+/// Down: ->danger dnto_danger, ->poor dnto_poor, ->norm dnto_norm.
+pub fn crowd_reaction_kind(old_state: u32, new_state: u32) -> i32 {
+    let o = crowd_reaction_effective(old_state)
+    let n = crowd_reaction_effective(new_state)
+    if n > o {
+        if n == CROWD_STATE_POOR { return CROWD_REACTION_UPTO_POOR.to_i32() }
+        if n == CROWD_STATE_NORM { return CROWD_REACTION_UPTO_NORM.to_i32() }
+        return CROWD_REACTION_UPTO_GOOD.to_i32()
+    }
+    if n < o {
+        if n == CROWD_STATE_DANGER { return CROWD_REACTION_DNTO_DANGER.to_i32() }
+        if n == CROWD_STATE_POOR { return CROWD_REACTION_DNTO_POOR.to_i32() }
+        if n == CROWD_STATE_NORM { return CROWD_REACTION_DNTO_NORM.to_i32() }
+    }
+    -1i32
+}
+
+/// Crowd reaction sample stem for (venue, kind), "" out of range.
+pub fn crowd_reaction_name(venue: u32, kind: u32) -> str {
+    if venue >= CROWD_VENUE_COUNT || kind >= CROWD_REACTION_KIND_COUNT { return "" }
+    "${CROWD_REACTION_PREFIX[venue.to_u64()]}${CROWD_REACTION_SUFFIX[kind.to_u64()]}"
+}
+
+/// Dynamic crowd-reaction event ID for (venue, kind), SFX_NONE when
+/// out of range.
+pub fn crowd_reaction_id(venue: u32, kind: u32) -> u32 {
+    if venue >= CROWD_VENUE_COUNT || kind >= CROWD_REACTION_KIND_COUNT { return SFX_NONE }
+    SFX_CROWD_REACTION_BASE + venue * CROWD_REACTION_KIND_COUNT + kind
+}
+
+/// Big-note variant index (0..4) for a zero-based big-note ordinal:
+/// the venue SerialGroupSeq waits, then plays the random group, so
+/// consecutive big notes rotate through the venue's variants.
+pub fn big_note_variant(ordinal: u32) -> u32 {
+    ordinal % BIG_NOTE_VARIANT_COUNT
+}
+
+/// Dynamic big-note event ID for (venue, zero-based ordinal),
+/// SFX_NONE out of range.
+pub fn big_note_event_id(venue: u32, ordinal: u32) -> u32 {
+    if venue >= CROWD_VENUE_COUNT { return SFX_NONE }
+    SFX_BIG_NOTE_BASE + venue * BIG_NOTE_VARIANT_COUNT + big_note_variant(ordinal)
+}
+
+/// Venue blewbignote sample stem for (venue, variant 0..4):
+/// blewbignote_v<venue+1>_<variant+1> (battle v1 .. stone v8).
+pub fn big_note_name(venue: u32, variant: u32) -> str {
+    if venue >= CROWD_VENUE_COUNT || variant >= BIG_NOTE_VARIANT_COUNT { return "" }
+    let ver = venue + 1u32
+    let idx = variant + 1u32
+    "blewbignote_v${ver}_${idx}"
+}
+
+// ---- star-awarded / gem-hit / crowd-win / clap helpers (g3) ----------------
+
+/// Star-awarded event ID for a zero-based completed-phrase ordinal:
+/// rotates through the bank's sp_awarded1..4 slides.
+pub fn star_awarded_id(ordinal: u32) -> u32 {
+    SFX_STAR_AWARDED_BASE + (ordinal % STAR_AWARDED_COUNT)
+}
+
+/// Gem-hit sparkle event ID for the current combo count: rotates
+/// through the bank's sp_gemhit1..4 cues so consecutive star gems /
+/// deployed-star hits do not repeat one identical sample.
+pub fn gemhit_event_id(combo: u32) -> u32 {
+    SFX_GEMHIT_BASE + (combo % GEMHIT_COUNT)
+}
+
+/// File stem of the star-awarded slide for variant 0..3, "" else.
+pub fn star_awarded_name(variant: u32) -> str {
+    if variant >= STAR_AWARDED_COUNT { return "" }
+    if variant == 0u32 { return "sp_awarded1" }
+    if variant == 1u32 { return "sp_awarded2" }
+    if variant == 2u32 { return "sp_awarded3" }
+    "sp_awarded4"
+}
+
+/// File stem of the gem-hit sparkle for variant 0..3, "" out of range.
+pub fn gemhit_name(variant: u32) -> str {
+    if variant >= GEMHIT_COUNT { return "" }
+    if variant == 0u32 { return "sp_gemhit1" }
+    if variant == 1u32 { return "sp_gemhit2" }
+    if variant == 2u32 { return "sp_gemhit3" }
+    "sp_gemhit4"
+}
+
+/// Per-venue crowd-win sample stems (crowd_v<N>_win; fest/stone share
+/// the v5 recording, matching the reaction prefixes above).
+pub const CROWD_WIN_STEMS: [str; 8] = ["crowd_v1_win", "crowd_v2_win", "crowd_s2_win", "crowd_v3_win", "crowd_v4_win", "crowd_v5_win", "crowd_v6_win", "crowd_v5_win"]
+
+/// Crowd-win one-shot event ID for a venue, SFX_NONE out of range.
+pub fn crowd_win_id(venue: u32) -> u32 {
+    if venue >= CROWD_VENUE_COUNT { return SFX_NONE }
+    SFX_CROWD_WIN_BASE + venue
+}
+
+/// Crowd-win sample stem for a venue, "" out of range.
+pub fn crowd_win_name(venue: u32) -> str {
+    if venue >= CROWD_VENUE_COUNT { return "" }
+    CROWD_WIN_STEMS[venue.to_u64()]
+}
+
+/// Per-venue clap sample stems (clap_v<N>_1..6, small2 clap_s2_*;
+/// fest/stone share the v5 recordings).
+pub const CLAP_STEM_PREFIX: [str; 8] = ["clap_v1_", "clap_v2_", "clap_s2_", "clap_v3_", "clap_v4_", "clap_v5_", "clap_v6_", "clap_v5_"]
+
+/// Clap sample stem for (venue, variant 0..5), "" out of range.
+pub fn clap_name(venue: u32, variant: u32) -> str {
+    if venue >= CROWD_VENUE_COUNT || variant >= CLAP_VARIANT_COUNT { return "" }
+    "${CLAP_STEM_PREFIX[venue.to_u64()]}${variant + 1u32}"
+}
+
+/// Dynamic clap event ID for (venue, beat index): the variant rotates
+/// by beat so the sequence covers the bank's clap1..6 group.
+pub fn clap_event_id(venue: u32, beat_index: u32) -> u32 {
+    if venue >= CROWD_VENUE_COUNT { return SFX_NONE }
+    SFX_CLAP_BASE + venue * CLAP_VARIANT_COUNT + (beat_index % CLAP_VARIANT_COUNT)
+}
+
+/// Clap gains (permille) per venue: the average linear gain of the
+/// venue bank clap cue's two layers (battle -6.94/-9.12 dB, small1/2
+/// -5.19, big -4.44, theatre -9.12, fest/arena/stone -10.5), the same
+/// averaging the crowd-reaction table uses for its two-layer cues.
+/// One centred host voice per clap (the layers are hard L/R twins).
+pub const CLAP_GAIN_MILLI: [u32; 8] = [400u32, 550u32, 550u32, 600u32, 350u32, 300u32, 300u32, 300u32]
+
+/// Clap gain (permille) for a venue, 0 out of range.
+pub fn clap_gain_milli(venue: u32) -> u32 {
+    if venue >= CROWD_VENUE_COUNT { return 0u32 }
+    CLAP_GAIN_MILLI[venue.to_u64()]
+}
+
+/// Beat index on the port's 500 ms grid for a song-clock time.
+pub fn clap_beat_index(play_ms: u32) -> u32 {
+    play_ms / CLAP_BEAT_MS
+}
+
+/// Star-mode clap scheduling (game.dtb `beat` + CLAP_DELAY_BEATS):
+/// due when star power is active and the beat index advanced past
+/// `last_beat`. A backwards jump (chart restart, practice rewind)
+/// re-arms without firing. Returns (due, beat to latch); callers
+/// latch the returned index every frame while playing.
+pub fn clap_due(play_ms: u32, sp_active: bool, last_beat: u32) -> (bool, u32) {
+    let beat = clap_beat_index(play_ms)
+    if beat < last_beat { return (false, beat) }
+    if !sp_active { return (false, beat) }
+    if beat == last_beat { return (false, beat) }
+    (true, beat)
+}
+
+// ---- dynamic metamusic / encore / crowd-intro streams --------------------
+
+/// Metamusic stream name for index 0..8 (synth.dtb order, via
+/// sfx_meta METAMUSIC_NAMES), "" out of range.
+pub fn metaloop_name(idx: u32) -> str {
+    if idx >= METALOOP_COUNT || idx.to_u64() >= sfx_meta.METAMUSIC_COUNT { return "" }
+    sfx_meta.METAMUSIC_NAMES[idx.to_u64()]
+}
+
+pub fn metaloop_start_id(idx: u32) -> u32 {
+    if idx >= METALOOP_COUNT { return SFX_NONE }
+    SFX_METALOOP_START_BASE + idx
+}
+
+pub fn metaloop_stop_id(idx: u32) -> u32 {
+    if idx >= METALOOP_COUNT { return SFX_NONE }
+    SFX_METALOOP_STOP_BASE + idx
+}
+
+/// Rotation pick for menu-music starts: returns (index to play, next
+/// index to store). Starts at metaloop1_warpigs and advances through
+/// the synth.dtb list, wrapping after the last loop.
+pub fn metaloop_pick(next: u32) -> (u32, u32) {
+    let idx = if next >= METALOOP_COUNT { 0u32 } else { next }
+    let following = if idx + 1u32 >= METALOOP_COUNT { 0u32 } else { idx + 1u32 }
+    (idx, following)
+}
+
+fn venue_name(venue: u32) -> str {
+    if venue >= CROWD_VENUE_COUNT { return "" }
+    songs.VENUES[venue.to_u64()]
+}
+
+/// Per-venue crowd intro one-shot name (`<venue>_crowd_intro`).
+pub fn crowd_intro_name(venue: u32) -> str {
+    let v = venue_name(venue)
+    if v == "" { return "" }
+    "${v}_crowd_intro"
+}
+
+/// One-shot event ID playing <venue>_crowd_intro at song start.
+pub fn crowd_intro_id(venue: u32) -> u32 {
+    if venue >= CROWD_VENUE_COUNT { return SFX_NONE }
+    SFX_CROWD_INTRO_BASE + venue
+}
+
+/// Per-venue encore intro/outro stream names.
+pub fn encore_intro_name(venue: u32) -> str {
+    let v = venue_name(venue)
+    if v == "" { return "" }
+    "${v}_encore_intro"
+}
+
+pub fn encore_outro_name(venue: u32) -> str {
+    let v = venue_name(venue)
+    if v == "" { return "" }
+    "${v}_encore_outro"
+}
+
+pub fn encore_intro_start_id(venue: u32) -> u32 {
+    if venue >= CROWD_VENUE_COUNT { return SFX_NONE }
+    SFX_ENCORE_INTRO_START_BASE + venue
+}
+
+pub fn encore_intro_stop_id(venue: u32) -> u32 {
+    if venue >= CROWD_VENUE_COUNT { return SFX_NONE }
+    SFX_ENCORE_INTRO_STOP_BASE + venue
+}
+
+pub fn encore_outro_start_id(venue: u32) -> u32 {
+    if venue >= CROWD_VENUE_COUNT { return SFX_NONE }
+    SFX_ENCORE_OUTRO_START_BASE + venue
+}
+
+pub fn encore_outro_stop_id(venue: u32) -> u32 {
+    if venue >= CROWD_VENUE_COUNT { return SFX_NONE }
+    SFX_ENCORE_OUTRO_STOP_BASE + venue
+}
+
+/// Venue-dtb stream volume (dB) for a generated crowd stream id
+/// (sfx_meta CROWD_DB_X10), or f32 large sentinel handling: returns
+/// false via `found` semantics encoded as a huge dB when the stream
+/// has no volume on disc (wingame) or does not exist.
+pub fn crowd_stream_db(name: str) -> (f32, bool) {
+    let i = 0u64
+    while i < sfx_meta.CROWD_COUNT {
+        if sfx_meta.CROWD_IDS[i] == name {
+            let dbx = sfx_meta.CROWD_DB_X10[i]
+            if dbx == 9999i16 { return (0.0, false) }
+            return (dbx.to_f32() / 10.0, true)
+        }
+        i += 1u64
+    }
+    (0.0, false)
+}
+
+/// Seamless loop window (ms) for a generated crowd stream
+/// (sfx_meta CROWD_LOOP_*_MS; encore_outro only), (0,0) when the
+/// stream loops whole-file or does not exist.
+pub fn crowd_loop_ms(name: str) -> (u32, u32) {
+    let i = 0u64
+    while i < sfx_meta.CROWD_COUNT {
+        if sfx_meta.CROWD_IDS[i] == name {
+            return (sfx_meta.CROWD_LOOP_START_MS[i], sfx_meta.CROWD_LOOP_END_MS[i])
+        }
+        i += 1u64
+    }
+    (0u32, 0u32)
+}
+
+/// Gain (permille) for a generated crowd stream: its venue-dtb volume
+/// plus the sound.dtb crowd_volume bus (-2 dB). Streams with no disc
+/// volume (wingame) fall back to the crowd bus alone.
+pub fn crowd_stream_gain_milli(name: str) -> u32 {
+    let (db, found) = crowd_stream_db(name)
+    let total = if found { db + CROWD_VOLUME_DB } else { CROWD_VOLUME_DB }
+    (gh.orig.audio_linear_gain(total) * 1000.0).to_u32()
+}
+
+/// Peak gain (permille) for a generated crowd stream: its venue-dtb
+/// Peak volume (sfx_meta CROWD_PEAK_DB_X10; only the shared `good`
+/// streams carry one) plus the crowd bus. Streams without a Peak
+/// entry fall back to their Great gain.
+pub fn crowd_stream_peak_gain_milli(name: str) -> u32 {
+    let i = 0u64
+    while i < sfx_meta.CROWD_COUNT {
+        if sfx_meta.CROWD_IDS[i] == name {
+            let dbx = sfx_meta.CROWD_PEAK_DB_X10[i]
+            if dbx == 9999i16 { return crowd_stream_gain_milli(name) }
+            let db = dbx.to_f32() / 10.0 + CROWD_VOLUME_DB
+            return (gh.orig.audio_linear_gain(db) * 1000.0).to_u32()
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+/// Peak-state crowd-loop gain for a venue (the `good` file at its
+/// Peak volume + crowd bus).
+pub fn crowd_peak_gain_milli(venue: u32) -> u32 {
+    if venue >= CROWD_VENUE_COUNT { return 0u32 }
+    crowd_stream_peak_gain_milli(crowd_loop_name(venue, CROWD_STATE_GOOD))
+}
+
+/// sound.dtb crowd_audio_delay in ms (1 s): the per-venue crowd level
+/// loop starts this long after song start, under the crowd intro.
+pub fn crowd_audio_delay_ms() -> u32 {
+    gh.orig.default_sound().crowd_audio_delay_s * 1000u32
+}
+
+/// Countdown step for the crowd-start delay (saturating).
+pub fn crowd_delay_step(remaining_ms: u32, dt_ms: u32) -> u32 {
+    if dt_ms >= remaining_ms { 0u32 } else { remaining_ms - dt_ms }
+}
+
+// ---- per-event gain balance (canonical; hosts mirror these values) --------
+// Gains are permille (1000 = unity) applied on top of the fx ladder
+// (gh_fx_gain, so mute_fx still silences everything) and the master gain
+// in both hosts. Levels are tuned against the song stems:
+//
+// * Menu cues (button_*) sit at 0.55-0.70: the bank cue layers are
+//   0 dB, but at 0.9 they were harsh over the song-select preview.
+// * Miss/streak cues stay clear of the stems (0.80-0.85 / 0.40-0.65):
+//   the guitar stem ducks on a miss, so the cue must carry the feedback.
+// * Star cues follow the manifest layer volumes where the banks pin
+//   them (sp_gemhit layers -13.1 dB -> 0.25; sp_deploystart -8 dB ->
+//   0.40) boosted slightly for audibility over the stems.
+// * Crowd loops are a subtle bed: per-venue/state gains come from the
+//   venue dtb volume column in docs/sfx_audio_manifest.md plus the
+//   sound.dtb crowd_volume (-2 dB), i.e. 0.16-0.40 rather than the old
+//   flat 0.35-0.45.
+pub const GAIN_MENU_MOVE_MILLI: u32 = 550u32
+pub const GAIN_MENU_CONFIRM_MILLI: u32 = 600u32
+pub const GAIN_MENU_BACK_MILLI: u32 = 600u32
+pub const GAIN_NOTE_HIT_MILLI: u32 = 250u32
+pub const GAIN_NOTE_MISS_MILLI: u32 = 850u32
+pub const GAIN_NOTE_OVERSTRUM_MILLI: u32 = 800u32
+pub const GAIN_STAR_READY_MILLI: u32 = 650u32
+pub const GAIN_STAR_DEPLOY_MILLI: u32 = 600u32
+pub const GAIN_STAR_END_MILLI: u32 = 750u32
+pub const GAIN_SONG_FAIL_MILLI: u32 = 720u32
+pub const GAIN_SONG_FINISH_MILLI: u32 = 650u32
+pub const GAIN_CROWD_CHEER_MILLI: u32 = 450u32
+pub const GAIN_BIG_NOTE_MILLI: u32 = 600u32
+pub const GAIN_MENU_ERROR_MILLI: u32 = 650u32
+pub const GAIN_SONG_START_MILLI: u32 = 700u32
+pub const GAIN_SLIDER_MILLI: u32 = 650u32
+pub const GAIN_SLIDER_FX_MILLI: u32 = 500u32
+pub const GAIN_CROWD_LOOP_MILLI: u32 = 240u32
+pub const GAIN_STAR_LOOP_MILLI: u32 = 400u32
+// synth.dtb metamusic volume -6 dB -> 0.501 linear (hosts also apply
+// the fx + master gains, master being -1.5 dB at unity ladder).
+pub const GAIN_MENU_MUSIC_MILLI: u32 = 501u32
+// Credits stream rides the same music bus assumption (-6 dB); the
+// tutorial bkgd_music centre layer is -6.02 dB (~0.500); the
+// postshow_loop cue layers are -4.44 dB (~0.600); wingame has no disc
+// volume, so it takes the crowd bus (-2 dB -> 0.794) alone.
+pub const GAIN_CREDITS_MILLI: u32 = 501u32
+pub const GAIN_TUT_BACKING_MILLI: u32 = 500u32
+// bkgd_hum cue layers are -18 dB -> 0.126 linear; the wrapup stings
+// are single-layer bank cues with no disc volume (tutorial_bed gain).
+pub const GAIN_TUT_HUM_MILLI: u32 = 126u32
+pub const GAIN_TUT_STING_MILLI: u32 = 800u32
+pub const GAIN_POSTSHOW_MILLI: u32 = 600u32
+pub const GAIN_WINGAME_MILLI: u32 = 794u32
+pub const GAIN_STREAK_BROKEN_2X_MILLI: u32 = 400u32
+pub const GAIN_STREAK_BROKEN_3X_MILLI: u32 = 500u32
+pub const GAIN_STREAK_BROKEN_4X_MILLI: u32 = 650u32
+pub const GAIN_TUTORIAL_VO_MILLI: u32 = 900u32
+// sp_awarded cue layers are -2 dB x2 (average 0.79); sp_gemhit layers
+// are -13.1/-13.2 dB (0.22-0.25, same as the legacy NOTE_HIT gain);
+// meter_slide layers are 0/-1.94 dB (average 0.90, taken at 0.80 as a
+// HUD tick); crowd-win layers are mostly -3.1 dB (0.70, taken at 0.65
+// since the shipped file is only the win sample of the multi-layer
+// cue).
+pub const GAIN_STAR_AWARDED_MILLI: u32 = 790u32
+pub const GAIN_GEMHIT_MILLI: u32 = 250u32
+pub const GAIN_METER_SLIDE_MILLI: u32 = 800u32
+pub const GAIN_CROWD_WIN_MILLI: u32 = 650u32
+
+// Venue crowd-stream volumes (dB), indexed venue*4+state (danger, poor,
+// norm, good) from docs/sfx_audio_manifest.md "Crowd streams".
+pub const CROWD_VENUE_DB: [f32; 32] = [
+    -6.0, -7.5, -9.0, -9.0,
+    -9.0, -9.0, -11.5, -9.0,
+    -10.5, -8.5, -12.0, -8.5,
+    -10.5, -10.5, -14.0, -10.5,
+    -10.5, -10.5, -12.0, -9.0,
+    -12.0, -12.0, -12.0, -9.0,
+    -12.0, -12.0, -12.0, -12.0,
+    -10.5, -10.5, -14.0, -10.5,
+]
+pub const CROWD_VOLUME_DB: f32 = -2.0 // sound.dtb crowd_volume
+
+/// Crowd-loop bed gain (permille) for a venue/state: venue stream volume
+/// plus the global crowd_volume bus, both from the original data. The
+/// venue volume now resolves through the generated sfx_meta CROWD_DB_X10
+/// table (tools/build_sfx_assets.py) instead of the hand-copied
+/// CROWD_VENUE_DB above, which is kept as the readable reference.
+pub fn crowd_loop_gain_milli(venue: u32, state: u32) -> u32 {
+    if venue >= CROWD_VENUE_COUNT || state > CROWD_STATE_PEAK { return 0u32 }
+    if state == CROWD_STATE_PEAK { return crowd_peak_gain_milli(venue) }
+    let name = crowd_loop_name(venue, state)
+    crowd_stream_gain_milli(name)
+}
+
+/// Per-event gain (permille) for an event ID; loop-stop pairs share the
+/// start gain and SFX_TUTORIAL_STOP/unknown IDs are 0 (no file plays).
+pub fn sfx_gain_milli(id: u32) -> u32 {
+    if id >= SFX_CROWD_START_BASE && id < SFX_CROWD_START_BASE + 32u32 {
+        let ix = id - SFX_CROWD_START_BASE
+        return crowd_loop_gain_milli(ix / 4u32, ix % 4u32)
+    }
+    if id >= SFX_CROWD_STOP_BASE && id < SFX_CROWD_STOP_BASE + 32u32 {
+        let ix = id - SFX_CROWD_STOP_BASE
+        return crowd_loop_gain_milli(ix / 4u32, ix % 4u32)
+    }
+    if id >= SFX_METALOOP_START_BASE && id < SFX_METALOOP_START_BASE + METALOOP_COUNT { return GAIN_MENU_MUSIC_MILLI }
+    if id >= SFX_METALOOP_STOP_BASE && id < SFX_METALOOP_STOP_BASE + METALOOP_COUNT { return GAIN_MENU_MUSIC_MILLI }
+    if id >= SFX_ENCORE_INTRO_START_BASE && id < SFX_ENCORE_INTRO_START_BASE + CROWD_VENUE_COUNT {
+        return crowd_stream_gain_milli(encore_intro_name(id - SFX_ENCORE_INTRO_START_BASE))
+    }
+    if id >= SFX_ENCORE_INTRO_STOP_BASE && id < SFX_ENCORE_INTRO_STOP_BASE + CROWD_VENUE_COUNT {
+        return crowd_stream_gain_milli(encore_intro_name(id - SFX_ENCORE_INTRO_STOP_BASE))
+    }
+    if id >= SFX_CROWD_INTRO_BASE && id < SFX_CROWD_INTRO_BASE + CROWD_VENUE_COUNT {
+        return crowd_stream_gain_milli(crowd_intro_name(id - SFX_CROWD_INTRO_BASE))
+    }
+    if id >= SFX_ENCORE_OUTRO_START_BASE && id < SFX_ENCORE_OUTRO_START_BASE + CROWD_VENUE_COUNT {
+        return crowd_stream_gain_milli(encore_outro_name(id - SFX_ENCORE_OUTRO_START_BASE))
+    }
+    if id >= SFX_ENCORE_OUTRO_STOP_BASE && id < SFX_ENCORE_OUTRO_STOP_BASE + CROWD_VENUE_COUNT {
+        return crowd_stream_gain_milli(encore_outro_name(id - SFX_ENCORE_OUTRO_STOP_BASE))
+    }
+    if id >= SFX_CROWD_PEAK_START_BASE && id < SFX_CROWD_PEAK_START_BASE + CROWD_VENUE_COUNT {
+        return crowd_peak_gain_milli(id - SFX_CROWD_PEAK_START_BASE)
+    }
+    if id >= SFX_CROWD_PEAK_STOP_BASE && id < SFX_CROWD_PEAK_STOP_BASE + CROWD_VENUE_COUNT {
+        return crowd_peak_gain_milli(id - SFX_CROWD_PEAK_STOP_BASE)
+    }
+    if id >= SFX_CROWD_REACTION_BASE && id < SFX_CROWD_REACTION_BASE + CROWD_VENUE_COUNT * CROWD_REACTION_KIND_COUNT {
+        return CROWD_REACTION_GAIN_MILLI[(id - SFX_CROWD_REACTION_BASE).to_u64()]
+    }
+    if id >= SFX_BIG_NOTE_BASE && id < SFX_BIG_NOTE_BASE + CROWD_VENUE_COUNT * BIG_NOTE_VARIANT_COUNT {
+        return GAIN_BIG_NOTE_MILLI
+    }
+    if id >= SFX_CROWD_WIN_BASE && id < SFX_CROWD_WIN_BASE + CROWD_VENUE_COUNT {
+        return GAIN_CROWD_WIN_MILLI
+    }
+    if id >= SFX_CLAP_BASE && id < SFX_CLAP_BASE + CROWD_VENUE_COUNT * CLAP_VARIANT_COUNT {
+        return clap_gain_milli((id - SFX_CLAP_BASE) / CLAP_VARIANT_COUNT)
+    }
+    if id >= SFX_STAR_AWARDED_BASE && id < SFX_STAR_AWARDED_BASE + STAR_AWARDED_COUNT { return GAIN_STAR_AWARDED_MILLI }
+    if id >= SFX_GEMHIT_BASE && id < SFX_GEMHIT_BASE + GEMHIT_COUNT { return GAIN_GEMHIT_MILLI }
+    if id == SFX_METER_SLIDE { return GAIN_METER_SLIDE_MILLI }
+    if id == SFX_TUT_HUM_START || id == SFX_TUT_HUM_STOP { return GAIN_TUT_HUM_MILLI }
+    if id == SFX_CREDITS_START || id == SFX_CREDITS_STOP { return GAIN_CREDITS_MILLI }
+    if id == SFX_TUT_BACKING_START || id == SFX_TUT_BACKING_STOP { return GAIN_TUT_BACKING_MILLI }
+    if id == SFX_TUT_COMPLETE_STING || id == SFX_TUT_LETSROCK_STING { return GAIN_TUT_STING_MILLI }
+    if id == SFX_POSTSHOW_START || id == SFX_POSTSHOW_STOP { return GAIN_POSTSHOW_MILLI }
+    if id == SFX_WINGAME_START || id == SFX_WINGAME_STOP { return GAIN_WINGAME_MILLI }
+    if id >= SFX_TUTORIAL_LESSON_BASE && id < SFX_TUTORIAL_LESSON_BASE + SFX_TUTORIAL_LESSON_COUNT { return GAIN_TUTORIAL_VO_MILLI }
+    if id >= SFX_TUTORIAL_VO_BASE && id < SFX_TUTORIAL_VO_BASE + SFX_TUTORIAL_VO_COUNT { return GAIN_TUTORIAL_VO_MILLI }
+    if id == SFX_MENU_MOVE { return GAIN_MENU_MOVE_MILLI }
+    if id == SFX_MENU_CONFIRM { return GAIN_MENU_CONFIRM_MILLI }
+    if id == SFX_MENU_BACK { return GAIN_MENU_BACK_MILLI }
+    if id == SFX_NOTE_HIT { return GAIN_NOTE_HIT_MILLI }
+    if id == SFX_NOTE_MISS { return GAIN_NOTE_MISS_MILLI }
+    if id == SFX_NOTE_OVERSTRUM { return GAIN_NOTE_OVERSTRUM_MILLI }
+    if id == SFX_STAR_READY { return GAIN_STAR_READY_MILLI }
+    if id == SFX_STAR_DEPLOY { return GAIN_STAR_DEPLOY_MILLI }
+    if id == SFX_STAR_END { return GAIN_STAR_END_MILLI }
+    if id == SFX_PAUSE_OPEN { return GAIN_MENU_BACK_MILLI }
+    if id == SFX_PAUSE_RESUME { return GAIN_MENU_CONFIRM_MILLI }
+    if id == SFX_SONG_FAIL { return GAIN_SONG_FAIL_MILLI }
+    if id == SFX_SONG_FINISH { return GAIN_SONG_FINISH_MILLI }
+    if id == SFX_CROWD_CHEER { return GAIN_CROWD_CHEER_MILLI }
+    if id == SFX_BIG_NOTE { return GAIN_BIG_NOTE_MILLI }
+    if id == SFX_MENU_ERROR { return GAIN_MENU_ERROR_MILLI }
+    if id == SFX_SONG_START { return GAIN_SONG_START_MILLI }
+    if id == SFX_SLIDER_BAND { return GAIN_SLIDER_MILLI }
+    if id == SFX_SLIDER_GTR { return GAIN_SLIDER_MILLI }
+    if id == SFX_SLIDER_FX { return GAIN_SLIDER_FX_MILLI }
+    if id == SFX_CROWD_LOOP_START || id == SFX_CROWD_LOOP_STOP { return GAIN_CROWD_LOOP_MILLI }
+    if id == SFX_STAR_LOOP_START || id == SFX_STAR_LOOP_STOP { return GAIN_STAR_LOOP_MILLI }
+    if id == SFX_MENU_MUSIC_START || id == SFX_MENU_MUSIC_STOP { return GAIN_MENU_MUSIC_MILLI }
+    if id == SFX_STREAK_BROKEN_2X { return GAIN_STREAK_BROKEN_2X_MILLI }
+    if id == SFX_STREAK_BROKEN_3X { return GAIN_STREAK_BROKEN_3X_MILLI }
+    if id == SFX_STREAK_BROKEN_4X { return GAIN_STREAK_BROKEN_4X_MILLI }
+    if id == SFX_TUTORIAL_INTRO { return GAIN_TUTORIAL_VO_MILLI }
+    if id == SFX_TUTORIAL_BACKING_0 || id == SFX_TUTORIAL_BACKING_1 || id == SFX_TUTORIAL_BACKING_2 { return 350u32 }
+    if id == SFX_TRACK_UNFURL { return GAIN_BIG_NOTE_MILLI }
+    if id == SFX_TRACK_EXPLODE { return GAIN_BIG_NOTE_MILLI }
+    if id >= SFX_META_PEOPLE_BASE && id < SFX_META_PEOPLE_BASE + SFX_META_PEOPLE_COUNT { return 350u32 }
+    if id == SFX_TUNING_COMPLETE { return GAIN_TUTORIAL_VO_MILLI }
+    0u32
+}
+
+/// Stereo pan in centi-units (-100 = full left, +100 = full right) for
+/// an event ID, from the bank layer data in
+/// docs/sfx_audio_manifest.md (single-sample cue aliases + multi-layer
+/// tables). The shipped sample files are mono (layers not baked, see
+/// tools/build_sfx_assets.py), so hosts apply this pan at playback.
+/// Most mapped cues are a single centred layer or symmetric L/R layer
+/// pairs (width collapses to centre on a mono file) and stay 0; only
+/// sp_available/sp_depleted pin a dominant off-centre pan (first
+/// layer pan +0.25, second layer hard right at lower level) in the
+/// manifest. Crowd/menu streams are stereo recordings (pan baked).
+pub fn sfx_pan_centi(id: u32) -> i32 {
+    if id == SFX_STAR_READY { return 25i32 }
+    if id == SFX_STAR_END { return 25i32 }
+    0i32
+}
+
+fn crowd_range_index(id: u32) -> u32 {
+    id - SFX_CROWD_START_BASE
+}
+
+/// File basename (without `.ogg`) for an event ID, or "" for unknown IDs.
+/// Fixed IDs map semantic events to the real sfx_meta files (see file
+/// header); dynamic crowd IDs resolve to `<venue>_crowd_<state>`.
+/// Hosts mirror this table; keep the two in sync
+/// (docs/audio_sfx_integration.md). Loop-stop IDs return the loop's
+/// file name (the hosts use it only as the stop key, never loading it).
+pub fn sfx_name(id: u32) -> str {
+    if id >= SFX_CROWD_START_BASE && id < SFX_CROWD_START_BASE + 32u32 {
+        let ix = crowd_range_index(id)
+        return crowd_loop_name(ix / 4u32, ix % 4u32)
+    }
+    if id >= SFX_CROWD_STOP_BASE && id < SFX_CROWD_STOP_BASE + 32u32 {
+        let ix = id - SFX_CROWD_STOP_BASE
+        return crowd_loop_name(ix / 4u32, ix % 4u32)
+    }
+    if id >= SFX_METALOOP_START_BASE && id < SFX_METALOOP_START_BASE + METALOOP_COUNT {
+        return metaloop_name(id - SFX_METALOOP_START_BASE)
+    }
+    if id >= SFX_METALOOP_STOP_BASE && id < SFX_METALOOP_STOP_BASE + METALOOP_COUNT {
+        return metaloop_name(id - SFX_METALOOP_STOP_BASE)
+    }
+    if id >= SFX_ENCORE_INTRO_START_BASE && id < SFX_ENCORE_INTRO_START_BASE + CROWD_VENUE_COUNT {
+        return encore_intro_name(id - SFX_ENCORE_INTRO_START_BASE)
+    }
+    if id >= SFX_ENCORE_INTRO_STOP_BASE && id < SFX_ENCORE_INTRO_STOP_BASE + CROWD_VENUE_COUNT {
+        return encore_intro_name(id - SFX_ENCORE_INTRO_STOP_BASE)
+    }
+    if id >= SFX_CROWD_INTRO_BASE && id < SFX_CROWD_INTRO_BASE + CROWD_VENUE_COUNT {
+        return crowd_intro_name(id - SFX_CROWD_INTRO_BASE)
+    }
+    if id >= SFX_ENCORE_OUTRO_START_BASE && id < SFX_ENCORE_OUTRO_START_BASE + CROWD_VENUE_COUNT {
+        return encore_outro_name(id - SFX_ENCORE_OUTRO_START_BASE)
+    }
+    if id >= SFX_ENCORE_OUTRO_STOP_BASE && id < SFX_ENCORE_OUTRO_STOP_BASE + CROWD_VENUE_COUNT {
+        return encore_outro_name(id - SFX_ENCORE_OUTRO_STOP_BASE)
+    }
+    if id >= SFX_CROWD_PEAK_START_BASE && id < SFX_CROWD_PEAK_START_BASE + CROWD_VENUE_COUNT {
+        return crowd_loop_name(id - SFX_CROWD_PEAK_START_BASE, CROWD_STATE_GOOD)
+    }
+    if id >= SFX_CROWD_PEAK_STOP_BASE && id < SFX_CROWD_PEAK_STOP_BASE + CROWD_VENUE_COUNT {
+        return crowd_loop_name(id - SFX_CROWD_PEAK_STOP_BASE, CROWD_STATE_GOOD)
+    }
+    if id >= SFX_CROWD_REACTION_BASE && id < SFX_CROWD_REACTION_BASE + CROWD_VENUE_COUNT * CROWD_REACTION_KIND_COUNT {
+        let ix = id - SFX_CROWD_REACTION_BASE
+        return crowd_reaction_name(ix / CROWD_REACTION_KIND_COUNT, ix % CROWD_REACTION_KIND_COUNT)
+    }
+    if id >= SFX_BIG_NOTE_BASE && id < SFX_BIG_NOTE_BASE + CROWD_VENUE_COUNT * BIG_NOTE_VARIANT_COUNT {
+        let ix = id - SFX_BIG_NOTE_BASE
+        return big_note_name(ix / BIG_NOTE_VARIANT_COUNT, ix % BIG_NOTE_VARIANT_COUNT)
+    }
+    if id >= SFX_CROWD_WIN_BASE && id < SFX_CROWD_WIN_BASE + CROWD_VENUE_COUNT {
+        return crowd_win_name(id - SFX_CROWD_WIN_BASE)
+    }
+    if id >= SFX_CLAP_BASE && id < SFX_CLAP_BASE + CROWD_VENUE_COUNT * CLAP_VARIANT_COUNT {
+        let ix = id - SFX_CLAP_BASE
+        return clap_name(ix / CLAP_VARIANT_COUNT, ix % CLAP_VARIANT_COUNT)
+    }
+    if id >= SFX_STAR_AWARDED_BASE && id < SFX_STAR_AWARDED_BASE + STAR_AWARDED_COUNT {
+        return star_awarded_name(id - SFX_STAR_AWARDED_BASE)
+    }
+    if id >= SFX_GEMHIT_BASE && id < SFX_GEMHIT_BASE + GEMHIT_COUNT {
+        return gemhit_name(id - SFX_GEMHIT_BASE)
+    }
+    if id == SFX_METER_SLIDE { return "meter_slide" }
+    if id == SFX_TUT_HUM_START || id == SFX_TUT_HUM_STOP { return "bkgd_hum" }
+    if id == SFX_CREDITS_START || id == SFX_CREDITS_STOP { return "credits" }
+    if id == SFX_TUT_BACKING_START || id == SFX_TUT_BACKING_STOP { return "bkgd_music" }
+    if id == SFX_TUT_COMPLETE_STING { return "s19901" }
+    if id == SFX_TUT_LETSROCK_STING { return "s19902" }
+    if id == SFX_POSTSHOW_START || id == SFX_POSTSHOW_STOP { return "postshow_loop" }
+    if id == SFX_WINGAME_START || id == SFX_WINGAME_STOP { return "wingame" }
+    if id >= SFX_TUTORIAL_LESSON_BASE && id < SFX_TUTORIAL_LESSON_BASE + SFX_TUTORIAL_LESSON_COUNT {
+        let flat = id - SFX_TUTORIAL_LESSON_BASE
+        if flat < 6u32 { return tutorial_lesson_vo_name(0u32, flat) }
+        if flat < 10u32 { return tutorial_lesson_vo_name(1u32, flat - 6u32) }
+        return tutorial_lesson_vo_name(2u32, flat - 10u32)
+    }
+    if id >= SFX_TUTORIAL_VO_BASE && id < SFX_TUTORIAL_VO_BASE + SFX_TUTORIAL_VO_COUNT {
+        return tutorial_vo_stream_name(id - SFX_TUTORIAL_VO_BASE)
+    }
+    if id == SFX_MENU_MOVE { return "button_toggle1" }
+    if id == SFX_MENU_CONFIRM { return "button_select1" }
+    if id == SFX_MENU_BACK { return "button_back1" }
+    if id == SFX_NOTE_HIT { return "sp_gemhit_elec1" }
+    if id == SFX_NOTE_MISS { return "miss_chink4" }
+    if id == SFX_NOTE_OVERSTRUM { return "miss_chink5" }
+    if id == SFX_STAR_READY { return "sp_available" }
+    if id == SFX_STAR_DEPLOY { return "sp_deployed" }
+    if id == SFX_STAR_END { return "sp_depleted" }
+    if id == SFX_PAUSE_OPEN { return "button_back1" }
+    if id == SFX_PAUSE_RESUME { return "button_select1" }
+    if id == SFX_SONG_FAIL { return "song_lose1" }
+    if id == SFX_SONG_FINISH { return "flush" }
+    if id == SFX_CROWD_CHEER { return "slider_crowd1" }
+    if id == SFX_BIG_NOTE { return "track_exp" }
+    if id == SFX_MENU_ERROR { return "button_error" }
+    if id == SFX_SONG_START { return "button_play1" }
+    if id == SFX_SLIDER_BAND { return "slider_band1" }
+    if id == SFX_SLIDER_GTR { return "slider_gtr1" }
+    if id == SFX_CROWD_LOOP_START { return "meta_crowdlp1" }
+    if id == SFX_CROWD_LOOP_STOP { return "meta_crowdlp1" }
+    if id == SFX_STAR_LOOP_START { return "sp_deploystart" }
+    if id == SFX_STAR_LOOP_STOP { return "sp_deploystart" }
+    if id == SFX_SLIDER_FX { return "slider_crowd1" }
+    if id == SFX_MENU_MUSIC_START { return "metaloop1_warpigs" }
+    if id == SFX_MENU_MUSIC_STOP { return "metaloop1_warpigs" }
+    if id == SFX_STREAK_BROKEN_2X { return "streak_broken_2x" }
+    if id == SFX_STREAK_BROKEN_3X { return "streak_broken_3x" }
+    if id == SFX_STREAK_BROKEN_4X { return "streak_broken_4x" }
+    if id == SFX_TUTORIAL_INTRO { return "tutorial/eng/v10001" }
+    if id == SFX_TUTORIAL_BACKING_0 { return "tutorial102" }
+    if id == SFX_TUTORIAL_BACKING_1 { return "tutorial202" }
+    if id == SFX_TUTORIAL_BACKING_2 { return "tutorial205" }
+    if id == SFX_TRACK_UNFURL { return "track_unfurl" }
+    if id == SFX_TRACK_EXPLODE { return "track_exp" }
+    if id >= SFX_META_PEOPLE_BASE && id < SFX_META_PEOPLE_BASE + SFX_META_PEOPLE_COUNT {
+        let ix = id - SFX_META_PEOPLE_BASE + 1u32
+        if ix == 1u32 { return "meta_people1" }
+        if ix == 2u32 { return "meta_people2" }
+        if ix == 3u32 { return "meta_people3" }
+        if ix == 4u32 { return "meta_people4" }
+        if ix == 5u32 { return "meta_people5" }
+        return "meta_people6"
+    }
+    if id == SFX_TUNING_COMPLETE { return "tuning_complete" }
+    ""
+}
+
+/// True for loop-start/loop-stop IDs (hosts treat starts as looped plays
+/// and stops as "stop the matching loop", never as file loads).
+pub fn sfx_is_loop(id: u32) -> bool {
+    if id == SFX_CROWD_LOOP_START || id == SFX_CROWD_LOOP_STOP { return true }
+    if id == SFX_STAR_LOOP_START || id == SFX_STAR_LOOP_STOP { return true }
+    if id == SFX_MENU_MUSIC_START || id == SFX_MENU_MUSIC_STOP { return true }
+    if id == SFX_CREDITS_START || id == SFX_CREDITS_STOP { return true }
+    if id == SFX_TUT_BACKING_START || id == SFX_TUT_BACKING_STOP { return true }
+    if id == SFX_TUT_HUM_START || id == SFX_TUT_HUM_STOP { return true }
+    if id == SFX_POSTSHOW_START || id == SFX_POSTSHOW_STOP { return true }
+    if id == SFX_WINGAME_START || id == SFX_WINGAME_STOP { return true }
+    if id == SFX_TUTORIAL_BACKING_0 || id == SFX_TUTORIAL_BACKING_1 || id == SFX_TUTORIAL_BACKING_2 { return true }
+    if id >= SFX_CROWD_START_BASE && id < SFX_CROWD_START_BASE + 32u32 { return true }
+    if id >= SFX_CROWD_STOP_BASE && id < SFX_CROWD_STOP_BASE + 32u32 { return true }
+    if id >= SFX_METALOOP_START_BASE && id < SFX_METALOOP_START_BASE + METALOOP_COUNT { return true }
+    if id >= SFX_METALOOP_STOP_BASE && id < SFX_METALOOP_STOP_BASE + METALOOP_COUNT { return true }
+    if id >= SFX_ENCORE_INTRO_START_BASE && id < SFX_ENCORE_INTRO_START_BASE + CROWD_VENUE_COUNT { return true }
+    if id >= SFX_ENCORE_INTRO_STOP_BASE && id < SFX_ENCORE_INTRO_STOP_BASE + CROWD_VENUE_COUNT { return true }
+    if id >= SFX_ENCORE_OUTRO_START_BASE && id < SFX_ENCORE_OUTRO_START_BASE + CROWD_VENUE_COUNT { return true }
+    if id >= SFX_ENCORE_OUTRO_STOP_BASE && id < SFX_ENCORE_OUTRO_STOP_BASE + CROWD_VENUE_COUNT { return true }
+    if id >= SFX_CROWD_PEAK_START_BASE && id < SFX_CROWD_PEAK_START_BASE + CROWD_VENUE_COUNT { return true }
+    if id >= SFX_CROWD_PEAK_STOP_BASE && id < SFX_CROWD_PEAK_STOP_BASE + CROWD_VENUE_COUNT { return true }
+    false
+}
+
+/// Base loop name a loop event refers to (start and stop of a pair share
+/// it). Returns "" for non-loop IDs.
+pub fn sfx_loop_base(id: u32) -> str {
+    if id == SFX_CROWD_LOOP_START || id == SFX_CROWD_LOOP_STOP { return "meta_crowdlp1" }
+    if id == SFX_STAR_LOOP_START || id == SFX_STAR_LOOP_STOP { return "sp_deploystart" }
+    if id == SFX_MENU_MUSIC_START || id == SFX_MENU_MUSIC_STOP { return "metaloop1_warpigs" }
+    if id == SFX_CREDITS_START || id == SFX_CREDITS_STOP { return "credits" }
+    if id == SFX_TUT_BACKING_START || id == SFX_TUT_BACKING_STOP { return "bkgd_music" }
+    if id == SFX_TUT_HUM_START || id == SFX_TUT_HUM_STOP { return "bkgd_hum" }
+    if id == SFX_POSTSHOW_START || id == SFX_POSTSHOW_STOP { return "postshow_loop" }
+    if id == SFX_WINGAME_START || id == SFX_WINGAME_STOP { return "wingame" }
+    if sfx_is_loop(id) { return sfx_name(id) }
+    ""
+}
+
+/// Streak-broken cue for a multiplier about to be lost (2x/3x/4x, the
+/// streak_broken_*x bank cues); SFX_NONE below 2x so plain misses do
+/// not double-trigger.
+pub fn streak_broken_id(multiplier: i32) -> u32 {
+    if multiplier >= 4i32 { return SFX_STREAK_BROKEN_4X }
+    if multiplier >= 3i32 { return SFX_STREAK_BROKEN_3X }
+    if multiplier >= 2i32 { return SFX_STREAK_BROKEN_2X }
+    SFX_NONE
+}
+
+// ---- tutorial lesson VO (sfx_meta VO_* contract) ---------------------------
+// Flat lesson order (forums: group 0 = 6 basic, group 1 = 4 star-power,
+// group 2 = 4 advanced; see ui_practice tut_lesson_count). Each lesson's
+// intro VO key is its first tutorial_vo.dtb line; the name resolves to
+// that key's first stream via sfx_meta.VO_STREAM_START/VO_STREAM (the
+// same flattening tools/build_sfx_assets.py generated), "" for missing
+// streams / placeholder bleeps.
+pub const TUTORIAL_LESSON_VO_KEYS: [u32; 14] = [1u32, 8u32, 14u32, 19u32, 23u32, 28u32, 39u32, 42u32, 45u32, 54u32, 66u32, 71u32, 77u32, 80u32]
+
+/// Flat lesson index 0..13 for (group, idx), or -1 when out of range.
+pub fn tutorial_lesson_flat(group: u32, idx: u32) -> i32 {
+    if group == 0u32 && idx < 6u32 { return idx.to_i32() }
+    if group == 1u32 && idx < 4u32 { return (6u32 + idx).to_i32() }
+    if group == 2u32 && idx < 4u32 { return (10u32 + idx).to_i32() }
+    -1i32
+}
+
+/// Event ID that plays a lesson's intro VO line (SFX_NONE if invalid).
+pub fn tutorial_lesson_start_id(group: u32, idx: u32) -> u32 {
+    let flat = tutorial_lesson_flat(group, idx)
+    if flat < 0i32 { return SFX_NONE }
+    SFX_TUTORIAL_LESSON_BASE + flat.to_u32()
+}
+
+/// First stream file name (`tutorial/eng/<id>`) for a sfx_meta VO key
+/// index, or "" when the key has no playable stream.
+pub fn tutorial_vo_first_name(vo_index: u32) -> str {
+    if vo_index.to_u64() >= sfx_meta.VO_COUNT { return "" }
+    let start = sfx_meta.VO_STREAM_START[vo_index.to_u64()].to_u32()
+    let end = sfx_meta.VO_STREAM_START[(vo_index + 1u32).to_u64()].to_u32()
+    if start >= end { return "" }
+    let stream = sfx_meta.VO_STREAM[start.to_u64()].to_u32()
+    if stream == 65535u32 { return "" }
+    let sid = sfx_meta.TUTORIAL_IDS[stream.to_u64()]
+    if sid == "placeholder_bleep" { return "" }
+    "tutorial/eng/${sid}"
+}
+
+/// Lesson intro VO file name for (group, idx), or "" when invalid.
+pub fn tutorial_lesson_vo_name(group: u32, idx: u32) -> str {
+    let flat = tutorial_lesson_flat(group, idx)
+    if flat < 0i32 { return "" }
+    tutorial_vo_first_name(TUTORIAL_LESSON_VO_KEYS[flat.to_u64()])
+}
+
+/// File name (`tutorial/eng/<id>`) for a TUTORIAL_FILE stream index,
+/// or "" for out-of-range / placeholder-bleep streams.
+pub fn tutorial_vo_stream_name(stream: u32) -> str {
+    if stream.to_u64() >= sfx_meta.TUTORIAL_IDS.len() { return "" }
+    let sid = sfx_meta.TUTORIAL_IDS[stream.to_u64()]
+    if sid == "placeholder_bleep" { return "" }
+    "tutorial/eng/${sid}"
+}
+
+/// Event ID that plays a TUTORIAL_FILE stream index through the
+/// dynamic tutorial-VO range (SFX_NONE for placeholder/missing).
+pub fn tutorial_vo_event_id(stream: u32) -> u32 {
+    if tutorial_vo_stream_name(stream) == "" { return SFX_NONE }
+    SFX_TUTORIAL_VO_BASE + stream
+}
+
+/// Index of a tutorial_vo.dtb key in sfx_meta.VO_KEYS, or -1.
+pub fn tutorial_vo_key_index(key: str) -> i32 {
+    let i = 0u64
+    while i < sfx_meta.VO_COUNT {
+        if sfx_meta.VO_KEYS[i] == key { return i.to_i32() }
+        i += 1u64
+    }
+    -1i32
+}
+
+/// TUTORIAL_FILE stream index for the `offset`-th stream of VO key
+/// index `key_idx`, or -1 (the tuning_hit_vo / hit_vo ... banks are
+/// multi-stream keys; hosts/original pick one stream per play).
+pub fn tutorial_vo_key_stream(key_idx: u32, offset: u32) -> i32 {
+    if key_idx.to_u64() >= sfx_meta.VO_COUNT { return -1i32 }
+    let start = sfx_meta.VO_STREAM_START[key_idx.to_u64()].to_u32()
+    let end = sfx_meta.VO_STREAM_START[(key_idx + 1u32).to_u64()].to_u32()
+    if start + offset >= end { return -1i32 }
+    let stream = sfx_meta.VO_STREAM[(start + offset).to_u64()].to_u32()
+    if stream == 65535u32 { return -1i32 }
+    stream.to_i32()
+}
+
+@repr(C) @derive(Copy)
+pub struct SfxQueue {
+    pub ids: [u32; 32] = [0u32; 32],
+    pub head: u32 = 0u32,
+    pub count: u32 = 0u32,
+}
+
+/// Append an ID, dropping the oldest event when the ring is full (fresh
+/// audio triggers matter more than stale ones; hosts drain every frame).
+pub fn queue_push(mut q: SfxQueue, id: u32) {
+    if id == SFX_NONE { return }
+    let tail = (q.head + q.count) % QUEUE_CAPACITY
+    q.ids[tail.to_u64()] = id
+    if q.count >= QUEUE_CAPACITY {
+        q.head = (q.head + 1u32) % QUEUE_CAPACITY
+    } else {
+        q.count += 1u32
+    }
+}
+
+/// The i-th pending ID (0 = oldest), or SFX_NONE when out of range.
+pub fn queue_id_at(q: SfxQueue, i: u32) -> u32 {
+    if i >= q.count { return SFX_NONE }
+    q.ids[((q.head + i) % QUEUE_CAPACITY).to_u64()]
+}
+
+pub fn queue_count(q: SfxQueue) -> u32 { q.count }
+
+/// Drop up to `n` oldest events; returns how many were dropped.
+pub fn queue_drain(mut q: SfxQueue, n: u32) -> u32 {
+    let drained = if n < q.count { n } else { q.count }
+    q.head = (q.head + drained) % QUEUE_CAPACITY
+    q.count -= drained
+    if q.count == 0u32 { q.head = 0u32 }
+    drained
+}
+
+pub fn queue_clear(mut q: SfxQueue) {
+    q.head = 0u32
+    q.count = 0u32
+}
+
+// ---- gh.Game wrappers (used by game.blood; ui_flow can call trigger too) ----
+
+/// Queue a known event ID for the hosts. Unknown IDs are ignored so a
+/// ui_flow call site cannot wedge the queue with garbage.
+pub fn trigger(mut g: gh.Game, id: u32) {
+    // SFX_TUTORIAL_STOP / SFX_TUTORIAL_BACKING_STOP have no file name
+    // but are real host commands (stop all VO / backing loops).
+    if id != SFX_TUTORIAL_STOP && id != SFX_TUTORIAL_BACKING_STOP && sfx_name(id) == "" { return }
+    queue_push(mut g.audio_sfx_queue, id)
+}
+
+/// Start the menu-music (metamusic) loop exactly once, rotating
+/// through the synth.dtb list across starts: the latch in
+/// `sfx_menu_music` stores the playing index+1, `sfx_metaloop_next`
+/// the index the next start will play. Emits the dynamic per-loop
+/// start ID (300+idx); the legacy ID 25 still resolves to warpigs.
+pub fn menu_music_start(mut g: gh.Game) {
+    if g.sfx_menu_music != 0u8 { return }
+    let (idx, following) = metaloop_pick(g.sfx_metaloop_next.to_u32())
+    g.sfx_metaloop_next = following.to_u8()
+    g.sfx_menu_music = (idx + 1u32).to_u8()
+    let id = metaloop_start_id(idx)
+    if id != SFX_NONE { trigger(mut g, id) }
+}
+
+/// Stop the active metamusic loop (dynamic stop ID for the playing
+/// index), if any.
+pub fn menu_music_stop(mut g: gh.Game) {
+    if g.sfx_menu_music == 0u8 { return }
+    let idx = g.sfx_menu_music.to_u32() - 1u32
+    g.sfx_menu_music = 0u8
+    let id = metaloop_stop_id(idx)
+    if id != SFX_NONE { trigger(mut g, id) }
+}
+
+/// Start a loop exactly once until its stop fires (latched in Game).
+pub fn loop_start(mut g: gh.Game, id: u32) {
+    if id == SFX_CROWD_LOOP_START && g.sfx_crowd_loop == 0u8 {
+        g.sfx_crowd_loop = 1u8
+        trigger(mut g, id)
+    } else if id == SFX_STAR_LOOP_START && g.sfx_star_loop == 0u8 {
+        g.sfx_star_loop = 1u8
+        trigger(mut g, id)
+    } else if id == SFX_MENU_MUSIC_START {
+        menu_music_start(mut g)
+    }
+}
+
+/// Stop a loop if it was started (latched), emitting its stop event once.
+pub fn loop_stop(mut g: gh.Game, id: u32) {
+    if id == SFX_CROWD_LOOP_STOP && g.sfx_crowd_loop != 0u8 {
+        g.sfx_crowd_loop = 0u8
+        trigger(mut g, id)
+    } else if id == SFX_STAR_LOOP_STOP && g.sfx_star_loop != 0u8 {
+        g.sfx_star_loop = 0u8
+        trigger(mut g, id)
+    } else if id == SFX_MENU_MUSIC_STOP {
+        menu_music_stop(mut g)
+    }
+}
+
+// ---- panel/stream loop latches (credits/backing/postshow/wingame) ----
+// Direct one-shot start/stop pairs for panel-owned loops; each is
+// latched exactly once until its stop fires, like the loops above.
+
+pub fn credits_loop_start(mut g: gh.Game) {
+    if g.sfx_credits_loop == 0u8 {
+        g.sfx_credits_loop = 1u8
+        trigger(mut g, SFX_CREDITS_START)
+    }
+}
+
+pub fn credits_loop_stop(mut g: gh.Game) {
+    if g.sfx_credits_loop != 0u8 {
+        g.sfx_credits_loop = 0u8
+        trigger(mut g, SFX_CREDITS_STOP)
+    }
+}
+
+pub fn backing_loop_start(mut g: gh.Game) {
+    if g.sfx_backing_loop == 0u8 {
+        g.sfx_backing_loop = 1u8
+        trigger(mut g, SFX_TUT_BACKING_START)
+        // The bkgd_music cue's -18 dB bkgd_hum L/R side layers ride
+        // the same latch (one centred host voice, see SFX_TUT_HUM_*).
+        trigger(mut g, SFX_TUT_HUM_START)
+    }
+}
+
+pub fn backing_loop_stop(mut g: gh.Game) {
+    if g.sfx_backing_loop != 0u8 {
+        g.sfx_backing_loop = 0u8
+        trigger(mut g, SFX_TUT_BACKING_STOP)
+        trigger(mut g, SFX_TUT_HUM_STOP)
+    }
+}
+
+pub fn postshow_loop_start(mut g: gh.Game) {
+    if g.sfx_postshow_loop == 0u8 {
+        g.sfx_postshow_loop = 1u8
+        trigger(mut g, SFX_POSTSHOW_START)
+    }
+}
+
+pub fn postshow_loop_stop(mut g: gh.Game) {
+    if g.sfx_postshow_loop != 0u8 {
+        g.sfx_postshow_loop = 0u8
+        trigger(mut g, SFX_POSTSHOW_STOP)
+    }
+}
+
+pub fn wingame_loop_start(mut g: gh.Game) {
+    if g.sfx_wingame_loop == 0u8 {
+        g.sfx_wingame_loop = 1u8
+        trigger(mut g, SFX_WINGAME_START)
+    }
+}
+
+pub fn wingame_loop_stop(mut g: gh.Game) {
+    if g.sfx_wingame_loop != 0u8 {
+        g.sfx_wingame_loop = 0u8
+        trigger(mut g, SFX_WINGAME_STOP)
+    }
+}
+
+/// Start the per-venue encore intro loop (latched, with its venue).
+pub fn encore_intro_start(mut g: gh.Game, venue: u32) {
+    let id = encore_intro_start_id(venue)
+    if id == SFX_NONE || g.sfx_encore_active != 0u8 { return }
+    g.sfx_encore_venue = venue.to_u8()
+    g.sfx_encore_active = 1u8
+    trigger(mut g, id)
+}
+
+pub fn encore_intro_stop(mut g: gh.Game) {
+    if g.sfx_encore_active == 0u8 { return }
+    g.sfx_encore_active = 0u8
+    let id = encore_intro_stop_id(g.sfx_encore_venue.to_u32())
+    if id != SFX_NONE { trigger(mut g, id) }
+}
+
+/// Start the per-venue encore outro loop (latched; hosts loop its
+/// venue-dtb loop_ms window). The outro shares the encore venue latch
+/// with the intro: callers stop the intro first.
+pub fn encore_outro_start(mut g: gh.Game, venue: u32) {
+    let id = encore_outro_start_id(venue)
+    if id == SFX_NONE || g.sfx_outro_active != 0u8 { return }
+    g.sfx_encore_venue = venue.to_u8()
+    g.sfx_outro_active = 1u8
+    trigger(mut g, id)
+}
+
+pub fn encore_outro_stop(mut g: gh.Game) {
+    if g.sfx_outro_active == 0u8 { return }
+    g.sfx_outro_active = 0u8
+    let id = encore_outro_stop_id(g.sfx_encore_venue.to_u32())
+    if id != SFX_NONE { trigger(mut g, id) }
+}
+
+/// Fire the per-venue crowd intro one-shot (song start).
+pub fn crowd_intro_trigger(mut g: gh.Game, venue: u32) {
+    let id = crowd_intro_id(venue)
+    if id != SFX_NONE { trigger(mut g, id) }
+}
+
+/// Tick the crowd-start delay (sound.dtb crowd_audio_delay): returns
+/// true while the level loop should still be held off. Decrements
+/// the latched countdown by dt_ms (real frame dt, so practice sections
+/// starting mid-song still get the delay).
+pub fn crowd_delay_tick(mut g: gh.Game, dt_ms: u32) -> bool {
+    if g.sfx_crowd_delay_ms == 0u32 { return false }
+    g.sfx_crowd_delay_ms = crowd_delay_step(g.sfx_crowd_delay_ms, dt_ms)
+    g.sfx_crowd_delay_ms != 0u32
+}
+
+/// Stop the active dynamic venue crowd loop, if any (latched in Game).
+pub fn stop_crowd_loop(mut g: gh.Game) {
+    if g.sfx_crowd_active != 0u8 {
+        let stop_id = crowd_loop_stop_id(g.sfx_crowd_venue.to_u32(), g.sfx_crowd_state.to_u32())
+        g.sfx_crowd_active = 0u8
+        if stop_id != SFX_NONE { trigger(mut g, stop_id) }
+    }
+}
+
+/// Keep the dynamic crowd loop on the current song's venue and the
+/// rock-meter band for `level`: no-op when already correct, otherwise
+/// stop the old stream then start the new one (hosts process the
+/// queue in order, so the old loop is gone before the new starts).
+pub fn sync_crowd_loop(mut g: gh.Game, venue: u32, level: f32) {
+    let state = crowd_state_for_level(level)
+    let start_id = crowd_loop_start_id(venue, state)
+    if start_id == SFX_NONE { return }
+    if g.sfx_crowd_active != 0u8 && g.sfx_crowd_venue.to_u32() == venue && g.sfx_crowd_state.to_u32() == state { return }
+    let was_active = g.sfx_crowd_active != 0u8
+    let old_venue = g.sfx_crowd_venue.to_u32()
+    let old_state = g.sfx_crowd_state.to_u32()
+    if was_active {
+        let stop_id = crowd_loop_stop_id(old_venue, old_state)
+        if stop_id != SFX_NONE { trigger(mut g, stop_id) }
+    }
+    g.sfx_crowd_venue = venue.to_u8()
+    g.sfx_crowd_state = state.to_u8()
+    g.sfx_crowd_active = 1u8
+    trigger(mut g, start_id)
+    // Crowd reaction one-shot on a genuine excitement transition
+    // (sound.dtb crowd_reactions; venue-bank crowd_upto_*/dnto_*
+    // cues). The first loop start of a song has no predecessor, so
+    // it plays no reaction (the crowd intro stream covers it).
+    if was_active && old_venue == venue {
+        let kind = crowd_reaction_kind(old_state, state)
+        if kind >= 0i32 {
+            let rid = crowd_reaction_id(venue, kind.to_u32())
+            if rid != SFX_NONE { trigger(mut g, rid) }
+        }
+    }
+}
+
+pub fn stop_all_loops(mut g: gh.Game) {
+    stop_crowd_loop(mut g)
+    loop_stop(mut g, SFX_CROWD_LOOP_STOP)
+    loop_stop(mut g, SFX_STAR_LOOP_STOP)
+    menu_music_stop(mut g)
+    credits_loop_stop(mut g)
+    backing_loop_stop(mut g)
+    postshow_loop_stop(mut g)
+    wingame_loop_stop(mut g)
+    encore_intro_stop(mut g)
+    encore_outro_stop(mut g)
+}
+
+/// Clear the queue (start_chart/init paths, where a fresh attempt
+/// replaces any pending events). A latched star-power loop is stopped
+/// explicitly (a fresh attempt is never deploying); the crowd and
+/// menu-music latches are preserved so sync_crowd_loop at audio_ready
+/// stops the previous venue/state stream before starting the new one
+/// instead of leaking a second loop in the hosts.
+pub fn reset(mut g: gh.Game) {
+    queue_clear(mut g.audio_sfx_queue)
+    g.sfx_crowd_loop = 0u8
+    // Fresh attempt: no pending meter-slide countdown (audio_ready
+    // re-arms it) and clap beats restart from the new song clock.
+    g.sfx_meter_slide_ms = 0u16
+    g.sfx_clap_beat = 0u16
+    if g.sfx_star_loop != 0u8 {
+        g.sfx_star_loop = 0u8
+        trigger(mut g, SFX_STAR_LOOP_STOP)
+    }
+    // Panel-owned loops must not leak into a fresh song attempt.
+    credits_loop_stop(mut g)
+    backing_loop_stop(mut g)
+    postshow_loop_stop(mut g)
+    wingame_loop_stop(mut g)
+    encore_intro_stop(mut g)
+    encore_outro_stop(mut g)
+}
+
+test "audio sfx queue push/count/order/drain" {
+    let q = SfxQueue {}
+    assert queue_count(q) == 0u32
+    assert queue_id_at(q, 0u32) == SFX_NONE
+    queue_push(mut q, SFX_NOTE_HIT)
+    queue_push(mut q, SFX_MENU_MOVE)
+    queue_push(mut q, SFX_NONE)
+    assert queue_count(q) == 2u32
+    assert queue_id_at(q, 0u32) == SFX_NOTE_HIT
+    assert queue_id_at(q, 1u32) == SFX_MENU_MOVE
+    assert queue_id_at(q, 2u32) == SFX_NONE
+    let drained = queue_drain(mut q, 1u32)
+    assert drained == 1u32
+    assert queue_count(q) == 1u32
+    assert queue_id_at(q, 0u32) == SFX_MENU_MOVE
+    // Over-draining clamps to the pending count and resets the head.
+    assert queue_drain(mut q, 99u32) == 1u32
+    assert queue_count(q) == 0u32
+    assert q.head == 0u32
+    assert queue_drain(mut q, 1u32) == 0u32
+}
+
+test "audio sfx queue wraps and drops oldest when full" {
+    let q = SfxQueue {}
+    for i in 0..40u32 {
+        queue_push(mut q, 100u32 + i)
+    }
+    assert queue_count(q) == QUEUE_CAPACITY
+    // Oldest eight were dropped; order of the survivors is preserved.
+    assert queue_id_at(q, 0u32) == 108u32
+    assert queue_id_at(q, 31u32) == 139u32
+    let _d = queue_drain(mut q, 32u32)
+    queue_push(mut q, SFX_STAR_DEPLOY)
+    queue_push(mut q, SFX_STAR_END)
+    assert queue_id_at(q, 0u32) == SFX_STAR_DEPLOY
+    assert queue_id_at(q, 1u32) == SFX_STAR_END
+    queue_clear(mut q)
+    assert queue_count(q) == 0u32
+}
+
+test "audio sfx id names and loop classification" {
+    // Semantic IDs map to the real decoded sfx_meta files.
+    assert sfx_name(SFX_MENU_MOVE) == "button_toggle1"
+    assert sfx_name(SFX_MENU_CONFIRM) == "button_select1"
+    assert sfx_name(SFX_MENU_BACK) == "button_back1"
+    assert sfx_name(SFX_NOTE_HIT) == "sp_gemhit_elec1"
+    assert sfx_name(SFX_NOTE_MISS) == "miss_chink4"
+    assert sfx_name(SFX_NOTE_OVERSTRUM) == "miss_chink5"
+    assert sfx_name(SFX_STAR_READY) == "sp_available"
+    assert sfx_name(SFX_STAR_DEPLOY) == "sp_deployed"
+    assert sfx_name(SFX_STAR_END) == "sp_depleted"
+    assert sfx_name(SFX_PAUSE_OPEN) == "button_back1"
+    assert sfx_name(SFX_PAUSE_RESUME) == "button_select1"
+    assert sfx_name(SFX_SONG_FAIL) == "song_lose1"
+    assert sfx_name(SFX_SONG_FINISH) == "flush"
+    assert sfx_name(SFX_CROWD_CHEER) == "slider_crowd1"
+    assert sfx_name(SFX_BIG_NOTE) == "track_exp"
+    assert sfx_name(SFX_MENU_ERROR) == "button_error"
+    assert sfx_name(SFX_SONG_START) == "button_play1"
+    assert sfx_name(SFX_SLIDER_BAND) == "slider_band1"
+    assert sfx_name(SFX_SLIDER_GTR) == "slider_gtr1"
+    assert sfx_name(SFX_SLIDER_FX) == "slider_crowd1"
+    assert sfx_name(SFX_STREAK_BROKEN_2X) == "streak_broken_2x"
+    assert sfx_name(SFX_STREAK_BROKEN_3X) == "streak_broken_3x"
+    assert sfx_name(SFX_STREAK_BROKEN_4X) == "streak_broken_4x"
+    assert sfx_name(SFX_TUTORIAL_INTRO) == "tutorial/eng/v10001"
+    assert sfx_name(SFX_CROWD_LOOP_START) == "meta_crowdlp1"
+    assert sfx_name(SFX_STAR_LOOP_START) == "sp_deploystart"
+    assert sfx_name(SFX_STAR_LOOP_STOP) == "sp_deploystart"
+    assert sfx_name(SFX_MENU_MUSIC_START) == "metaloop1_warpigs"
+    assert sfx_name(SFX_NONE) == ""
+    assert sfx_name(999u32) == ""
+    assert sfx_is_loop(SFX_CROWD_LOOP_START)
+    assert sfx_is_loop(SFX_STAR_LOOP_STOP)
+    assert sfx_is_loop(SFX_MENU_MUSIC_START)
+    assert sfx_is_loop(SFX_MENU_MUSIC_STOP)
+    assert !sfx_is_loop(SFX_NOTE_HIT)
+    assert sfx_loop_base(SFX_CROWD_LOOP_STOP) == "meta_crowdlp1"
+    assert sfx_loop_base(SFX_STAR_LOOP_START) == "sp_deploystart"
+    assert sfx_loop_base(SFX_MENU_MUSIC_STOP) == "metaloop1_warpigs"
+    assert sfx_loop_base(SFX_MENU_MOVE) == ""
+    // Tutorial voice resolves in the tutorial stream table (eng).
+    assert sfx_meta.tutorial_index_of("v10001") >= 0i32
+}
+
+test "audio sfx fixed mappings all resolve in sfx_meta" {
+    // Every fixed-ID file name (except the tutorial/eng voice path)
+    // must be a real decoded SFX id from tools/build_sfx_assets.py.
+    let ids: [u32; 26] = [SFX_MENU_MOVE, SFX_MENU_CONFIRM, SFX_MENU_BACK, SFX_NOTE_HIT, SFX_NOTE_MISS, SFX_NOTE_OVERSTRUM, SFX_STAR_READY, SFX_STAR_DEPLOY, SFX_STAR_END, SFX_PAUSE_OPEN, SFX_PAUSE_RESUME, SFX_SONG_FAIL, SFX_SONG_FINISH, SFX_CROWD_CHEER, SFX_BIG_NOTE, SFX_MENU_ERROR, SFX_SONG_START, SFX_SLIDER_BAND, SFX_SLIDER_GTR, SFX_CROWD_LOOP_START, SFX_STAR_LOOP_START, SFX_SLIDER_FX, SFX_MENU_MUSIC_START, SFX_STREAK_BROKEN_2X, SFX_STREAK_BROKEN_3X, SFX_STREAK_BROKEN_4X]
+    let i = 0u64
+    while i < 26u64 {
+        let name = sfx_name(ids[i])
+        assert name != ""
+        assert sfx_meta.sfx_index_of(name) >= 0i32
+        i += 1u64
+    }
+}
+
+test "audio sfx dynamic crowd loop names resolve per venue and state" {
+    assert crowd_state_name(CROWD_STATE_DANGER) == "danger"
+    assert crowd_state_name(CROWD_STATE_POOR) == "poor"
+    assert crowd_state_name(CROWD_STATE_NORM) == "norm"
+    assert crowd_state_name(CROWD_STATE_GOOD) == "good"
+    assert crowd_state_name(4u32) == ""
+    // Meter bands: start level 0.5 is norm; warning 0.15 is danger.
+    assert crowd_state_for_level(0.0) == CROWD_STATE_DANGER
+    assert crowd_state_for_level(0.14) == CROWD_STATE_DANGER
+    assert crowd_state_for_level(0.15) == CROWD_STATE_POOR
+    assert crowd_state_for_level(0.34) == CROWD_STATE_POOR
+    assert crowd_state_for_level(0.35) == CROWD_STATE_NORM
+    assert crowd_state_for_level(0.5) == CROWD_STATE_NORM
+    assert crowd_state_for_level(0.64) == CROWD_STATE_NORM
+    assert crowd_state_for_level(0.65) == CROWD_STATE_GOOD
+    assert crowd_state_for_level(0.84) == CROWD_STATE_GOOD
+    assert crowd_state_for_level(0.85) == CROWD_STATE_PEAK
+    assert crowd_state_for_level(1.0) == CROWD_STATE_PEAK
+    // All 8 venues x 4 states are real crowd streams, and the venue
+    // names are exactly songs.VENUES (battle..stone).
+    let v = 0u32
+    while v < 8u32 {
+        let s = 0u32
+        while s < 4u32 {
+            let name = crowd_loop_name(v, s)
+            assert name != ""
+            assert sfx_meta.sfx_index_of(name) >= 0i32
+            assert sfx_name(crowd_loop_start_id(v, s)) == name
+            assert sfx_name(crowd_loop_stop_id(v, s)) == name
+            assert sfx_is_loop(crowd_loop_start_id(v, s))
+            assert sfx_is_loop(crowd_loop_stop_id(v, s))
+            assert sfx_loop_base(crowd_loop_stop_id(v, s)) == name
+            s += 1u32
+        }
+        v += 1u32
+    }
+    assert crowd_loop_name(0u32, CROWD_STATE_NORM) == "battle_crowd_norm"
+    assert crowd_loop_name(7u32, CROWD_STATE_GOOD) == "stone_crowd_good"
+    assert crowd_loop_name(8u32, 0u32) == ""
+    assert crowd_loop_name(0u32, 4u32) == "battle_crowd_good"
+    assert crowd_loop_name(0u32, 5u32) == ""
+    assert crowd_loop_start_id(8u32, 0u32) == SFX_NONE
+    assert crowd_loop_start_id(0u32, 4u32) == SFX_CROWD_PEAK_START_BASE
+    assert crowd_loop_stop_id(0u32, 4u32) == SFX_CROWD_PEAK_STOP_BASE
+    assert crowd_loop_stop_id(0u32, 5u32) == SFX_NONE
+    assert sfx_name(crowd_loop_start_id(8u32, 0u32)) == ""
+}
+
+test "audio sfx streak broken ids follow the multiplier" {
+    assert streak_broken_id(-1i32) == SFX_NONE
+    assert streak_broken_id(1i32) == SFX_NONE
+    assert streak_broken_id(2i32) == SFX_STREAK_BROKEN_2X
+    assert streak_broken_id(3i32) == SFX_STREAK_BROKEN_3X
+    assert streak_broken_id(4i32) == SFX_STREAK_BROKEN_4X
+    assert streak_broken_id(9i32) == SFX_STREAK_BROKEN_4X
+}
+
+test "audio sfx gain balance categories" {
+    // Menu cues audible but below the old flat 0.9; misses stay clear.
+    assert sfx_gain_milli(SFX_MENU_MOVE) == 550u32
+    assert sfx_gain_milli(SFX_MENU_MOVE) < sfx_gain_milli(SFX_NOTE_MISS)
+    assert sfx_gain_milli(SFX_NOTE_MISS) == 850u32
+    assert sfx_gain_milli(SFX_NOTE_OVERSTRUM) == 800u32
+    assert sfx_gain_milli(SFX_NOTE_MISS) > sfx_gain_milli(SFX_MENU_CONFIRM)
+    // Star cues: gem-hit sparkle is quiet (bank layer -13.1 dB), the
+    // deploy/end stings carry over the stems.
+    assert sfx_gain_milli(SFX_NOTE_HIT) == 250u32
+    assert sfx_gain_milli(SFX_NOTE_HIT) < sfx_gain_milli(SFX_STAR_READY)
+    assert sfx_gain_milli(SFX_STAR_END) > sfx_gain_milli(SFX_STAR_DEPLOY)
+    assert sfx_gain_milli(SFX_STAR_LOOP_START) == sfx_gain_milli(SFX_STAR_LOOP_STOP)
+    assert sfx_gain_milli(SFX_STAR_LOOP_START) == 400u32
+    // Streak-broken cues grow with the multiplier lost.
+    assert sfx_gain_milli(SFX_STREAK_BROKEN_2X) < sfx_gain_milli(SFX_STREAK_BROKEN_3X)
+    assert sfx_gain_milli(SFX_STREAK_BROKEN_3X) < sfx_gain_milli(SFX_STREAK_BROKEN_4X)
+    // Loops are a bed under the stems; tutorial VO is foregrounded.
+    assert sfx_gain_milli(SFX_CROWD_LOOP_START) == 240u32
+    assert sfx_gain_milli(SFX_MENU_MUSIC_START) == 501u32
+    assert sfx_gain_milli(SFX_TUTORIAL_INTRO) == 900u32
+    assert sfx_gain_milli(SFX_TUTORIAL_STOP) == 0u32
+    assert sfx_gain_milli(SFX_NONE) == 0u32
+    assert sfx_gain_milli(999u32) == 0u32
+    // Every playable fixed ID has a sane gain (200..1000 permille).
+    let ids: [u32; 26] = [SFX_MENU_MOVE, SFX_MENU_CONFIRM, SFX_MENU_BACK, SFX_NOTE_HIT, SFX_NOTE_MISS, SFX_NOTE_OVERSTRUM, SFX_STAR_READY, SFX_STAR_DEPLOY, SFX_STAR_END, SFX_PAUSE_OPEN, SFX_PAUSE_RESUME, SFX_SONG_FAIL, SFX_SONG_FINISH, SFX_CROWD_CHEER, SFX_BIG_NOTE, SFX_MENU_ERROR, SFX_SONG_START, SFX_SLIDER_BAND, SFX_SLIDER_GTR, SFX_CROWD_LOOP_START, SFX_STAR_LOOP_START, SFX_SLIDER_FX, SFX_MENU_MUSIC_START, SFX_STREAK_BROKEN_2X, SFX_STREAK_BROKEN_3X, SFX_STREAK_BROKEN_4X]
+    let i = 0u64
+    while i < 26u64 {
+        let gn = sfx_gain_milli(ids[i])
+        assert gn >= 200u32 && gn <= 1000u32
+        i += 1u64
+    }
+}
+
+test "audio sfx crowd loop gains follow venue volumes" {
+    // Battle danger (-6 dB venue, -2 dB bus) is the loudest crowd bed;
+    // big/stone norm (-14 dB venue) the quietest. All stay a subtle bed.
+    assert crowd_loop_gain_milli(0u32, CROWD_STATE_DANGER) > crowd_loop_gain_milli(0u32, CROWD_STATE_NORM)
+    assert crowd_loop_gain_milli(3u32, CROWD_STATE_NORM) < crowd_loop_gain_milli(0u32, CROWD_STATE_DANGER)
+    let battle_danger = crowd_loop_gain_milli(0u32, CROWD_STATE_DANGER)
+    assert battle_danger >= 390u32 && battle_danger <= 410u32
+    let big_norm = crowd_loop_gain_milli(3u32, CROWD_STATE_NORM)
+    assert big_norm >= 150u32 && big_norm <= 170u32
+    assert crowd_loop_gain_milli(8u32, 0u32) == 0u32
+    assert crowd_loop_gain_milli(0u32, 5u32) == 0u32
+    // Start/stop pairs share the gain; every venue/state is 100..500.
+    let v = 0u32
+    while v < 8u32 {
+        let s = 0u32
+        while s < 4u32 {
+            let gn = crowd_loop_gain_milli(v, s)
+            assert gn >= 100u32 && gn <= 500u32
+            assert sfx_gain_milli(crowd_loop_start_id(v, s)) == gn
+            assert sfx_gain_milli(crowd_loop_stop_id(v, s)) == gn
+            s += 1u32
+        }
+        v += 1u32
+    }
+}
+
+test "audio sfx tutorial lesson VO ids resolve via sfx_meta" {
+    // Flat order: basic 6, star-power 4, advanced 4. First stream of
+    // each lesson's intro VO key (tutorial_vo.dtb flattening).
+    assert tutorial_lesson_vo_name(0u32, 0u32) == "tutorial/eng/v10101"
+    assert tutorial_lesson_vo_name(0u32, 1u32) == "tutorial/eng/v10201"
+    assert tutorial_lesson_vo_name(0u32, 5u32) == "tutorial/eng/v10601"
+    assert tutorial_lesson_vo_name(1u32, 0u32) == "tutorial/eng/v20101"
+    assert tutorial_lesson_vo_name(1u32, 1u32) == "tutorial/eng/v20103"
+    assert tutorial_lesson_vo_name(1u32, 3u32) == "tutorial/eng/v20301"
+    assert tutorial_lesson_vo_name(2u32, 0u32) == "tutorial/eng/v30101"
+    assert tutorial_lesson_vo_name(2u32, 3u32) == "tutorial/eng/v30401"
+    assert tutorial_lesson_vo_name(0u32, 6u32) == ""
+    assert tutorial_lesson_vo_name(3u32, 0u32) == ""
+    assert tutorial_lesson_start_id(0u32, 0u32) == 40u32
+    assert tutorial_lesson_start_id(1u32, 0u32) == 46u32
+    assert tutorial_lesson_start_id(2u32, 3u32) == 53u32
+    assert tutorial_lesson_start_id(2u32, 4u32) == SFX_NONE
+    // Every lesson ID resolves to a real tutorial stream and VO gain.
+    let flat = 0u32
+    while flat < SFX_TUTORIAL_LESSON_COUNT {
+        let id = SFX_TUTORIAL_LESSON_BASE + flat
+        let name = sfx_name(id)
+        assert name != ""
+        assert sfx_gain_milli(id) == GAIN_TUTORIAL_VO_MILLI
+        assert !sfx_is_loop(id)
+        flat += 1u32
+    }
+    // Placeholder/missing VO keys stay silent.
+    assert tutorial_vo_first_name(15u32) == ""
+    assert tutorial_vo_first_name(999u32) == ""
+    assert sfx_name(SFX_TUTORIAL_STOP) == ""
+    assert !sfx_is_loop(SFX_TUTORIAL_STOP)
+}
+
+test "audio sfx metamusic rotation names gains and ids" {
+    // synth.dtb metamusic list in disc order (sfx_meta generated).
+    assert metaloop_name(0u32) == "metaloop1_warpigs"
+    assert metaloop_name(8u32) == "metaloop_voivod"
+    assert metaloop_name(9u32) == ""
+    let (i0, n0) = metaloop_pick(0u32)
+    assert i0 == 0u32 && n0 == 1u32
+    let (i8, n8) = metaloop_pick(8u32)
+    assert i8 == 8u32 && n8 == 0u32
+    let (ix, nx) = metaloop_pick(99u32)
+    assert ix == 0u32 && nx == 1u32
+    let v = 0u32
+    while v < METALOOP_COUNT {
+        let name = metaloop_name(v)
+        assert name != ""
+        assert sfx_meta.sfx_index_of(name) >= 0i32
+        assert sfx_name(metaloop_start_id(v)) == name
+        assert sfx_name(metaloop_stop_id(v)) == name
+        assert sfx_loop_base(metaloop_stop_id(v)) == name
+        assert sfx_is_loop(metaloop_start_id(v))
+        assert sfx_gain_milli(metaloop_start_id(v)) == 501u32
+        assert sfx_gain_milli(metaloop_stop_id(v)) == 501u32
+        v += 1u32
+    }
+    assert metaloop_start_id(9u32) == SFX_NONE
+    assert metaloop_stop_id(9u32) == SFX_NONE
+    // Generated synth.dtb values.
+    assert sfx_meta.METAMUSIC_VOLUME_DB == -6.0
+    assert sfx_meta.METAMUSIC_FADE_RATE == 1.0
+    assert sfx_meta.METAMUSIC_BG_SEQUENCE == "meta_people"
+    assert sfx_meta.METAMUSIC_BG_MIN_SEC == 10u32
+    assert sfx_meta.METAMUSIC_BG_MAX_SEC == 20u32
+}
+
+test "audio sfx panel loops credits backing postshow wingame" {
+    assert sfx_name(SFX_CREDITS_START) == "credits"
+    assert sfx_name(SFX_CREDITS_STOP) == "credits"
+    assert sfx_name(SFX_TUT_BACKING_START) == "bkgd_music"
+    assert sfx_name(SFX_TUT_HUM_START) == "bkgd_hum"
+    assert sfx_name(SFX_TUT_HUM_STOP) == "bkgd_hum"
+    assert sfx_loop_base(SFX_TUT_HUM_START) == "bkgd_hum"
+    assert sfx_is_loop(SFX_TUT_HUM_START) && sfx_is_loop(SFX_TUT_HUM_STOP)
+    assert sfx_gain_milli(SFX_TUT_HUM_START) == 126u32
+    assert sfx_meta.sfx_index_of("bkgd_hum") >= 0i32
+    assert sfx_name(SFX_TUT_COMPLETE_STING) == "s19901"
+    assert sfx_name(SFX_TUT_LETSROCK_STING) == "s19902"
+    assert !sfx_is_loop(SFX_TUT_COMPLETE_STING) && !sfx_is_loop(SFX_TUT_LETSROCK_STING)
+    assert sfx_gain_milli(SFX_TUT_COMPLETE_STING) == 800u32
+    assert sfx_meta.sfx_index_of("s19901") >= 0i32 && sfx_meta.sfx_index_of("s19902") >= 0i32
+    assert sfx_name(SFX_POSTSHOW_START) == "postshow_loop"
+    assert sfx_name(SFX_WINGAME_START) == "wingame"
+    assert sfx_is_loop(SFX_CREDITS_START) && sfx_is_loop(SFX_CREDITS_STOP)
+    assert sfx_is_loop(SFX_TUT_BACKING_START) && sfx_is_loop(SFX_TUT_BACKING_STOP)
+    assert sfx_is_loop(SFX_POSTSHOW_START) && sfx_is_loop(SFX_POSTSHOW_STOP)
+    assert sfx_is_loop(SFX_WINGAME_START) && sfx_is_loop(SFX_WINGAME_STOP)
+    assert sfx_gain_milli(SFX_CREDITS_START) == 501u32
+    assert sfx_gain_milli(SFX_TUT_BACKING_START) == 500u32
+    assert sfx_gain_milli(SFX_POSTSHOW_START) == 600u32
+    assert sfx_gain_milli(SFX_WINGAME_START) == 794u32
+    assert sfx_gain_milli(SFX_WINGAME_STOP) == 794u32
+    // All four names are real decoded streams in sfx_meta.
+    assert sfx_meta.sfx_index_of("credits") >= 0i32
+    assert sfx_meta.sfx_index_of("bkgd_music") >= 0i32
+    assert sfx_meta.sfx_index_of("postshow_loop") >= 0i32
+    assert sfx_meta.sfx_index_of("wingame") >= 0i32
+}
+
+test "audio sfx encore and crowd intro streams resolve" {
+    let v = 0u32
+    while v < CROWD_VENUE_COUNT {
+        let intro = crowd_intro_name(v)
+        assert intro != ""
+        assert sfx_meta.sfx_index_of(intro) >= 0i32
+        assert sfx_name(crowd_intro_id(v)) == intro
+        assert !sfx_is_loop(crowd_intro_id(v))
+        assert sfx_meta.sfx_index_of(encore_intro_name(v)) >= 0i32
+        assert sfx_meta.sfx_index_of(encore_outro_name(v)) >= 0i32
+        assert sfx_is_loop(encore_intro_start_id(v))
+        assert sfx_is_loop(encore_outro_stop_id(v))
+        // Encore streams are 0 dB in every venue dtb + crowd bus -2 dB.
+        assert sfx_gain_milli(encore_intro_start_id(v)) == 794u32
+        assert sfx_gain_milli(encore_outro_start_id(v)) == 794u32
+        v += 1u32
+    }
+    // Crowd intro volumes: battle -8 dB (+bus = ~316), small2 0 dB (~794).
+    assert sfx_gain_milli(crowd_intro_id(0u32)) == crowd_stream_gain_milli("battle_crowd_intro")
+    let battle_intro = sfx_gain_milli(crowd_intro_id(0u32))
+    assert battle_intro >= 310u32 && battle_intro <= 322u32
+    let small2_intro = sfx_gain_milli(crowd_intro_id(2u32))
+    assert small2_intro >= 788u32 && small2_intro <= 800u32
+    assert crowd_intro_id(8u32) == SFX_NONE
+    assert encore_intro_start_id(8u32) == SFX_NONE
+    // Encore outro loop windows come from the venue dtb loop_ms.
+    let (bs, be) = crowd_loop_ms("battle_encore_outro")
+    assert bs == 19469u32 && be == 40054u32
+    let (ss, se) = crowd_loop_ms("stone_encore_outro")
+    assert ss == 19969u32 && se == 42201u32
+    let (ns, ne) = crowd_loop_ms("battle_crowd_norm")
+    assert ns == 0u32 && ne == 0u32
+}
+
+test "audio sfx crowd delay countdown saturates" {
+    assert crowd_audio_delay_ms() == 1000u32
+    assert crowd_delay_step(1000u32, 16u32) == 984u32
+    assert crowd_delay_step(16u32, 16u32) == 0u32
+    assert crowd_delay_step(16u32, 1000u32) == 0u32
+    assert crowd_delay_step(0u32, 16u32) == 0u32
+}
+
+test "audio sfx goal-practicepitch additions resolve and pan" {
+    // Track macros (sfx_macros.dtb) + credits + meta_people + tutorial
+    // backing all resolve to real decoded files in sfx_meta.
+    assert sfx_name(SFX_TRACK_UNFURL) == "track_unfurl"
+    assert sfx_name(SFX_TRACK_EXPLODE) == "track_exp"
+    assert sfx_name(SFX_BIG_NOTE) == "track_exp"
+    assert sfx_name(SFX_CREDITS_START) == "credits"
+    assert sfx_name(SFX_CREDITS_STOP) == "credits"
+    assert sfx_is_loop(SFX_CREDITS_START)
+    assert sfx_is_loop(SFX_CREDITS_STOP)
+    assert sfx_loop_base(SFX_CREDITS_STOP) == "credits"
+    assert tutorial_backing_id(0u32) == SFX_TUTORIAL_BACKING_0
+    assert tutorial_backing_id(1u32) == SFX_TUTORIAL_BACKING_1
+    assert tutorial_backing_id(2u32) == SFX_TUTORIAL_BACKING_2
+    assert tutorial_backing_id(3u32) == SFX_NONE
+    assert sfx_name(SFX_TUTORIAL_BACKING_0) == "tutorial102"
+    assert sfx_name(SFX_TUTORIAL_BACKING_1) == "tutorial202"
+    assert sfx_name(SFX_TUTORIAL_BACKING_2) == "tutorial205"
+    assert sfx_is_loop(SFX_TUTORIAL_BACKING_0)
+    assert sfx_name(SFX_TUTORIAL_BACKING_STOP) == ""
+    assert !sfx_is_loop(SFX_TUTORIAL_BACKING_STOP)
+    assert sfx_gain_milli(SFX_TUTORIAL_BACKING_STOP) == 0u32
+    let mp = 0u32
+    while mp < 6u32 {
+        let id = meta_people_id(mp)
+        assert id == SFX_META_PEOPLE_BASE + mp
+        assert sfx_name(id) != ""
+        assert sfx_meta.sfx_index_of(sfx_name(id)) >= 0i32
+        assert sfx_gain_milli(id) == 350u32
+        mp += 1u32
+    }
+    assert meta_people_id(6u32) == SFX_META_PEOPLE_BASE
+    assert meta_people_id(7u32) == SFX_META_PEOPLE_BASE + 1u32
+    let new_ids: [u32; 12] = [SFX_TRACK_UNFURL, SFX_TRACK_EXPLODE, SFX_CREDITS_START, SFX_TUTORIAL_BACKING_0, SFX_TUTORIAL_BACKING_1, SFX_TUTORIAL_BACKING_2, SFX_META_PEOPLE_BASE, SFX_META_PEOPLE_BASE + 1u32, SFX_META_PEOPLE_BASE + 2u32, SFX_META_PEOPLE_BASE + 3u32, SFX_META_PEOPLE_BASE + 4u32, SFX_META_PEOPLE_BASE + 5u32]
+    let i = 0u64
+    while i < 12u64 {
+        assert sfx_meta.sfx_index_of(sfx_name(new_ids[i])) >= 0i32
+        let gn = sfx_gain_milli(new_ids[i])
+        assert gn >= 200u32 && gn <= 1000u32
+        i += 1u64
+    }
+    // Pan: only sp_available/sp_depleted pin an off-centre dominant
+    // layer (+0.25) in the manifest; everything else is centred.
+    assert sfx_pan_centi(SFX_STAR_READY) == 25i32
+    assert sfx_pan_centi(SFX_STAR_END) == 25i32
+    assert sfx_pan_centi(SFX_MENU_MOVE) == 0i32
+    assert sfx_pan_centi(SFX_NOTE_MISS) == 0i32
+    assert sfx_pan_centi(SFX_TRACK_UNFURL) == 0i32
+    assert sfx_pan_centi(999u32) == 0i32
+}
+
+test "audio sfx crowd peak state gains names and pan law" {
+    // Peak volumes (venue dtb, same file as Great): battle/small1
+    // -6 dB, small2/theatre -7, big/fest/stone -8, arena -10.5; plus
+    // the -2 dB crowd bus -> the gains below (permille).
+    let peak_gains: [u32; 8] = [398u32, 398u32, 354u32, 316u32, 354u32, 316u32, 237u32, 316u32]
+    let v = 0u32
+    while v < CROWD_VENUE_COUNT {
+        assert crowd_peak_gain_milli(v) == peak_gains[v.to_u64()]
+        assert crowd_loop_gain_milli(v, CROWD_STATE_PEAK) == peak_gains[v.to_u64()]
+        assert sfx_gain_milli(SFX_CROWD_PEAK_START_BASE + v) == peak_gains[v.to_u64()]
+        assert sfx_gain_milli(SFX_CROWD_PEAK_STOP_BASE + v) == peak_gains[v.to_u64()]
+        // Peak plays the Great file; the pair is a loop.
+        assert sfx_name(SFX_CROWD_PEAK_START_BASE + v) == crowd_loop_name(v, CROWD_STATE_GOOD)
+        assert sfx_name(SFX_CROWD_PEAK_STOP_BASE + v) == crowd_loop_name(v, CROWD_STATE_GOOD)
+        assert sfx_is_loop(SFX_CROWD_PEAK_START_BASE + v)
+        assert sfx_is_loop(SFX_CROWD_PEAK_STOP_BASE + v)
+        assert sfx_loop_base(SFX_CROWD_PEAK_STOP_BASE + v) == crowd_loop_name(v, CROWD_STATE_GOOD)
+        // Peak is at least as loud as Great in every venue.
+        assert crowd_peak_gain_milli(v) >= crowd_loop_gain_milli(v, CROWD_STATE_GOOD)
+        v += 1u32
+    }
+    assert crowd_peak_gain_milli(8u32) == 0u32
+    // Raw pan tokens: SetPan(-token, ch0)/SetPan(+token, ch1) clamped
+    // to [-1, 1] (centi -100/100); disc tokens 1/3/34 all clamp to
+    // the identity hard-L/hard-R pair, none (9999) centres both.
+    assert crowd_pan_channel_centi(1i32, 0u32) == -100i32
+    assert crowd_pan_channel_centi(1i32, 1u32) == 100i32
+    assert crowd_pan_channel_centi(3i32, 0u32) == -100i32
+    assert crowd_pan_channel_centi(34i32, 1u32) == 100i32
+    assert crowd_pan_channel_centi(0i32, 0u32) == 0i32
+    assert crowd_pan_channel_centi(9999i32, 1u32) == 0i32
+    assert crowd_pan_centi(3i32) == 0i32
+    assert crowd_pan_centi(34i32) == 0i32
+    assert crowd_pan_centi(9999i32) == 0i32
+    // Every generated crowd stream's raw token resolves identity.
+    let c = 0u64
+    while c < sfx_meta.CROWD_COUNT {
+        assert crowd_pan_centi(sfx_meta.CROWD_PAN_RAW[c].to_i32()) == 0i32
+        c += 1u64
+    }
+}
+
+test "audio sfx crowd reactions kinds names and gains" {
+    // Kind mapping (Peak counts as Good; no dnto_good cue exists).
+    assert crowd_reaction_kind(CROWD_STATE_DANGER, CROWD_STATE_POOR) == CROWD_REACTION_UPTO_POOR.to_i32()
+    assert crowd_reaction_kind(CROWD_STATE_POOR, CROWD_STATE_NORM) == CROWD_REACTION_UPTO_NORM.to_i32()
+    assert crowd_reaction_kind(CROWD_STATE_NORM, CROWD_STATE_GOOD) == CROWD_REACTION_UPTO_GOOD.to_i32()
+    assert crowd_reaction_kind(CROWD_STATE_GOOD, CROWD_STATE_PEAK) == -1i32
+    assert crowd_reaction_kind(CROWD_STATE_PEAK, CROWD_STATE_GOOD) == -1i32
+    assert crowd_reaction_kind(CROWD_STATE_GOOD, CROWD_STATE_NORM) == CROWD_REACTION_DNTO_NORM.to_i32()
+    assert crowd_reaction_kind(CROWD_STATE_NORM, CROWD_STATE_POOR) == CROWD_REACTION_DNTO_POOR.to_i32()
+    assert crowd_reaction_kind(CROWD_STATE_POOR, CROWD_STATE_DANGER) == CROWD_REACTION_DNTO_DANGER.to_i32()
+    assert crowd_reaction_kind(CROWD_STATE_NORM, CROWD_STATE_NORM) == -1i32
+    assert crowd_reaction_kind(CROWD_STATE_DANGER, CROWD_STATE_GOOD) == CROWD_REACTION_UPTO_GOOD.to_i32()
+    // Names are the venue-versioned reaction samples; fest/stone
+    // share the crowd_v5_* recordings.
+    assert crowd_reaction_name(0u32, CROWD_REACTION_UPTO_NORM) == "crowd_v1_upto_norm1"
+    assert crowd_reaction_name(2u32, CROWD_REACTION_UPTO_GOOD) == "crowd_s2_upto_good1"
+    assert crowd_reaction_name(7u32, CROWD_REACTION_DNTO_DANGER) == "crowd_v5_dnto_danger1"
+    assert crowd_reaction_name(8u32, 0u32) == ""
+    assert crowd_reaction_name(0u32, 6u32) == ""
+    // All 48 dynamic IDs resolve to real decoded samples with the
+    // mirrored gain table (spot-check the extremes).
+    let v = 0u32
+    while v < CROWD_VENUE_COUNT {
+        let k = 0u32
+        while k < CROWD_REACTION_KIND_COUNT {
+            let id = crowd_reaction_id(v, k)
+            assert id == SFX_CROWD_REACTION_BASE + v * 6u32 + k
+            assert sfx_name(id) == crowd_reaction_name(v, k)
+            assert sfx_meta.sfx_index_of(sfx_name(id)) >= 0i32
+            assert sfx_gain_milli(id) == CROWD_REACTION_GAIN_MILLI[(v * 6u32 + k).to_u64()]
+            assert !sfx_is_loop(id)
+            k += 1u32
+        }
+        v += 1u32
+    }
+    assert crowd_reaction_id(8u32, 0u32) == SFX_NONE
+    assert sfx_gain_milli(crowd_reaction_id(4u32, CROWD_REACTION_UPTO_GOOD)) == 437u32
+    assert sfx_gain_milli(crowd_reaction_id(4u32, CROWD_REACTION_DNTO_NORM)) == 199u32
+    assert sfx_gain_milli(crowd_reaction_id(0u32, CROWD_REACTION_DNTO_DANGER)) == 280u32
+}
+
+test "audio sfx big note venue variants and fail sting" {
+    // Dynamic big-note IDs: one blewbignote sample per venue/variant.
+    assert big_note_variant(0u32) == 0u32
+    assert big_note_variant(4u32) == 4u32
+    assert big_note_variant(5u32) == 0u32
+    assert big_note_variant(12u32) == 2u32
+    assert big_note_name(0u32, 0u32) == "blewbignote_v1_1"
+    assert big_note_name(7u32, 4u32) == "blewbignote_v8_5"
+    assert big_note_name(8u32, 0u32) == ""
+    assert big_note_name(0u32, 5u32) == ""
+    let v = 0u32
+    while v < CROWD_VENUE_COUNT {
+        let k = 0u32
+        while k < BIG_NOTE_VARIANT_COUNT {
+            let id = big_note_event_id(v, k)
+            assert id == SFX_BIG_NOTE_BASE + v * 5u32 + k
+            assert sfx_name(id) == big_note_name(v, k)
+            assert sfx_meta.sfx_index_of(sfx_name(id)) >= 0i32
+            assert sfx_gain_milli(id) == GAIN_BIG_NOTE_MILLI
+            assert !sfx_is_loop(id)
+            k += 1u32
+        }
+        v += 1u32
+    }
+    assert big_note_event_id(8u32, 0u32) == SFX_NONE
+    assert big_note_event_id(0u32, 6u32) == big_note_event_id(0u32, 1u32)
+    // Legacy fixed ID still resolves (tutorial fallback in game).
+    assert sfx_name(SFX_BIG_NOTE) == "track_exp"
+    // Fail sting is the venue-bank song_lose1 sample (crowd_lose
+    // centre layer), present in sfx_meta.
+    assert sfx_name(SFX_SONG_FAIL) == "song_lose1"
+    assert sfx_meta.sfx_index_of("song_lose1") >= 0i32
+    assert sfx_gain_milli(SFX_SONG_FAIL) == 720u32
+}
+
+test "audio sfx tutorial hum layer rides the backing latch" {
+    assert sfx_name(SFX_TUT_HUM_START) == "bkgd_hum"
+    assert sfx_name(SFX_TUT_HUM_STOP) == "bkgd_hum"
+    assert sfx_gain_milli(SFX_TUT_HUM_START) == 126u32
+    assert sfx_gain_milli(SFX_TUT_HUM_STOP) == 126u32
+    assert sfx_is_loop(SFX_TUT_HUM_START) && sfx_is_loop(SFX_TUT_HUM_STOP)
+    assert sfx_loop_base(SFX_TUT_HUM_START) == "bkgd_hum"
+    assert sfx_meta.sfx_index_of("bkgd_hum") >= 0i32
+    // Hum is far under the music layer (-18 dB vs -6.02 dB).
+    assert sfx_gain_milli(SFX_TUT_HUM_START) < sfx_gain_milli(SFX_TUT_BACKING_START)
+}
+
+test "audio stem layer gains and rates follow core assignment" {
+    // Gains: guitar role rides the performer gate, all other roles
+    // the band bus — in both two-stem and four-layer modes.
+    assert stem_is_guitar(STEM_GUITAR)
+    assert !stem_is_guitar(STEM_DRUMS)
+    assert !stem_is_guitar(STEM_BASS)
+    assert !stem_is_guitar(STEM_RHYTHM)
+    let band = 8000u32
+    let gtr = 900u32
+    assert stem_gain_milli(STEM_DRUMS, band, gtr) == band
+    assert stem_gain_milli(STEM_BASS, band, gtr) == band
+    assert stem_gain_milli(STEM_RHYTHM, band, gtr) == band
+    assert stem_gain_milli(STEM_GUITAR, band, gtr) == gtr
+    // Rates (milli): varispeed tempo on all stems, whammy only on
+    // guitar (tempo*whammy/1000); pitch-correct source rates are
+    // unity for band-like stems and the whammy ratio for guitar.
+    assert stem_source_rate_milli(STEM_DRUMS, 600u32, 1122u32, false) == 600u32
+    assert stem_source_rate_milli(STEM_BASS, 600u32, 1122u32, false) == 600u32
+    assert stem_source_rate_milli(STEM_RHYTHM, 600u32, 1122u32, false) == 600u32
+    assert stem_source_rate_milli(STEM_GUITAR, 600u32, 1122u32, false) == 673u32
+    assert stem_source_rate_milli(STEM_GUITAR, 1000u32, 1122u32, false) == 1122u32
+    assert stem_source_rate_milli(STEM_DRUMS, 600u32, 1122u32, true) == 1000u32
+    assert stem_source_rate_milli(STEM_BASS, 600u32, 1122u32, true) == 1000u32
+    assert stem_source_rate_milli(STEM_GUITAR, 600u32, 1122u32, true) == 1122u32
+    assert stem_source_rate_milli(STEM_GUITAR, 600u32, 1000u32, true) == 1000u32
+}
+
+test "audio sfx_meta g2 tables synth fx modes sound" {
+    // synth.dtb fx cores (recorded; feedback -96 dB = inert repeats).
+    assert sfx_meta.SYNTH_IOP_MAX_STREAMS == 15u32
+    assert sfx_meta.SYNTH_IOP_SPU_BUFFERS == 60u32
+    assert sfx_meta.SYNTH_FX_CHAIN == 0u8
+    assert sfx_meta.SYNTH_FX_CORE0_MODE == "kFXModeEcho"
+    assert sfx_meta.SYNTH_FX_CORE0_VOLUME_DB == -9.0
+    assert sfx_meta.SYNTH_FX_CORE0_DELAY_SEC == 0.5
+    assert sfx_meta.SYNTH_FX_CORE0_FEEDBACK_DB == -96i32
+    assert sfx_meta.SYNTH_FX_CORE1_MODE == "kFXModeLargeStudio"
+    assert sfx_meta.SYNTH_FX_CORE1_VOLUME_DB == -8.5
+    assert sfx_meta.SYNTH_FX_CORE1_FEEDBACK_DB == -96i32
+    // sound.dtb extras.
+    assert sfx_meta.SOUND_CROWD_REACTIONS == 1u8
+    assert sfx_meta.SOUND_TUTORIAL_VO_VOLUME_DB == 0.0
+    assert sfx_meta.SOUND_SONG_SELECT_FADE_RATE == 1.0
+    assert sfx_meta.SOUND_SONG_SELECT_LOOP_FOREVER == 1u8
+    assert sfx_meta.SOUND_SONG_SELECT_ATTENUATION_DB == 6.0
+    assert sfx_meta.SOUND_PRACTICE_DEFAULT_SPEEDS[0u64] == 100u32
+    assert sfx_meta.SOUND_PRACTICE_DEFAULT_SPEEDS[3u64] == 60u32
+    // modes.dtb audio flags.
+    assert sfx_meta.MODES_DEFAULT_CROWD_AUDIO == 1u8
+    assert sfx_meta.MODES_PRACTICE_CROWD_AUDIO == 0u8
+    assert sfx_meta.MODES_TUTORIAL_CROWD_AUDIO == 0u8
+    assert sfx_meta.MODES_PRACTICE_STAR_POWER_DISABLE == 1u8
+    assert sfx_meta.MODES_TUTORIAL_BLOWN_STREAK_FEEDBACK == 0u8
+    assert sfx_meta.MODES_CAREER_ENCORE_FX == 1u8
+    assert sfx_meta.MODES_DEFAULT_ENCORE_FX == 0u8
+    // Venue-bank samples/cues decoded by the builder.
+    assert sfx_meta.sfx_index_of("blewbignote_v8_5") >= 0i32
+    assert sfx_meta.sfx_index_of("battle_crowd_upto_norm") >= 0i32
+    assert sfx_meta.sfx_index_of("battle_crowd_win") >= 0i32
+    assert sfx_meta.sfx_index_of("song_lose1") >= 0i32
+}
+
+test "audio sfx g3 awarded gemhit meter-slide cues resolve" {
+    // Star-awarded slides rotate by completed-phrase ordinal and
+    // resolve to the ingame bank's sp_awarded1..4 alias files.
+    assert star_awarded_id(0u32) == 31u32
+    assert star_awarded_id(3u32) == 34u32
+    assert star_awarded_id(4u32) == 31u32
+    assert star_awarded_id(9u32) == 32u32
+    assert sfx_name(SFX_STAR_AWARDED_BASE) == "sp_awarded1"
+    assert sfx_name(SFX_STAR_AWARDED_BASE + 3u32) == "sp_awarded4"
+    assert sfx_gain_milli(SFX_STAR_AWARDED_BASE) == 790u32
+    assert sfx_gain_milli(SFX_STAR_AWARDED_BASE + 2u32) == 790u32
+    assert !sfx_is_loop(SFX_STAR_AWARDED_BASE)
+    // Gem-hit sparkles rotate by combo and resolve to sp_gemhit1..4,
+    // at the legacy NOTE_HIT gain (bank layers -13.1/-13.2 dB).
+    assert gemhit_event_id(0u32) == 35u32
+    assert gemhit_event_id(1u32) == 36u32
+    assert gemhit_event_id(4u32) == 35u32
+    assert gemhit_event_id(41u32) == 36u32
+    assert sfx_name(SFX_GEMHIT_BASE) == "sp_gemhit1"
+    assert sfx_name(SFX_GEMHIT_BASE + 3u32) == "sp_gemhit4"
+    assert sfx_gain_milli(SFX_GEMHIT_BASE + 1u32) == GAIN_NOTE_HIT_MILLI
+    assert !sfx_is_loop(SFX_GEMHIT_BASE)
+    // Meter slide: single fixed cue, 1.8 s intro delay (game.dtb).
+    assert SFX_METER_SLIDE == 39u32
+    assert sfx_name(SFX_METER_SLIDE) == "meter_slide"
+    assert sfx_gain_milli(SFX_METER_SLIDE) == 800u32
+    assert METER_SLIDE_DELAY_MS == 1800u32
+    // Every new fixed name is a real decoded SFX id.
+    let ids: [u32; 9] = [31u32, 32u32, 33u32, 34u32, 35u32, 36u32, 37u32, 38u32, SFX_METER_SLIDE]
+    let i = 0u64
+    while i < 9u64 {
+        let name = sfx_name(ids[i])
+        assert name != ""
+        assert sfx_meta.sfx_index_of(name) >= 0i32
+        i += 1u64
+    }
+    // Helper name accessors agree and bound-check.
+    assert star_awarded_name(4u32) == ""
+    assert gemhit_name(4u32) == ""
+    assert sfx_name(30u32) == "tutorial/eng/v10001"
+}
+
+test "audio sfx g3 crowd win ids resolve per venue" {
+    assert crowd_win_id(0u32) == 232u32
+    assert crowd_win_id(7u32) == 239u32
+    assert crowd_win_id(8u32) == SFX_NONE
+    assert crowd_win_name(0u32) == "crowd_v1_win"
+    assert crowd_win_name(2u32) == "crowd_s2_win"
+    assert crowd_win_name(7u32) == "crowd_v5_win"
+    assert crowd_win_name(8u32) == ""
+    let v = 0u32
+    while v < CROWD_VENUE_COUNT {
+        let id = crowd_win_id(v)
+        assert sfx_name(id) == crowd_win_name(v)
+        assert sfx_meta.sfx_index_of(sfx_name(id)) >= 0i32
+        assert sfx_gain_milli(id) == 650u32
+        assert !sfx_is_loop(id)
+        v += 1u32
+    }
+    // The win range sits in the free 232..239 slot: no overlap with
+    // the crowd-stop range above it or the Peak range below.
+    assert sfx_name(231u32) == crowd_loop_name(7u32, CROWD_STATE_GOOD)
+    assert sfx_name(240u32) == crowd_loop_name(0u32, CROWD_STATE_GOOD)
+}
+
+test "audio sfx g3 clap ids gains and beat scheduling" {
+    // Beat grid: 500 ms beats (deploy-math grid).
+    assert clap_beat_index(0u32) == 0u32
+    assert clap_beat_index(499u32) == 0u32
+    assert clap_beat_index(500u32) == 1u32
+    assert clap_beat_index(123456u32) == 246u32
+    // Due only while star power is active and the beat advanced.
+    let (d0, b0) = clap_due(0u32, true, 0u32)
+    assert !d0 && b0 == 0u32
+    let (d1, b1) = clap_due(500u32, true, 0u32)
+    assert d1 && b1 == 1u32
+    let (d2, b2) = clap_due(750u32, true, 1u32)
+    assert !d2 && b2 == 1u32
+    let (d3, b3) = clap_due(1000u32, false, 1u32)
+    assert !d3 && b3 == 2u32
+    // Deploying mid-song fires once on the next beat boundary.
+    let (d4, b4) = clap_due(1500u32, true, 2u32)
+    assert d4 && b4 == 3u32
+    // Backwards jump (restart/rewind) re-arms silently.
+    let (d5, b5) = clap_due(500u32, true, 9u32)
+    assert !d5 && b5 == 1u32
+    // IDs: 309+venue*6+(beat%6); names are the per-venue clap samples.
+    assert clap_event_id(0u32, 0u32) == 309u32
+    assert clap_event_id(0u32, 7u32) == 310u32
+    assert clap_event_id(7u32, 5u32) == 356u32
+    assert clap_event_id(8u32, 0u32) == SFX_NONE
+    assert clap_name(0u32, 0u32) == "clap_v1_1"
+    assert clap_name(2u32, 5u32) == "clap_s2_6"
+    assert clap_name(7u32, 3u32) == "clap_v5_4"
+    assert clap_name(8u32, 0u32) == "" && clap_name(0u32, 6u32) == ""
+    // All 48 dynamic claps resolve to real decoded samples at the
+    // per-venue averaged layer gains.
+    let gains: [u32; 8] = [400u32, 550u32, 550u32, 600u32, 350u32, 300u32, 300u32, 300u32]
+    let v = 0u32
+    while v < CROWD_VENUE_COUNT {
+        let k = 0u32
+        while k < CLAP_VARIANT_COUNT {
+            let id = clap_event_id(v, k)
+            assert id == SFX_CLAP_BASE + v * 6u32 + k
+            assert sfx_name(id) == clap_name(v, k)
+            assert sfx_meta.sfx_index_of(sfx_name(id)) >= 0i32
+            assert sfx_gain_milli(id) == gains[v.to_u64()]
+            assert clap_gain_milli(v) == gains[v.to_u64()]
+            assert !sfx_is_loop(id)
+            k += 1u32
+        }
+        v += 1u32
+    }
+    assert clap_gain_milli(8u32) == 0u32
+    // The clap range does not collide with metaloop starts (300..308).
+    assert sfx_name(308u32) == "metaloop_voivod"
+}
+
+test "audio sfx g3 queue sequence for phrase award and fail layers" {
+    // The exact ID sequence a phrase-award + fail frame queues
+    // (game.blood): awarded slide first, then on fail the lose sting
+    // followed by the venue dnto-danger reaction layer. Exercised on
+    // the raw ring (a by-value gh.Game exceeds the test stack limit).
+    let q = SfxQueue {}
+    queue_push(mut q, star_awarded_id(0u32))
+    queue_push(mut q, SFX_SONG_FAIL)
+    queue_push(mut q, crowd_reaction_id(1u32, CROWD_REACTION_DNTO_DANGER))
+    assert queue_count(q) == 3u32
+    assert queue_id_at(q, 0u32) == 31u32
+    assert queue_id_at(q, 1u32) == SFX_SONG_FAIL
+    assert queue_id_at(q, 2u32) == crowd_reaction_id(1u32, CROWD_REACTION_DNTO_DANGER)
+    // A full star-mode beat sequence: deploy sting, loop start, then
+    // one clap per beat (variants rotating by beat index).
+    queue_clear(mut q)
+    queue_push(mut q, SFX_STAR_DEPLOY)
+    queue_push(mut q, SFX_STAR_LOOP_START)
+    let b = 10u32
+    while b < 14u32 {
+        queue_push(mut q, clap_event_id(3u32, b))
+        b += 1u32
+    }
+    assert queue_count(q) == 6u32
+    assert queue_id_at(q, 2u32) == clap_event_id(3u32, 10u32)
+    assert queue_id_at(q, 3u32) == clap_event_id(3u32, 11u32)
+    assert queue_id_at(q, 5u32) == clap_event_id(3u32, 13u32)
+    // Every queued ID in the sequence has a file and a gain.
+    let i = 0u32
+    while i < queue_count(q) {
+        let id = queue_id_at(q, i)
+        assert sfx_name(id) != ""
+        assert sfx_gain_milli(id) > 0u32
+        i += 1u32
+    }
+}

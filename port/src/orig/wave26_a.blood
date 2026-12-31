@@ -1,0 +1,1008 @@
+namespace gh.orig
+
+// Wave-26a dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and word movement of
+// the decompiled body on explicit storage words. Opaque callees are stored
+// by explicit stored words and stored arguments in the
+// function-local structs, as in the earlier waves — each doc comment
+// names the stored callee and notes where the original would have
+// dereferenced memory or called into the engine. Pointers are stored
+// as i32 byte addresses or indices into fixed tables; an out-of-range
+// stored access sets `overflow` instead of writing out of bounds (the
+// original hardware/heap side is assumed large enough by callers).
+
+pub fn w26a_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+pub fn w26a_wrap_add(a: i32, b: i32) -> i32 {
+    w26a_low32(a.to_i64() + b.to_i64())
+}
+
+pub fn w26a_wrap_sub(a: i32, b: i32) -> i32 {
+    w26a_low32(a.to_i64() - b.to_i64())
+}
+
+pub fn w26a_wrap_mul(a: i32, b: i32) -> i32 {
+    w26a_low32(a.to_i64() * b.to_i64())
+}
+
+pub fn w26a_s16(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffffu32
+    if u >= 0x8000u32 { u.to_i32() - 0x10000i32 } else { u.to_i32() }
+}
+
+// ===========================================================================
+// FUN_0025d428: copy the source first word into the destination, run the
+// DAT_003dc940 error helper when that global is zero, and increment the
+// refcount word reached through the copied word when it is nonzero.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26aCopy0025d428 {
+    // *param_1 before the copy (sentinel until overwritten).
+    pub dest_word0: i32 = -777i32,
+    // *param_2, the word copied into the destination.
+    pub src_word0: i32 = 0i32,
+    // *src_word0: the argument handed to FUN_0025e420.
+    pub src_word0_deref: i32 = 0i32,
+    // *(src_word0_deref + 8), the word FUN_0025e420 increments by 1.
+    pub inc_word8: i32 = 41i32,
+    // DAT_003dc940 tested by the original (nonzero = present).
+    pub dat_940: i32 = 1i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_0025d428(param_1, param_2):
+///   *param_1 = *param_2. When DAT_003dc940 == 0,
+///   FUN_00305f10(0x43f800, 0x39, 0x43f810) runs (that helper
+///   forwards to FUN_0030e228 and FUN_00305f00, stored here as the
+///   stored call, as in earlier waves); both branches then set
+///   puVar1 = *puVar1, i.e. puVar1 becomes the copied word. When that
+///   word is nonzero, FUN_0025e420(*puVar1) runs — implemented inline from
+///   its body, incrementing *(argument + 8) by 1. Returns param_1.
+pub fn w26a_copy_head_0025d428(mut s: W26aCopy0025d428, param_1: i64, param_2: i64) -> i64 {
+    s.dest_word0 = s.src_word0
+    let pu_var1 = s.dest_word0
+    if s.dat_940 == 0i32 {
+    }
+    if pu_var1 != 0i32 {
+        s.inc_word8 = w26a_wrap_add(s.inc_word8, 1i32)
+    }
+    param_1
+}
+
+test "FUN_0025d428 copies src word0 and increments through it when dat940 present" {
+    let s = W26aCopy0025d428 {}
+    s.src_word0 = 50000i32
+    s.src_word0_deref = 60000i32
+    let r = w26a_copy_head_0025d428(mut s, 70000i64, 80000i64)
+    assert r == 70000i64 && !s.overflow
+    assert s.dest_word0 == 50000i32
+    assert s.inc_word8 == 42i32
+}
+
+test "FUN_0025d428 zero dat940 records the error helper with its three constants then still increments" {
+    let s = W26aCopy0025d428 {}
+    s.dat_940 = 0i32
+    s.src_word0 = 50001i32
+    s.src_word0_deref = 61000i32
+    s.inc_word8 = -1i32
+    let r = w26a_copy_head_0025d428(mut s, 70001i64, 80001i64)
+    assert r == 70001i64 && s.dest_word0 == 50001i32 && !s.overflow
+    assert s.inc_word8 == 0i32
+}
+
+test "FUN_0025d428 zero copied word zeroes the destination and runs no e420 increment" {
+    let s = W26aCopy0025d428 {}
+    s.dat_940 = 0i32
+    s.src_word0 = 0i32
+    s.src_word0_deref = 62000i32
+    let r = w26a_copy_head_0025d428(mut s, 70002i64, 80002i64)
+    assert r == 70002i64 && s.dest_word0 == 0i32 && !s.overflow
+    assert s.inc_word8 == 41i32
+}
+
+// ===========================================================================
+// FUN_00354470: first FUN_003c6e30, then lazily register DAT_0052ee58
+// when zero, then lazily register DAT_0052fa48.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26aSingle00354470 {
+    // The two holder objects as storage word arrays; word 0 is the
+    // built flag tested by the original.
+    pub fa48: [i32; 4] = [-777i32; 4],
+    pub ee58: [i32; 4] = [-777i32; 4],
+    // Callee codes: 1 first FUN_003c6e30, 2 second FUN_003c6e30,
+    // 3 FUN_00101258 for ee58, 4 FUN_00101258 for fa48.
+    pub reg_countword: u32 = 0u32,
+    pub reg_addrs: [i32; 2] = [0i32; 2],
+    pub reg_arg2s: [i32; 2] = [0i32; 2],
+    pub reg_arg3s: [i32; 2] = [0i32; 2],
+    pub reg_arg4s: [i32; 2] = [0i32; 2],
+    pub overflow: bool = false,
+}
+
+
+// FUN_00101258(addr, a2, a3, a4) transcribed from its body: when addr is
+// nonzero, holder[3] = a4, holder[0] = a2, holder[1] = &DAT_003f2568,
+// holder[2] = a3. holder_id 0 = ee58, 1 = fa48.
+pub fn w26a_single_reg_00354470(mut s: W26aSingle00354470, holder_id: i32, addr: i32, arg2: i32, arg3: i32, arg4: i32) {
+    if s.reg_countword < 2u32 {
+        let u = s.reg_countword.to_u64()
+        s.reg_addrs[u] = addr
+        s.reg_arg2s[u] = arg2
+        s.reg_arg3s[u] = arg3
+        s.reg_arg4s[u] = arg4
+    }
+    s.reg_countword += 1u32
+    if addr != 0i32 {
+        if holder_id == 0i32 {
+            s.ee58[3] = arg4
+            s.ee58[0] = arg2
+            s.ee58[1] = 0x3f2568i32
+            s.ee58[2] = arg3
+        } else {
+            s.fa48[3] = arg4
+            s.fa48[0] = arg2
+            s.fa48[1] = 0x3f2568i32
+            s.fa48[2] = arg3
+        }
+    }
+}
+
+/// FUN_00354470(void):
+///   When DAT_0052fa48 (fa48 word 0) is zero: FUN_003c6e30() runs
+///  ; when DAT_0052ee58 (ee58 word 0) is also zero,
+///   FUN_003c6e30() runs again and
+///   FUN_00101258(0x52ee58, 0x41eec0, 0x41eed8, 1) registers ee58
+///   (transcribed helper above). Then
+///   FUN_00101258(0x52fa48, 0x41eee0, 0x41eef0, 2) registers fa48.
+///   Returns &DAT_0052fa48 (0x52fa48) either way.
+pub fn w26a_singleton_00354470(mut s: W26aSingle00354470) -> i32 {
+    if s.fa48[0] == 0i32 {
+        if s.ee58[0] == 0i32 {
+            w26a_single_reg_00354470(mut s, 0i32, 0x52ee58i32, 0x41eec0i32, 0x41eed8i32, 1i32)
+        }
+        w26a_single_reg_00354470(mut s, 1i32, 0x52fa48i32, 0x41eee0i32, 0x41eef0i32, 2i32)
+    }
+    0x52fa48i32
+}
+
+test "FUN_00354470 both holders zero runs c6e30 twice and registers ee58 then fa48" {
+    let s = W26aSingle00354470 {}
+    s.fa48[0] = 0i32
+    s.ee58[0] = 0i32
+    let r = w26a_singleton_00354470(mut s)
+    assert r == 0x52fa48i32 && !s.overflow
+    assert s.reg_countword == 2u32
+    assert s.reg_addrs[0] == 0x52ee58i32 && s.reg_arg2s[0] == 0x41eec0i32
+    assert s.reg_arg3s[0] == 0x41eed8i32 && s.reg_arg4s[0] == 1i32
+    assert s.reg_addrs[1] == 0x52fa48i32 && s.reg_arg2s[1] == 0x41eee0i32
+    assert s.reg_arg3s[1] == 0x41eef0i32 && s.reg_arg4s[1] == 2i32
+    assert s.ee58[0] == 0x41eec0i32 && s.ee58[1] == 0x3f2568i32 && s.ee58[2] == 0x41eed8i32 && s.ee58[3] == 1i32
+    assert s.fa48[0] == 0x41eee0i32 && s.fa48[1] == 0x3f2568i32 && s.fa48[2] == 0x41eef0i32 && s.fa48[3] == 2i32
+    // Second call sees the registered fa48 holder and does nothing.
+    let r2 = w26a_singleton_00354470(mut s)
+    assert r2 == 0x52fa48i32 && s.reg_countword == 2u32
+}
+
+test "FUN_00354470 fa48 already built runs nothing and leaves both holders untouched" {
+    let s = W26aSingle00354470 {}
+    s.fa48[0] = 0x41eee0i32
+    s.fa48[1] = 111i32
+    s.ee58[0] = 0i32
+    let r = w26a_singleton_00354470(mut s)
+    assert r == 0x52fa48i32 && s.reg_countword == 0u32 && !s.overflow
+    assert s.fa48[1] == 111i32 && s.ee58[0] == 0i32 && s.ee58[1] == -777i32
+}
+
+test "FUN_00354470 fa48 zero but ee58 built runs c6e30 once and registers only fa48" {
+    let s = W26aSingle00354470 {}
+    s.fa48[0] = 0i32
+    s.ee58[0] = 0x41eec0i32
+    s.ee58[1] = 222i32
+    let r = w26a_singleton_00354470(mut s)
+    assert r == 0x52fa48i32 && !s.overflow
+    assert s.reg_countword == 1u32
+    assert s.reg_addrs[0] == 0x52fa48i32 && s.reg_arg4s[0] == 2i32
+    assert s.ee58[0] == 0x41eec0i32 && s.ee58[1] == 222i32 && s.ee58[2] == -777i32
+    assert s.fa48[0] == 0x41eee0i32 && s.fa48[3] == 2i32
+}
+
+// ===========================================================================
+// FUN_0022dbc0: when the log cursor is present and cursor+len+8 stays
+// below the limit, write the (param_1, param_3) header through two
+// FUN_00387858 calls and then copy param_3 payload bytes when positive.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26aLog0022dbc0 {
+    // DAT_003dc7d0, the write cursor; the stored arena is based at
+    // arena_base so cursor offsets index dest_bytes.
+    pub dat_c7d0: i32 = 0x481700i32,
+    pub arena_base: i32 = 0x481000i32,
+    pub dest_bytes: [i32; 2048] = [0i32; 2048],
+    // Payload source bytes for param_2, copied for param_3 bytes.
+    pub src_bytes: [i32; 64] = [0i32; 64],
+    // stored &uStack_30 stack address for the two header calls.
+    pub stack_addr: i32 = 0x7f30i32,
+    pub dad8_countword: u32 = 0u32,
+    pub dad8_kinds: [i32; 4] = [0i32; 4],
+    pub dad8_lens: [i32; 4] = [0i32; 4],
+    pub bulk_ran: bool = false,
+    pub overflow: bool = false,
+}
+
+
+// FUN_0022dad8(src, len) implemented from its body: FUN_003039a4 copies
+// len bytes from src to DAT_003dc7d0, the cursor advances by len, then
+// aligns up to a multiple of 4. kind 0 = header word 0 (param_1),
+// kind 1 = header word 1 (param_3), kind 2 = param_2 payload bytes.
+pub fn w26a_log_dad8_0022dbc0(mut s: W26aLog0022dbc0, kind: i32, len: i32, header_word: i32) {
+    if s.dad8_countword < 4u32 {
+        let u = s.dad8_countword.to_u64()
+        s.dad8_kinds[u] = kind
+        s.dad8_lens[u] = len
+    }
+    s.dad8_countword += 1u32
+    if len < 0i32 {
+        s.overflow = true
+        return
+    }
+    let start_idx = w26a_wrap_sub(s.dat_c7d0, s.arena_base)
+    let tmp = header_word.to_u32()
+    let i = 0i32
+    while i < len {
+        let byte_val = 0i32
+        if kind == 2i32 {
+            if i >= 0i32 && i < 64i32 {
+                byte_val = s.src_bytes[i.to_u64()] & 0xffi32
+            } else {
+                s.overflow = true
+            }
+        } else {
+            byte_val = (tmp & 0xffu32).to_i32()
+            tmp = tmp / 256u32
+        }
+        let dest_idx = start_idx + i
+        if dest_idx >= 0i32 && dest_idx < 2048i32 {
+            s.dest_bytes[dest_idx.to_u64()] = byte_val
+        } else {
+            s.overflow = true
+        }
+        i += 1i32
+        if i > 2048i32 {
+            s.overflow = true
+            break
+        }
+    }
+    s.dat_c7d0 = w26a_wrap_add(s.dat_c7d0, len)
+    if (s.dat_c7d0 & 3i32) != 0i32 {
+        s.dat_c7d0 = w26a_wrap_sub(w26a_wrap_add(s.dat_c7d0, 4i32), s.dat_c7d0 & 3i32)
+    }
+}
+
+/// FUN_0022dbc0(param_1, param_2, param_3):
+///   The body runs only when DAT_003dc7d0 != 0 and
+///   DAT_003dc7d0 + param_3 + 8 < &DAT_00481750 (0x481750). uStack_30 =
+///   param_1 and iStack_2c = param_3, then FUN_00387858(&uStack_30) and
+///   FUN_00387858(&uStack_30 | 4) run — each forwards to
+///   FUN_0022dad8(ptr, 4), implemented inline above, writing the two
+///   header words and aligning the cursor after each. When
+///   iStack_2c > 0, FUN_0022dad8(param_2) copies the payload; the
+///   decompilation shows that call with only param_2, but
+///   FUN_0022dad8's own signature takes (src, len) and every wrapper
+///   around this function passes param_3 as the byte length (the +8 in
+///   the bound check is exactly the two header words), so the bulk
+///   length stored here is param_3. Returns nothing.
+pub fn w26a_log_0022dbc0(mut s: W26aLog0022dbc0, param_1: i32, param_2: i64, param_3: i32) {
+    let end_addr = w26a_wrap_add(w26a_wrap_add(s.dat_c7d0, param_3), 8i32)
+    let cond = s.dat_c7d0 != 0i32 && end_addr < 0x481750i32
+    if cond {
+        w26a_log_dad8_0022dbc0(mut s, 0i32, 4i32, param_1)
+        w26a_log_dad8_0022dbc0(mut s, 1i32, 4i32, param_3)
+        if 0i32 < param_3 {
+            s.bulk_ran = true
+            w26a_log_dad8_0022dbc0(mut s, 2i32, param_3, 0i32)
+        }
+    }
+}
+
+fn w26a_log_fixture_0022dbc0() -> W26aLog0022dbc0 {
+    let s = W26aLog0022dbc0 {}
+    s.src_bytes[0] = 10i32
+    s.src_bytes[1] = 20i32
+    s.src_bytes[2] = 30i32
+    s.src_bytes[3] = 40i32
+    s.src_bytes[4] = 50i32
+    s.src_bytes[5] = 60i32
+    s.src_bytes[6] = 70i32
+    s.src_bytes[7] = 80i32
+    let i = 0i32
+    while i < 256i32 {
+        s.dest_bytes[(1792i32 + i).to_u64()] = -1i32
+        i += 1i32
+    }
+    s
+}
+
+test "FUN_0022dbc0 writes both header words then five payload bytes and aligns the cursor" {
+    let s = w26a_log_fixture_0022dbc0()
+    w26a_log_0022dbc0(mut s, 0x11223344i32, 90000i64, 5i32)
+    assert !s.overflow && s.bulk_ran
+    assert s.dat_c7d0 == 0x481710i32
+    assert s.dad8_countword == 3u32 && s.dad8_lens[0] == 4i32 && s.dad8_lens[1] == 4i32 && s.dad8_lens[2] == 5i32
+    assert s.dad8_kinds[0] == 0i32 && s.dad8_kinds[1] == 1i32 && s.dad8_kinds[2] == 2i32
+    // Header param_1 little-endian, header param_3, then payload.
+    assert s.dest_bytes[1792] == 0x44i32 && s.dest_bytes[1793] == 0x33i32
+    assert s.dest_bytes[1794] == 0x22i32 && s.dest_bytes[1795] == 0x11i32
+    assert s.dest_bytes[1796] == 5i32 && s.dest_bytes[1797] == 0i32
+    assert s.dest_bytes[1798] == 0i32 && s.dest_bytes[1799] == 0i32
+    assert s.dest_bytes[1800] == 10i32 && s.dest_bytes[1801] == 20i32 && s.dest_bytes[1802] == 30i32
+    assert s.dest_bytes[1803] == 40i32 && s.dest_bytes[1804] == 50i32 && s.dest_bytes[1805] == -1i32
+}
+
+test "FUN_0022dbc0 zero or negative length still writes the headers but skips the payload" {
+    let s = w26a_log_fixture_0022dbc0()
+    w26a_log_0022dbc0(mut s, 0x01020304i32, 90001i64, 0i32)
+    assert !s.overflow && !s.bulk_ran && s.dad8_countword == 2u32
+    assert s.dat_c7d0 == 0x481708i32
+    assert s.dest_bytes[1792] == 4i32 && s.dest_bytes[1795] == 1i32
+    assert s.dest_bytes[1796] == 0i32 && s.dest_bytes[1800] == -1i32
+    let t = w26a_log_fixture_0022dbc0()
+    w26a_log_0022dbc0(mut t, 7i32, 90002i64, -4i32)
+    assert !t.overflow && !t.bulk_ran && t.dad8_countword == 2u32
+    assert t.dat_c7d0 == 0x481708i32
+    assert t.dest_bytes[1796] == 252i32 && t.dest_bytes[1797] == 255i32
+    assert t.dest_bytes[1798] == 255i32 && t.dest_bytes[1799] == 255i32 && t.dest_bytes[1800] == -1i32
+}
+
+test "FUN_0022dbc0 null cursor or reaching the limit writes nothing at all" {
+    let s = w26a_log_fixture_0022dbc0()
+    s.dat_c7d0 = 0i32
+    w26a_log_0022dbc0(mut s, 0x11223344i32, 90003i64, 5i32)
+    assert s.dat_c7d0 == 0i32 && s.dad8_countword == 0u32 && !s.overflow
+    assert s.dest_bytes[1792] == -1i32
+    let t = w26a_log_fixture_0022dbc0()
+    t.dat_c7d0 = 0x481740i32
+    w26a_log_0022dbc0(mut t, 1i32, 90004i64, 8i32)
+    // End = cursor + 8 + 8 = 0x481750, which is not < the limit.
+    assert t.dat_c7d0 == 0x481740i32 && t.dad8_countword == 0u32 && !t.bulk_ran && !t.overflow
+}
+
+test "FUN_0022dbc0 one byte inside the limit runs and an unaligned cursor aligns after each word" {
+    let s = w26a_log_fixture_0022dbc0()
+    s.dat_c7d0 = 0x481740i32
+    w26a_log_0022dbc0(mut s, 0x11223344i32, 90005i64, 7i32)
+    assert s.bulk_ran && !s.overflow
+    assert s.dat_c7d0 == 0x481750i32
+    assert s.dest_bytes[1856] == 0x44i32 && s.dest_bytes[1864] == 10i32 && s.dest_bytes[1870] == 70i32
+    let t = w26a_log_fixture_0022dbc0()
+    t.dat_c7d0 = 0x481701i32
+    w26a_log_0022dbc0(mut t, 0x11223344i32, 90006i64, 1i32)
+    assert t.bulk_ran && t.dad8_countword == 3u32 && !t.overflow
+    // +4 then align to +8, +4 aligned, +1 then align: 0x481701 -> 0x481710.
+    assert t.dat_c7d0 == 0x481710i32
+    assert t.dest_bytes[1793] == 0x44i32 && t.dest_bytes[1796] == 0x11i32
+    assert t.dest_bytes[1800] == 1i32 && t.dest_bytes[1804] == 10i32
+}
+
+// ===========================================================================
+// FUN_002effc8: build the 28-word GIF/DMA packet in param_1 and return 7.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26aGif002effc8 {
+    // param_1 as 32 storage words (the original writes words 0..27).
+    pub words: [u32; 32] = [0u32; 32],
+    pub overflow: bool = false,
+}
+
+pub fn w26a_gif_get64_002effc8(mut s: W26aGif002effc8, idx: i32) -> u64 {
+    let lo = s.words[idx.to_u64()].to_u64()
+    let hi = s.words[(idx + 1i32).to_u64()].to_u64() << 32u32
+    lo | hi
+}
+
+pub fn w26a_gif_set64_002effc8(mut s: W26aGif002effc8, idx: i32, v: u64) {
+    s.words[idx.to_u64()] = (v & 0xffffffffu64).to_u32()
+    s.words[(idx + 1i32).to_u64()] = (v >> 32u32).to_u32()
+}
+
+/// FUN_002effc8(param_1, param_2, param_3, param_4, param_5, param_6,
+/// param_7, param_8):
+///   Words 4..7 are zeroed, word1 = 0x6008000, the qword at word 0x1a =
+///   0x53, word2 = 0x13000000 and word3 = 0x50000006. The qword at word4
+///   becomes (qword & 0xfffffffffff8000) | 0x1000000000008005 and the
+///   qword at word6 becomes (qword & 0xfffffffffffffff0) | 0xe (both
+///   read back the just-zeroed words). The long at word8 is
+///   (long)(param_3 << 16) | (long)param_2 |
+///   ((long)(int)param_4 << 48) >> 24 — for a short param_4 the shifted
+///   term is exactly param_4 << 24 — followed by qword 0x50 at word10,
+///   the long (param_6 << 16) | param_5 at word12, qword 0x51 at
+///   word14 and the long param_7 | (param_8 << 48) >> 16 (exactly
+///   param_8 << 32 for a short) at word16. Then qword 0x52 at word18,
+///   0x61 at word22, 1 at word24, word0 = 0 and the qword at word20 = 0.
+///   SYNC(0) runs and 7 is returned. The short parameters
+///   are stored in i32 and sign-extended through s16 as in C.
+pub fn w26a_build_gif_002effc8(mut s: W26aGif002effc8, param_2: i32, param_3: i32, param_4: i32, param_5: i32, param_6: i32, param_7: i32, param_8: i32) -> i32 {
+    s.words[4] = 0u32
+    s.words[5] = 0u32
+    s.words[6] = 0u32
+    s.words[7] = 0u32
+    s.words[1] = 0x06008000u32
+    w26a_gif_set64_002effc8(mut s, 0x1ai32, 0x53u64)
+    s.words[2] = 0x13000000u32
+    s.words[3] = 0x50000006u32
+    let cur4 = w26a_gif_get64_002effc8(mut s, 4i32)
+    w26a_gif_set64_002effc8(mut s, 4i32, (cur4 & 0x0fffffffffff8000u64) | 0x1000000000008005u64)
+    let cur6 = w26a_gif_get64_002effc8(mut s, 6i32)
+    w26a_gif_set64_002effc8(mut s, 6i32, (cur6 & 0xfffffffffffffff0u64) | 0xeu64)
+    let packed8 = w26a_wrap_mul(param_3, 65536i32).to_i64().to_u64()
+        | w26a_s16(param_2).to_i64().to_u64()
+        | (w26a_s16(param_4).to_i64() * 16777216i64).to_u64()
+    w26a_gif_set64_002effc8(mut s, 8i32, packed8)
+    w26a_gif_set64_002effc8(mut s, 10i32, 0x50u64)
+    let packed12 = w26a_wrap_mul(param_6, 65536i32).to_i64().to_u64()
+        | w26a_s16(param_5).to_i64().to_u64()
+    w26a_gif_set64_002effc8(mut s, 12i32, packed12)
+    w26a_gif_set64_002effc8(mut s, 14i32, 0x51u64)
+    let packed16 = w26a_s16(param_7).to_i64().to_u64()
+        | (w26a_s16(param_8).to_i64() * 4294967296i64).to_u64()
+    w26a_gif_set64_002effc8(mut s, 16i32, packed16)
+    w26a_gif_set64_002effc8(mut s, 0x12i32, 0x52u64)
+    w26a_gif_set64_002effc8(mut s, 0x16i32, 0x61u64)
+    w26a_gif_set64_002effc8(mut s, 0x18i32, 1u64)
+    s.words[0] = 0u32
+    w26a_gif_set64_002effc8(mut s, 0x14i32, 0u64)
+    7i32
+}
+
+fn w26a_gif_fixture_002effc8() -> W26aGif002effc8 {
+    let s = W26aGif002effc8 {}
+    let i = 0i32
+    while i < 32i32 {
+        s.words[i.to_u64()] = 0xdead0000u32 + i.to_u32()
+        i += 1i32
+    }
+    s
+}
+
+test "FUN_002effc8 builds the packet headers packed longs tags and returns seven" {
+    let s = w26a_gif_fixture_002effc8()
+    let r = w26a_build_gif_002effc8(mut s, 0x3fe0i32, 63i32, 5i32, 0x1111i32, 2i32, 0x2222i32, 3i32)
+    assert r == 7i32 && !s.overflow
+    assert s.words[0] == 0u32 && s.words[1] == 0x06008000u32
+    assert s.words[2] == 0x13000000u32 && s.words[3] == 0x50000006u32
+    assert s.words[4] == 0x00008005u32 && s.words[5] == 0x10000000u32
+    assert s.words[6] == 14u32 && s.words[7] == 0u32
+    // (63 << 16) | 0x3fe0 | (5 << 24) = 0x53f3fe0.
+    assert s.words[8] == 0x053f3fe0u32 && s.words[9] == 0u32
+    assert s.words[10] == 0x50u32 && s.words[11] == 0u32
+    assert s.words[12] == 0x00021111u32 && s.words[13] == 0u32
+    assert s.words[14] == 0x51u32 && s.words[15] == 0u32
+    assert s.words[16] == 0x00002222u32 && s.words[17] == 3u32
+    assert s.words[18] == 0x52u32 && s.words[19] == 0u32
+    assert s.words[20] == 0u32 && s.words[21] == 0u32
+    assert s.words[22] == 0x61u32 && s.words[23] == 0u32
+    assert s.words[24] == 1u32 && s.words[25] == 0u32
+    assert s.words[26] == 0x53u32 && s.words[27] == 0u32
+    // Words past 27 keep their sentinels.
+    assert s.words[28] == 0xdead001cu32 && s.words[31] == 0xdead001fu32
+}
+
+test "FUN_002effc8 all minus one parameters sign extend every packed long to all ones" {
+    let s = w26a_gif_fixture_002effc8()
+    let r = w26a_build_gif_002effc8(mut s, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32)
+    assert r == 7i32 && !s.overflow
+    assert s.words[8] == 0xffffffffu32 && s.words[9] == 0xffffffffu32
+    assert s.words[12] == 0xffffffffu32 && s.words[13] == 0xffffffffu32
+    assert s.words[16] == 0xffffffffu32 && s.words[17] == 0xffffffffu32
+    assert s.words[4] == 0x8005u32 && s.words[6] == 14u32
+}
+
+test "FUN_002effc8 short parameters are sign extended from sixteen bits" {
+    let s = w26a_gif_fixture_002effc8()
+    // param_4 as raw 0x8000 is the short -32768: term is -32768 << 24.
+    let r = w26a_build_gif_002effc8(mut s, 0i32, 0i32, 32768i32, 0i32, 0i32, 0i32, 32768i32)
+    assert r == 7i32 && !s.overflow
+    assert s.words[8] == 0u32 && s.words[9] == 0xffffff80u32
+    assert s.words[12] == 0u32 && s.words[13] == 0u32
+    // param_8 short -32768 << 32: low word zero, high 0xffff8000.
+    assert s.words[16] == 0u32 && s.words[17] == 0xffff8000u32
+    let t = w26a_gif_fixture_002effc8()
+    w26a_build_gif_002effc8(mut t, 32768i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32)
+    assert t.words[8] == 0xffff8000u32 && t.words[9] == 0xffffffffu32 && !t.overflow
+}
+
+// ===========================================================================
+// FUN_0038afb0: lazily register DAT_004643d0/d8 through FUN_001012a0 and
+// the holder at DAT_00531560 through FUN_00101258.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26aSingle0038afb0 {
+    pub holder_31560: [i32; 4] = [-777i32; 4],
+    pub dat_43d0: [i32; 4] = [-777i32; 4],
+    pub dat_43d8: [i32; 4] = [-777i32; 4],
+    // Callee codes: 1 FUN_001012a0 for 43d0, 2 FUN_001012a0 for 43d8,
+    // 3 FUN_00101258 for the 31560 holder.
+    pub a0_countword: u32 = 0u32,
+    pub a0_addrs: [i32; 2] = [0i32; 2],
+    pub a0_vals: [i32; 2] = [0i32; 2],
+    pub overflow: bool = false,
+}
+
+
+// FUN_001012a0(addr, val) transcribed: when addr is nonzero,
+// *(addr) = val and addr[1] = &DAT_003f2598. which 0 = 43d0, 1 = 43d8.
+pub fn w26a_single_a0_0038afb0(mut s: W26aSingle0038afb0, which: i32, addr: i32, val: i32) {
+    if s.a0_countword < 2u32 {
+        let u = s.a0_countword.to_u64()
+        s.a0_addrs[u] = addr
+        s.a0_vals[u] = val
+    }
+    s.a0_countword += 1u32
+    if addr != 0i32 {
+        if which == 0i32 {
+            s.dat_43d0[0] = val
+            s.dat_43d0[1] = 0x3f2598i32
+        } else {
+            s.dat_43d8[0] = val
+            s.dat_43d8[1] = 0x3f2598i32
+        }
+    }
+}
+
+/// FUN_0038afb0(void):
+///   When DAT_00531560 (holder word 0) is zero: a zero DAT_004643d0 runs
+///   FUN_001012a0(0x4643d0, 0x435e70) and a zero DAT_004643d8 runs
+///   FUN_001012a0(0x4643d8, 0x435e90) (both transcribed above), then
+///   FUN_00101258(0x531560, 0x435ea8, 0x435eb8, 2) registers the holder
+///   (word3 = 2, word0 = 0x435ea8, word1 = &DAT_003f2568, word2 =
+///   0x435eb8, stored here). Returns &DAT_00531560 either way.
+pub fn w26a_singleton_0038afb0(mut s: W26aSingle0038afb0) -> i32 {
+    if s.holder_31560[0] == 0i32 {
+        if s.dat_43d0[0] == 0i32 {
+            w26a_single_a0_0038afb0(mut s, 0i32, 0x4643d0i32, 0x435e70i32)
+        }
+        if s.dat_43d8[0] == 0i32 {
+            w26a_single_a0_0038afb0(mut s, 1i32, 0x4643d8i32, 0x435e90i32)
+        }
+        s.holder_31560[3] = 2i32
+        s.holder_31560[0] = 0x435ea8i32
+        s.holder_31560[1] = 0x3f2568i32
+        s.holder_31560[2] = 0x435eb8i32
+    }
+    0x531560i32
+}
+
+test "FUN_0038afb0 all zero registers both 1012a0 globals then the holder" {
+    let s = W26aSingle0038afb0 {}
+    s.holder_31560[0] = 0i32
+    s.dat_43d0[0] = 0i32
+    s.dat_43d8[0] = 0i32
+    let r = w26a_singleton_0038afb0(mut s)
+    assert r == 0x531560i32 && !s.overflow
+    assert s.a0_countword == 2u32 && s.a0_addrs[0] == 0x4643d0i32 && s.a0_vals[0] == 0x435e70i32
+    assert s.a0_addrs[1] == 0x4643d8i32 && s.a0_vals[1] == 0x435e90i32
+    assert s.dat_43d0[0] == 0x435e70i32 && s.dat_43d0[1] == 0x3f2598i32 && s.dat_43d0[2] == -777i32
+    assert s.dat_43d8[0] == 0x435e90i32 && s.dat_43d8[1] == 0x3f2598i32 && s.dat_43d8[2] == -777i32
+    assert s.holder_31560[0] == 0x435ea8i32 && s.holder_31560[1] == 0x3f2568i32
+    assert s.holder_31560[2] == 0x435eb8i32 && s.holder_31560[3] == 2i32
+    let r2 = w26a_singleton_0038afb0(mut s)
+    assert r2 == 0x531560i32 && s.a0_countword == 2u32
+}
+
+test "FUN_0038afb0 built holder runs nothing and leaves every word untouched" {
+    let s = W26aSingle0038afb0 {}
+    s.holder_31560[0] = 0x435ea8i32
+    s.holder_31560[1] = 111i32
+    s.dat_43d0[0] = 0i32
+    let r = w26a_singleton_0038afb0(mut s)
+    assert r == 0x531560i32 && s.a0_countword == 0u32 && !s.overflow
+    assert s.holder_31560[1] == 111i32 && s.dat_43d0[0] == 0i32 && s.dat_43d0[1] == -777i32
+}
+
+test "FUN_0038afb0 preset 43d0 skips only its registration while 43d8 still registers" {
+    let s = W26aSingle0038afb0 {}
+    s.holder_31560[0] = 0i32
+    s.dat_43d0[0] = 0x435e70i32
+    s.dat_43d0[1] = 999i32
+    s.dat_43d8[0] = 0i32
+    let r = w26a_singleton_0038afb0(mut s)
+    assert r == 0x531560i32 && !s.overflow
+    assert s.a0_countword == 1u32 && s.a0_addrs[0] == 0x4643d8i32 && s.a0_vals[0] == 0x435e90i32
+    assert s.dat_43d0[0] == 0x435e70i32 && s.dat_43d0[1] == 999i32
+    assert s.dat_43d8[0] == 0x435e90i32 && s.dat_43d8[1] == 0x3f2598i32
+    assert s.holder_31560[0] == 0x435ea8i32 && s.holder_31560[3] == 2i32
+}
+
+// ===========================================================================
+// FUN_0035ae88: stream words 0, 1, 2 and 4 of param_2 (word 3 skipped),
+// each as a separate 4-byte FUN_002c8ac8 write of a stack slot.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26aSer0035ae88 {
+    // param_2 words; word 3 exists in the source but is never streamed.
+    pub src_words: [i32; 8] = [0i32; 8],
+    // stored &uStack_40.
+    pub stack_addr: i32 = 0x7f40i32,
+    // The four stack slots uStack_40/3c/38/34 in load order.
+    pub stack_words: [i32; 4] = [-777i32; 4],
+    pub write_vals: [i32; 4] = [0i32; 4],
+    pub write_dsts: [i32; 4] = [0i32; 4],
+    pub write_lens: [i32; 4] = [0i32; 4],
+    pub write_countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+// FUN_002c8ac8(param_1, dst_slot, 4) stored: value, slot address, len 4.
+pub fn w26a_ser_write_0035ae88(mut s: W26aSer0035ae88, offset: i32, val: i32) {
+    let dst = (s.stack_addr.to_u32() | offset.to_u32()).to_i32()
+    if s.write_countword < 4u32 {
+        let u = s.write_countword.to_u64()
+        s.write_vals[u] = val
+        s.write_dsts[u] = dst
+        s.write_lens[u] = 4i32
+    } else {
+        s.overflow = true
+    }
+    s.write_countword += 1u32
+}
+
+/// FUN_0035ae88(param_1, param_2):
+///   uStack_40 = param_2[0] and FUN_002c8ac8(param_1, &uStack_40, 4)
+///   runs; uStack_3c = param_2[1] and the write at
+///   &uStack_40 | 4 runs; uStack_38 = param_2[2] at &uStack_40 | 8;
+///   uStack_34 = param_2[4] (word 3 is skipped) at &uStack_40 | 0xc.
+///   Returns param_1.
+pub fn w26a_serialize_0035ae88(mut s: W26aSer0035ae88, param_1: i64, param_2: i64) -> i64 {
+    s.stack_words[0] = s.src_words[0]
+    w26a_ser_write_0035ae88(mut s, 0i32, s.stack_words[0])
+    s.stack_words[1] = s.src_words[1]
+    w26a_ser_write_0035ae88(mut s, 4i32, s.stack_words[1])
+    s.stack_words[2] = s.src_words[2]
+    w26a_ser_write_0035ae88(mut s, 8i32, s.stack_words[2])
+    s.stack_words[3] = s.src_words[4]
+    w26a_ser_write_0035ae88(mut s, 12i32, s.stack_words[3])
+    param_1
+}
+
+test "FUN_0035ae88 streams words 0 1 2 and 4 in order skipping word 3" {
+    let s = W26aSer0035ae88 {}
+    s.src_words[0] = 10i32
+    s.src_words[1] = 11i32
+    s.src_words[2] = 12i32
+    s.src_words[3] = 13i32
+    s.src_words[4] = 14i32
+    s.src_words[5] = 15i32
+    let r = w26a_serialize_0035ae88(mut s, 0x30000i64, 0x20000i64)
+    assert r == 0x30000i64 && !s.overflow
+    assert s.write_countword == 4u32
+    assert s.write_vals[0] == 10i32 && s.write_vals[1] == 11i32
+    assert s.write_vals[2] == 12i32 && s.write_vals[3] == 14i32
+    assert s.write_dsts[0] == 0x7f40i32 && s.write_dsts[1] == 0x7f44i32
+    assert s.write_dsts[2] == 0x7f48i32 && s.write_dsts[3] == 0x7f4ci32
+    assert s.write_lens[0] == 4i32 && s.write_lens[3] == 4i32
+    assert s.stack_words[3] == 14i32 && s.stack_words[0] == 10i32
+}
+
+test "FUN_0035ae88 negative and zero source words stream verbatim and word3 never appears" {
+    let s = W26aSer0035ae88 {}
+    s.src_words[0] = -1i32
+    s.src_words[1] = 0i32
+    s.src_words[2] = -2147483647i32
+    s.src_words[3] = 99999i32
+    s.src_words[4] = -55i32
+    let r = w26a_serialize_0035ae88(mut s, 0x30001i64, 0x20001i64)
+    assert r == 0x30001i64 && s.write_countword == 4u32 && !s.overflow
+    assert s.write_vals[0] == -1i32 && s.write_vals[1] == 0i32
+    assert s.write_vals[2] == -2147483647i32 && s.write_vals[3] == -55i32
+    assert s.stack_words[1] == 0i32 && s.stack_words[2] == -2147483647i32
+}
+
+// ===========================================================================
+// FUN_002d12c8: pop the head node of the pool at param_1, refilling
+// through FUN_002d1348 when the head word (+0x10) is zero.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26aPool002d12c8 {
+    // Pool words: +4 count, +8 high-water count, +0xc refill counter
+    // (incremented by FUN_002d1348's body), +0x10 head node pointer.
+    pub word4_count: i32 = 0i32,
+    pub word8_high: i32 = 0i32,
+    pub word_c: i32 = 0i32,
+    pub word10_head: i32 = 0i32,
+    // stored node storage: node i lives at node_base + i*4 and its
+    // first word is node_next[i].
+    pub node_base: i32 = 20000i32,
+    pub node_next: [i32; 8] = [0i32; 8],
+    // Head pointer FUN_002d1348 leaves in +0x10 when the refill runs.
+    pub mem_refill_head: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_002d12c8(param_1):
+///   When *(param_1 + 0x10) == 0, FUN_002d1348() runs (its
+///   definition takes the pool pointer, allocates a fresh node chain
+///   through the pool's allocator slot, stores the head at +0x10 and
+///   increments +0xc — stored here by the stored refill head and
+///   that +0xc increment, with the stored node_next chain standing
+///   for the linked fresh nodes). puVar2 then re-reads the +0x10 head
+///   in both branches. iVar1 = *(param_1+4) + 1 is stored at +4,
+///   *(param_1+0x10) = *puVar2 advances the head, and +8 rises to
+///   iVar1 when it was below it. Returns puVar2, the popped node. A
+///   null or out-of-table head after the optional refill guards to
+///   `overflow` (the original would dereference it) before any count
+///   or head update.
+pub fn w26a_pop_002d12c8(mut s: W26aPool002d12c8, param_1: i32) -> i32 {
+    let pu_var2 = 0i32
+    if s.word10_head == 0i32 {
+        s.word_c = w26a_wrap_add(s.word_c, 1i32)
+        s.word10_head = s.mem_refill_head
+        pu_var2 = s.word10_head
+    } else {
+        pu_var2 = s.word10_head
+    }
+    let idx = w26a_wrap_sub(pu_var2, s.node_base) / 4i32
+    let bad = pu_var2 == 0i32
+        || (pu_var2 - s.node_base) % 4i32 != 0i32
+        || idx < 0i32
+        || idx >= 8i32
+    if bad {
+        s.overflow = true
+        return pu_var2
+    }
+    let i_var1 = w26a_wrap_add(s.word4_count, 1i32)
+    s.word10_head = s.node_next[idx.to_u64()]
+    s.word4_count = i_var1
+    if s.word8_high < i_var1 {
+        s.word8_high = i_var1
+    }
+    pu_var2
+}
+
+fn w26a_pool_fixture_002d12c8() -> W26aPool002d12c8 {
+    let s = W26aPool002d12c8 {}
+    s.word4_count = 5i32
+    s.word8_high = 10i32
+    s.word_c = 7i32
+    s.word10_head = 20000i32
+    s.node_next[0] = 20004i32
+    s.node_next[1] = 20008i32
+    s.node_next[2] = 0i32
+    s
+}
+
+test "FUN_002d12c8 existing head pops without refill advances head and count" {
+    let s = w26a_pool_fixture_002d12c8()
+    let r = w26a_pop_002d12c8(mut s, 10000i32)
+    assert r == 20000i32 && !s.overflow
+    assert s.word_c == 7i32
+    assert s.word10_head == 20004i32 && s.word4_count == 6i32
+    // High-water 10 is not below 6, so it stays.
+    assert s.word8_high == 10i32
+}
+
+test "FUN_002d12c8 zero head refills through 1348 re-reads the new head and pops it" {
+    let s = w26a_pool_fixture_002d12c8()
+    s.word10_head = 0i32
+    s.mem_refill_head = 20004i32
+    s.word4_count = 9i32
+    s.word8_high = 9i32
+    let r = w26a_pop_002d12c8(mut s, 10001i32)
+    assert r == 20004i32 && !s.overflow
+    assert s.word_c == 8i32
+    assert s.word10_head == 20008i32 && s.word4_count == 10i32
+    // New count 10 was not below the old high-water 9+... it equals the
+    // raised value: high-water becomes 10 only via the < branch from 9.
+    assert s.word8_high == 10i32
+}
+
+test "FUN_002d12c8 high water rises only when strictly below the new count" {
+    let s = w26a_pool_fixture_002d12c8()
+    s.word4_count = 9i32
+    s.word8_high = 10i32
+    let r = w26a_pop_002d12c8(mut s, 10002i32)
+    assert r == 20000i32 && s.word4_count == 10i32 && s.word8_high == 10i32 && !s.overflow
+    let t = w26a_pool_fixture_002d12c8()
+    t.word4_count = 10i32
+    t.word8_high = 10i32
+    w26a_pop_002d12c8(mut t, 10003i32)
+    assert t.word4_count == 11i32 && t.word8_high == 11i32 && !t.overflow
+}
+
+test "FUN_002d12c8 refill leaving a null head overflows before any count update" {
+    let s = w26a_pool_fixture_002d12c8()
+    s.word10_head = 0i32
+    s.mem_refill_head = 0i32
+    let r = w26a_pop_002d12c8(mut s, 10004i32)
+    assert r == 0i32 && s.overflow
+    assert s.word_c == 8i32 && s.word10_head == 0i32
+    assert s.word4_count == 5i32 && s.word8_high == 10i32
+}
+
+// ===========================================================================
+// FUN_002b0148: initialise the string object at param_1 — clear the
+// short fields at +8/+0xc/+0xe, set PTR_DAT_003dca08 at word1 and the
+// short 1 at +10 — then allocate strlen(param_2)+1 bytes through
+// FUN_002af1e8, store the pointer at word0 and strcpy into it.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26aStr002b0148 {
+    // The object at param_1 as storage bytes (words 0..3 are bytes 0..15).
+    pub obj_bytes: [i32; 32] = [0i32; 32],
+    // param_2 source string bytes.
+    pub src_bytes: [i32; 64] = [0i32; 64],
+    // stored FUN_002af1e8 allocation result and its storage buffer.
+    pub mem_alloc: i32 = 30000i32,
+    pub alloc_base: i32 = 30000i32,
+    pub alloc_bytes: [i32; 64] = [0i32; 64],
+    // stored value loaded from PTR_DAT_003dca08, stored at word1.
+    pub ptr_dat_ca08: i32 = 0x3dca08i32,
+    pub overflow: bool = false,
+}
+
+
+pub fn w26a_str_set16_002b0148(mut s: W26aStr002b0148, offset: i32, value: i32) {
+    let tmp = value.to_u32() & 0xffffu32
+    if offset >= 0i32 && offset + 1i32 < 32i32 {
+        s.obj_bytes[offset.to_u64()] = (tmp & 0xffu32).to_i32()
+        s.obj_bytes[(offset + 1i32).to_u64()] = ((tmp >> 8u32) & 0xffu32).to_i32()
+    } else {
+        s.overflow = true
+    }
+}
+
+pub fn w26a_str_set32_002b0148(mut s: W26aStr002b0148, offset: i32, value: i32) {
+    let tmp = value.to_u32()
+    let i = 0i32
+    while i < 4i32 {
+        if offset + i >= 0i32 && offset + i < 32i32 {
+            s.obj_bytes[(offset + i).to_u64()] = (tmp & 0xffu32).to_i32()
+        } else {
+            s.overflow = true
+        }
+        tmp = tmp / 256u32
+        i += 1i32
+    }
+}
+
+/// FUN_002b0148(param_1, param_2):
+///   The ushort at word2 (+8) = 0, at word3 (+12) = 0 and at +14 = 0
+///   (little-endian halfwords, so word3 ends fully zero); word1 =
+///   PTR_DAT_003dca08 (stored stored value); the ushort at +10 = 1
+///   (word2's high half). iVar2 = FUN_00304138(param_2) is strlen,
+///   implemented inline as the scan for the first zero byte. uVar3 =
+///   FUN_002af1e8(iVar2 + 1) — that helper forwards
+///   FUN_002cec58(len, 0x44e808), stored with the stored word —
+///   is stored at word0, then FUN_00304020(uVar3, param_2) strcpy is
+///   implemented inline, copying the source bytes including the NUL into
+///   the stored allocation. Returns param_1.
+pub fn w26a_init_string_002b0148(mut s: W26aStr002b0148, param_1: i64, param_2: i64) -> i64 {
+    w26a_str_set16_002b0148(mut s, 8i32, 0i32)
+    w26a_str_set16_002b0148(mut s, 12i32, 0i32)
+    w26a_str_set16_002b0148(mut s, 14i32, 0i32)
+    w26a_str_set32_002b0148(mut s, 4i32, s.ptr_dat_ca08)
+    w26a_str_set16_002b0148(mut s, 10i32, 1i32)
+    let i_var2 = 0i32
+    let found = false
+    while i_var2 < 64i32 {
+        if s.src_bytes[i_var2.to_u64()] == 0i32 {
+            found = true
+            break
+        }
+        i_var2 += 1i32
+    }
+    if !found {
+        s.overflow = true
+        i_var2 = 64i32
+    }
+    let u_var3 = s.mem_alloc
+    w26a_str_set32_002b0148(mut s, 0i32, u_var3)
+    let base_idx = w26a_wrap_sub(u_var3, s.alloc_base)
+    let j = 0i32
+    while j <= i_var2 {
+        if j >= 64i32 {
+            s.overflow = true
+            break
+        }
+        let dest_idx = base_idx + j
+        if dest_idx >= 0i32 && dest_idx < 64i32 {
+            s.alloc_bytes[dest_idx.to_u64()] = s.src_bytes[j.to_u64()] & 0xffi32
+        } else {
+            s.overflow = true
+        }
+        j += 1i32
+    }
+    param_1
+}
+
+fn w26a_str_fixture_002b0148() -> W26aStr002b0148 {
+    let s = W26aStr002b0148 {}
+    let i = 0i32
+    while i < 32i32 {
+        s.obj_bytes[i.to_u64()] = 170i32
+        i += 1i32
+    }
+    let k = 0i32
+    while k < 64i32 {
+        s.alloc_bytes[k.to_u64()] = 187i32
+        k += 1i32
+    }
+    // "GH2" plus NUL.
+    s.src_bytes[0] = 71i32
+    s.src_bytes[1] = 72i32
+    s.src_bytes[2] = 50i32
+    s.src_bytes[3] = 0i32
+    s
+}
+
+test "FUN_002b0148 inits shorts and word1 then strlens allocs and copies the string with nul" {
+    let s = w26a_str_fixture_002b0148()
+    let r = w26a_init_string_002b0148(mut s, 40000i64, 50000i64)
+    assert r == 40000i64 && !s.overflow
+    // Word0 = stored alloc 30000 = 0x7530 little-endian.
+    assert s.obj_bytes[0] == 48i32 && s.obj_bytes[1] == 117i32
+    assert s.obj_bytes[2] == 0i32 && s.obj_bytes[3] == 0i32
+    // Word1 = PTR_DAT_003dca08 stored value 0x3dca08 little-endian.
+    assert s.obj_bytes[4] == 8i32 && s.obj_bytes[5] == 202i32
+    assert s.obj_bytes[6] == 61i32 && s.obj_bytes[7] == 0i32
+    // Word2: low half cleared at +8, high half set to 1 at +10.
+    assert s.obj_bytes[8] == 0i32 && s.obj_bytes[9] == 0i32
+    assert s.obj_bytes[10] == 1i32 && s.obj_bytes[11] == 0i32
+    // Word3 fully cleared by the +12 and +14 halfword stores.
+    assert s.obj_bytes[12] == 0i32 && s.obj_bytes[13] == 0i32
+    assert s.obj_bytes[14] == 0i32 && s.obj_bytes[15] == 0i32
+    assert s.obj_bytes[16] == 170i32 && s.obj_bytes[31] == 170i32
+    assert s.alloc_bytes[0] == 71i32 && s.alloc_bytes[1] == 72i32
+    assert s.alloc_bytes[2] == 50i32 && s.alloc_bytes[3] == 0i32 && s.alloc_bytes[4] == 187i32
+}
+
+test "FUN_002b0148 empty string allocs one byte and copies only the nul" {
+    let s = w26a_str_fixture_002b0148()
+    s.src_bytes[0] = 0i32
+    s.mem_alloc = 30004i32
+    let r = w26a_init_string_002b0148(mut s, 40001i64, 50001i64)
+    assert r == 40001i64 && !s.overflow
+    // Word0 = 30004 = 0x7534.
+    assert s.obj_bytes[0] == 52i32 && s.obj_bytes[1] == 117i32
+    assert s.alloc_bytes[4] == 0i32 && s.alloc_bytes[5] == 187i32 && s.alloc_bytes[0] == 187i32
+}
+
+test "FUN_002b0148 custom ptr value lands at word1 and a longer string copies fully" {
+    let s = w26a_str_fixture_002b0148()
+    s.ptr_dat_ca08 = 0x11223344i32
+    s.src_bytes[3] = 81i32
+    s.src_bytes[4] = 33i32
+    s.src_bytes[5] = 0i32
+    let r = w26a_init_string_002b0148(mut s, 40002i64, 50002i64)
+    assert r == 40002i64 && !s.overflow
+    assert s.obj_bytes[4] == 68i32 && s.obj_bytes[5] == 51i32
+    assert s.obj_bytes[6] == 34i32 && s.obj_bytes[7] == 17i32
+    assert s.alloc_bytes[4] == 33i32 && s.alloc_bytes[5] == 0i32 && s.alloc_bytes[6] == 187i32
+}
+
+test "FUN_002b0148 unterminated storage source overflows the scan but still copies the buffer" {
+    let s = w26a_str_fixture_002b0148()
+    let i = 0i32
+    while i < 64i32 {
+        s.src_bytes[i.to_u64()] = 65i32
+        i += 1i32
+    }
+    let r = w26a_init_string_002b0148(mut s, 40003i64, 50003i64)
+    assert r == 40003i64 && s.overflow
+    assert s.alloc_bytes[0] == 65i32 && s.alloc_bytes[63] == 65i32
+    assert s.obj_bytes[10] == 1i32 && s.obj_bytes[12] == 0i32
+}

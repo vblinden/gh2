@@ -1,0 +1,848 @@
+namespace gh.charstage
+
+// Posing and drawing the skinned character rigs (gh.charart) for the live
+// stage (gh.stage_world) and the career hub, plus the 2D band made of
+// status renders that stands in for them in the menus and when the 3D art
+// is not loaded.
+
+/// Performer roles (band staging order).
+pub const ROLE_GUITARIST: u32 = 0u32
+pub const ROLE_SINGER: u32 = 1u32
+pub const ROLE_BASSIST: u32 = 2u32
+pub const ROLE_DRUMMER: u32 = 3u32
+
+/// Fixed status sprites for the non-guitarist roles (font_meta
+/// STATUS_IDS indices): singer = rock20 (16, the female outfit,
+/// matching female_singer/metal_singer staging), bassist = glam20
+/// (7, dynamic mid-jump pose), drummer = metal20 (12, hunched
+/// behind the kit). The guitarist uses the played song's outfit
+/// sprite (art_meta.SONG_STATUS) instead.
+pub const SPRITE_SINGER: u32 = 16u32
+pub const SPRITE_BASSIST: u32 = 7u32
+pub const SPRITE_DRUMMER: u32 = 12u32
+/// Status sprite count (font_meta.STATUS_COUNT).
+pub const SPRITE_COUNT: u32 = 19u32
+/// Fallback sprite (punk10, the default outfit) for bad indices.
+pub const SPRITE_DEFAULT: u32 = 13u32
+
+/// Status sprite for `role`, given the guitarist's sprite index.
+/// Non-guitarist fixed sprites are shifted forward (cyclically)
+/// when they would duplicate the guitarist's outfit sprite, so a
+/// song whose hero wears rock20/glam20/metal20 never shows the same
+/// character twice in the band.
+pub fn sprite_for_role(role: u32, guitarist_sprite: u32) -> u32 {
+    if role == ROLE_GUITARIST {
+        if guitarist_sprite >= SPRITE_COUNT { return SPRITE_DEFAULT }
+        return guitarist_sprite
+    }
+    let s: u32 = SPRITE_DEFAULT
+    if role == ROLE_SINGER { s = SPRITE_SINGER }
+    if role == ROLE_BASSIST { s = SPRITE_BASSIST }
+    if role == ROLE_DRUMMER { s = SPRITE_DRUMMER }
+    let guest = if role == ROLE_SINGER || role == ROLE_BASSIST || role == ROLE_DRUMMER { s } else { SPRITE_DEFAULT }
+    let out: u32 = guest
+    let tries = 0u32
+    while out == guitarist_sprite && tries < 3u32 {
+        out += 1u32
+        if out >= SPRITE_COUNT { out = 0u32 }
+        tries += 1u32
+    }
+    out
+}
+
+/// Screen slot (x, y, w, h) of a performer's status sprite: full
+/// body 1:2 (64x128 source), feet on the horizon line y=124 like
+/// the band silhouettes this replaces (heads start around y=32).
+/// Front row (guitarist x-centre 372, singer 480, bassist 594) is
+/// 44x88 / 46x92; the drummer sits rear-centre at 34x68 with feet
+/// at y=100, mostly hidden behind the singer, head above hers.
+pub fn slot_rect(role: u32) -> (i32, i32, i32, i32) {
+    if role == ROLE_SINGER { return (457, 32, 46, 92) }
+    if role == ROLE_DRUMMER { return (463, 32, 34, 68) }
+    if role == ROLE_BASSIST { return (572, 36, 44, 88) }
+    // guitarist (and default)
+    (350, 36, 44, 88)
+}
+
+/// Beat-synced offset (dx, dy in px, dy <= 0 = bounce up) for a
+/// role from the shared 0..39 beat pulse ((anim_ms/30) % 40).
+/// Guitarist bounces on the beat (more when excited: streak/star
+/// power), singer sways side to side, bassist headbangs (largest
+/// bounce), drummer plays double-time. Menus (live=false) get
+/// roughly half the motion. Ranges: dx -3..3, dy -13..0.
+pub fn offset_for(role: u32, live: bool, excited: bool, pulse: i32) -> (i32, i32) {
+    if role == ROLE_SINGER {
+        let dx: i32 = pulse / 6 - 3
+        let dy: i32 = if live { -(pulse / 7) } else { -(pulse / 16) }
+        return (dx, dy)
+    }
+    if role == ROLE_BASSIST {
+        let q: i32 = pulse / 10
+        let dx: i32 = if q == 0i32 || q == 2i32 { 1 } else { -1 }
+        let dy: i32 = if live { -(pulse / 3) } else { -(pulse / 10) }
+        return (dx, dy)
+    }
+    if role == ROLE_DRUMMER {
+        if !live { return (0, -(pulse / 16)) }
+        let p2: i32 = (pulse * 2) % 40
+        return (0, -(p2 / 6))
+    }
+    // guitarist (and default)
+    let dx: i32 = pulse / 10 - 2
+    let dy: i32 = if live { -(pulse / 5) } else { -(pulse / 14) }
+    if excited && live { dy -= pulse / 20 }
+    (dx, dy)
+}
+
+/// Strum dip (px down) of the guitar/bass prop on an 8-step cycle
+/// inside the beat pulse: the instrument dips as the (invisible)
+/// strum hand crosses, deeper while the player is excited.
+pub fn guitar_dip(excited: bool, pulse: i32) -> i32 {
+    let p = pulse % 8
+    if excited { p / 2 } else { p / 3 }
+}
+
+/// Guitar/bass body ellipse (centre x, centre y, radius x, radius
+/// y) for a sprite at slot (x, y, w, h): centred on the hip,
+/// mirrored for the bassist (body on the other hip, neck pointing
+/// the opposite way).
+pub fn guitar_body(role: u32, x: i32, y: i32, w: i32, h: i32, dip: i32) -> (i32, i32, i32, i32) {
+    let cy = y + h * 2 / 3 + dip
+    if role == ROLE_BASSIST { return (x + w / 2 - 3, cy, 12, 6) }
+    (x + w / 2 + 3, cy, 12, 6)
+}
+
+/// Guitar/bass neck tip (x, y): up and out from the body (right
+/// for the guitarist, left for the bassist).
+pub fn guitar_tip(role: u32, x: i32, y: i32, w: i32, h: i32, dip: i32) -> (i32, i32) {
+    if role == ROLE_BASSIST { return (x - 10, y + h * 2 / 5 + dip) }
+    (x + w + 10, y + h * 2 / 5 + dip)
+}
+
+/// Mic stand for the singer: (x, top y) of the stand at the right
+/// edge of her slot (mic head on top, stand to the horizon feet).
+pub fn mic_pos(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    (x + w - 5, y + h / 4)
+}
+
+/// Sprite alpha per role: the rear drummer is faded for depth,
+/// front-row performers are full strength live and slightly dimmed
+/// behind menus (matching stage_art's live/menu dimming).
+pub fn sprite_alpha(role: u32, live: bool) -> u32 {
+    if role == ROLE_DRUMMER {
+        if live { return 205u32 }
+        return 170u32
+    }
+    if live { 255u32 } else { 235u32 }
+}
+
+fn draw_guitar_prop(mut g: gh.Game, role: u32, x: i32, y: i32, w: i32, h: i32, dip: i32) {
+    let body_c = gh.draw.rgb(146u32, 84u32, 40u32)
+    let neck_c = gh.draw.rgb(96u32, 60u32, 34u32)
+    let (bcx, bcy, brx, bry) = guitar_body(role, x, y, w, h, dip)
+    let (tx, ty) = guitar_tip(role, x, y, w, h, dip)
+    // Neck first (under the body ellipse), then the body.
+    gh.draw.fill_trap(mut g, ty, bcy, tx - 2, tx + 2, bcx - 3, bcx + 3, neck_c)
+    gh.draw.fill_ellipse(mut g, bcx, bcy, brx, bry, body_c)
+    gh.draw.fill_circle(mut g, bcx, bcy - 1, 3, gh.draw.rgb(60u32, 36u32, 20u32))
+}
+
+fn draw_role(mut g: gh.Game, role: u32, guitarist_sprite: u32, live: bool, excited: bool, pulse: i32) {
+    let (sx, sy, sw, sh) = slot_rect(role)
+    let (dx, dy) = offset_for(role, live, excited, pulse)
+    let x = sx + dx
+    let y = sy + dy
+    let spr = sprite_for_role(role, guitarist_sprite)
+    gh.draw.draw_status(mut g, spr, x, y, sw, sh, sprite_alpha(role, live))
+    if role == ROLE_GUITARIST || role == ROLE_BASSIST {
+        draw_guitar_prop(mut g, role, x, y, sw, sh, guitar_dip(excited, pulse))
+    } else if role == ROLE_SINGER {
+        let (mx, my) = mic_pos(x, y, sw, sh)
+        let dark = gh.draw.rgb(20u32, 16u32, 20u32)
+        gh.draw.fill_rect(mut g, mx, my, 2, y + sh - my, dark)
+        gh.draw.fill_circle(mut g, mx + 1, my - 2, 3, dark)
+    } else if role == ROLE_DRUMMER {
+        // Kit in front of the drummer's legs: dark trap shell with
+        // two tom heads (the singer covers the centre below).
+        let kit_c = gh.draw.rgb(30u32, 24u32, 30u32)
+        let head_c = gh.draw.rgb(150u32, 130u32, 110u32)
+        gh.draw.fill_trap(mut g, y + sh - 14, y + sh, x - 7, x + sw + 7, x - 9, x + sw + 9, kit_c)
+        gh.draw.fill_circle(mut g, x + sw / 3, y + sh - 11, 5, head_c)
+        gh.draw.fill_circle(mut g, x + sw * 2 / 3, y + sh - 11, 5, head_c)
+    }
+}
+
+// ---- posed 3D rigs --------------------------------------------------------
+
+/// Placement matrix (milo space): translate to (x,y,z), yaw about
+/// the milo Z (up) axis by `yaw` radians, uniform `scale`.
+pub fn placement_mat12(x: f32, y: f32, z: f32, yaw: f32, scale: f32) -> [f32; 12] {
+    let c = std.f32.cos(yaw) * scale
+    let s = std.f32.sin(yaw) * scale
+    // cols: (c,s,0)*scale, (-s,c,0)*scale, (0,0,scale), T
+    [c, s, 0.0, -s, c, 0.0, 0.0, 0.0, scale, x, y, z]
+}
+
+/// Bind-local pose of every bone in rig `rig` (rig-local order is
+/// topological: parents precede children).
+fn rig_bind_locals(art: [u8], rig: u32) -> Vec<[f32; 12]> {
+    let n = gh.charart.rig_bone_count_in(art, rig)
+    let locals = Vec.filled<[f32; 12]>(n.to_u64(), gh.charart.mat12_identity())
+    let i = 0u32
+    while i < n {
+        locals[i.to_u64()] = gh.charart.bone_local_cols_in(art, rig, i)
+        i += 1u32
+    }
+    locals
+}
+
+/// Apply one clip layer at normalised `phase` to `locals` by
+/// channel replacement (pos/quat/rot), resolving tracks to rig
+/// bones through the baked binding remaps.  Clip 0xffffffff = skip.
+fn apply_clip_layer(art: [u8], rig: u32, clip: u32, phase: f32, mut locals: [[f32; 12]]) {
+    if clip == 0xffffffffu32 { return }
+    let ntr = gh.charart.clip_track_count_in(art, clip)
+    let tstart = gh.charart.clip_track_start_in(art, clip)
+    let ti = 0u32
+    while ti < ntr {
+        let bone = gh.charart.binding_bone_in(art, rig, clip, ti)
+        if bone >= 0i32 {
+            let track = tstart + ti
+            let ty = gh.charart.track_type_in(art, track)
+            let (a, b, c, d) = gh.charart.track_sample_in(art, track, phase)
+            let m = locals[bone.to_u64()]
+            if ty == gh.charart.TRACK_POS {
+                m[9u64] = a
+                m[10u64] = b
+                m[11u64] = c
+            } else if ty == gh.charart.TRACK_QUAT {
+                let r = gh.charart.quat_to_mat12(a, b, c, d)
+                let k = 0u64
+                while k < 9u64 {
+                    m[k] = r[k]
+                    k += 1u64
+                }
+            } else if ty >= gh.charart.TRACK_ROTX && ty <= gh.charart.TRACK_ROTZ {
+                let r = gh.charart.axis_rot_mat12(ty - gh.charart.TRACK_ROTX, a)
+                let k = 0u64
+                while k < 9u64 {
+                    m[k] = r[k]
+                    k += 1u64
+                }
+            }
+            locals[bone.to_u64()] = m
+        }
+        ti += 1u32
+    }
+}
+
+/// World matrices from rig-local poses (parents first).
+fn rig_worlds(art: [u8], rig: u32, locals: [[f32; 12]]) -> Vec<[f32; 12]> {
+    let n = gh.charart.rig_bone_count_in(art, rig)
+    let worlds = Vec.filled<[f32; 12]>(n.to_u64(), gh.charart.mat12_identity())
+    let i = 0u32
+    while i < n {
+        let parent = gh.charart.bone_parent_in(art, rig, i)
+        if parent >= 0i32 && parent.to_u32() < i {
+            worlds[i.to_u64()] = gh.charart.mat12_mul(worlds[parent.to_u64()], locals[i.to_u64()])
+        } else {
+            worlds[i.to_u64()] = locals[i.to_u64()]
+        }
+        i += 1u32
+    }
+    worlds
+}
+
+/// `v` turned by `ang` around the unit axis `ax` (Rodrigues).
+fn turn(v: gh.r3d.Vec3, ax: gh.r3d.Vec3, ang: f32) -> gh.r3d.Vec3 {
+    let c = std.f32.cos(ang)
+    let k = gh.r3d.vec3_dot(ax, v) * (1.0 - c)
+    gh.r3d.vec3_add(gh.r3d.vec3_add(gh.r3d.vec3_scale(v, c), gh.r3d.vec3_scale(gh.r3d.vec3_cross(ax, v), std.f32.sin(ang))), gh.r3d.vec3_scale(ax, k))
+}
+
+fn is_under(art: [u8], rig: u32, bone: u32, root: u32) -> bool {
+    let b = bone.to_i32()
+    while b > root.to_i32() { b = gh.charart.bone_parent_in(art, rig, b.to_u32()) }
+    b == root.to_i32()
+}
+
+/// Turn the bones from `root` down around `pivot`.
+fn turn_limb(art: [u8], rig: u32, mut worlds: [[f32; 12]], root: u32, pivot: gh.r3d.Vec3, ax: gh.r3d.Vec3, ang: f32) {
+    for i in root..worlds.len().to_u32() {
+        if !is_under(art, rig, i, root) { continue }
+        let m = worlds[i.to_u64()]
+        for c in 0..4u64 {
+            let v = gh.r3d.vec3(m[c * 3u64], m[c * 3u64 + 1u64], m[c * 3u64 + 2u64])
+            let t = if c == 3u64 { gh.r3d.vec3_add(pivot, turn(gh.r3d.vec3_sub(v, pivot), ax, ang)) } else { turn(v, ax, ang) }
+            m[c * 3u64] = t.x
+            m[c * 3u64 + 1u64] = t.y
+            m[c * 3u64 + 2u64] = t.z
+        }
+        worlds[i.to_u64()] = m
+    }
+}
+
+fn world_pos(worlds: [[f32; 12]], bone: u32) -> gh.r3d.Vec3 {
+    let m = worlds[bone.to_u64()]
+    gh.r3d.vec3(m[9], m[10], m[11])
+}
+
+/// Move bone `root` and everything below it by `d`.
+pub fn shift_bones(art: [u8], rig: u32, mut worlds: [[f32; 12]], root: u32, d: gh.r3d.Vec3) {
+    for i in root..worlds.len().to_u32() {
+        if !is_under(art, rig, i, root) { continue }
+        worlds[i.to_u64()][9] += d.x
+        worlds[i.to_u64()][10] += d.y
+        worlds[i.to_u64()][11] += d.z
+    }
+}
+
+/// Put bone `bone` at world matrix `goal`, with everything below it.
+pub fn carry(art: [u8], rig: u32, mut worlds: [[f32; 12]], bone: u32, goal: [f32; 12]) {
+    let old = worlds[bone.to_u64()]
+    let inv: [f32; 12] = [0.0f32; 12]
+    for r in 0..3u64 {
+        for c in 0..3u64 { inv[c * 3u64 + r] = old[r * 3u64 + c] }
+        inv[9u64 + r] = -(old[r * 3u64] * old[9] + old[r * 3u64 + 1u64] * old[10] + old[r * 3u64 + 2u64] * old[11])
+    }
+    let step = gh.charart.mat12_mul(goal, inv)
+    for i in bone..worlds.len().to_u32() {
+        if is_under(art, rig, i, bone) { worlds[i.to_u64()] = gh.charart.mat12_mul(step, worlds[i.to_u64()]) }
+    }
+}
+
+/// Orientation of `m` turned by `ang` around its own `axis`, placed where
+/// `at` is.
+fn turned(m: [f32; 12], axis: u32, ang: f32, at: [f32; 12]) -> [f32; 12] {
+    let out = gh.charart.mat12_mul(m, gh.charart.axis_rot_mat12(axis, ang))
+    for k in 9..12u64 { out[k] = at[k] }
+    out
+}
+
+/// Turn bone `bone` around its own z axis (the jaw's hinge).
+pub fn hinge(art: [u8], rig: u32, mut worlds: [[f32; 12]], bone: u32, ang: f32) {
+    let w = worlds[bone.to_u64()]
+    carry(art, rig, mut worlds, bone, turned(w, 2u32, ang, w))
+}
+
+/// CharIKHand (FUN_0017a050): the elbow bends around its z axis only, then
+/// the upper arm swings the hand onto bone `target`, whose place and
+/// orientation the hand takes over.
+pub fn reach_hand(art: [u8], rig: u32, mut worlds: [[f32; 12]], upper: u32, fore: u32, hand: u32, target: u32) {
+    let u = world_pos(worlds, upper)
+    let a = gh.r3d.vec3_len(gh.r3d.vec3_sub(world_pos(worlds, fore), u))
+    let b = gh.r3d.vec3_len(gh.r3d.vec3_sub(world_pos(worlds, hand), world_pos(worlds, fore)))
+    let d = gh.r3d.vec3_sub(world_pos(worlds, target), u)
+    if a < 0.01 || b < 0.01 { return }
+    let c = std.f32.clamp((gh.r3d.vec3_dot(d, d) - a * a - b * b) / (2.0 * a * b), -0.985, 0.985)
+    carry(art, rig, mut worlds, fore, turned(worlds[upper.to_u64()], 2u32, -std.f32.acos(c), worlds[fore.to_u64()]))
+    let from = gh.r3d.vec3_normalized(gh.r3d.vec3_sub(world_pos(worlds, hand), u))
+    let to = gh.r3d.vec3_normalized(d)
+    let swing = gh.r3d.vec3_cross(from, to)
+    if gh.r3d.vec3_len(swing) > 0.0001 {
+        turn_limb(art, rig, mut worlds, upper, u, gh.r3d.vec3_normalized(swing), std.f32.acos(std.f32.clamp(gh.r3d.vec3_dot(from, to), -1.0, 1.0)))
+    }
+    carry(art, rig, mut worlds, hand, worlds[target.to_u64()])
+}
+
+/// How far `child` is rolled around its x axis relative to `parent`, after
+/// undoing the shortest turn that lines the two x axes up.
+fn roll_of(parent: [f32; 12], child: [f32; 12]) -> f32 {
+    let x: [f32; 3] = [0.0f32; 3]
+    let y: [f32; 3] = [0.0f32; 3]
+    for i in 0..3u64 {
+        for k in 0..3u64 {
+            x[i] += parent[i * 3u64 + k] * child[k]
+            y[i] += parent[i * 3u64 + k] * child[3u64 + k]
+        }
+    }
+    let k = y[0] / std.f32.max(1.0 + x[0], 0.001)
+    std.f32.atan2(y[2] - k * x[2], y[1] - k * x[1])
+}
+
+fn wrap_angle(a: f32) -> f32 {
+    let turn = 2.0 * std.f32.PI
+    a - turn * std.f32.floor(a / turn + 0.5)
+}
+
+const TWIST_BONES: [str; 14] = [
+    "bone_L-clavicle.mesh"
+    "bone_L-upperArm.mesh"
+    "bone_L-upperTwist1.mesh"
+    "bone_L-upperTwist2.mesh"
+    "bone_L-foreArm.mesh"
+    "bone_L-foreTwist1.mesh"
+    "bone_L-foreTwist2.mesh"
+    "bone_R-clavicle.mesh"
+    "bone_R-upperArm.mesh"
+    "bone_R-upperTwist1.mesh"
+    "bone_R-upperTwist2.mesh"
+    "bone_R-foreArm.mesh"
+    "bone_R-foreTwist1.mesh"
+    "bone_R-foreTwist2.mesh"
+]
+
+/// Spread the roll of the shoulders and wrists over the arm, so the skin
+/// does not wring: CharUpperTwist and CharForeTwist
+/// (FUN_00175648, guitarists only: the hand sits 90 degrees off).
+pub fn twist_arms(art: [u8], rig: u32, mut worlds: [[f32; 12]]) {
+    for side in 0..2u64 {
+        let b: [i32; 7] = [-1i32; 7]
+        for i in 0..7u64 { b[i] = gh.charart.find_bone_in(art, rig, TWIST_BONES[side * 7u64 + i]) }
+        if b[0] >= 0i32 && b[1] >= 0i32 && b[3] >= 0i32 {
+            let arm = worlds[b[1].to_u64()]
+            let roll = roll_of(worlds[b[0].to_u64()], arm)
+            let chained = b[2] >= 0i32 && gh.charart.bone_parent_in(art, rig, b[3].to_u32()) == b[2]
+            if b[2] >= 0i32 { set_turn(art, rig, mut worlds, b[2], arm, if chained { roll * -0.666 } else { -roll }) }
+            set_turn(art, rig, mut worlds, b[3], arm, if chained { roll * -0.333 } else { roll * -0.5 })
+        }
+        let hand = gh.charart.find_bone_in(art, rig, if side == 0u64 { "bone_L-hand.mesh" } else { "bone_R-hand.mesh" })
+        if hand >= 0i32 && b[4] >= 0i32 && b[5] >= 0i32 && b[6] >= 0i32 {
+            let arm = worlds[b[4].to_u64()]
+            let quarter = if side == 0u64 { std.f32.PI * 0.5 } else { std.f32.PI * -0.5 }
+            let third = wrap_angle(roll_of(arm, worlds[hand.to_u64()]) + quarter) / 3.0
+            set_turn(art, rig, mut worlds, b[5], arm, third)
+            set_turn(art, rig, mut worlds, b[6], arm, third * 2.0)
+        }
+    }
+}
+
+fn set_turn(art: [u8], rig: u32, mut worlds: [[f32; 12]], bone: i32, like: [f32; 12], roll: f32) {
+    carry(art, rig, mut worlds, bone.to_u32(), turned(like, 0u32, roll, worlds[bone.to_u64()]))
+}
+
+/// Clip phase (ping-pong) for `clip` at game time `anim_ms` with
+/// per-instance `offset_ms` scatter; `bps` 0 = authored tempo.
+pub fn clip_phase(art: [u8], clip: u32, anim_ms: u32, bps: f32, offset_ms: u32) -> f32 {
+    let dur = gh.charart.clip_duration_ms_in(art, clip, bps)
+    gh.charart.pingpong_phase(anim_ms, dur, offset_ms)
+}
+
+/// Skin rig `rig` with bone `worlds` + `placement` and draw its
+/// meshes into fb/zb with `view_proj` (r3d).  Meshes whose hand
+/// variant is neither HAND_NONE nor `hand_variant` are skipped.
+/// Returns triangles drawn.
+pub fn draw_skinned_rig_in(mut fb: [u32], mut zb: [f32], vp: gh.r3d.Viewport, view_proj: gh.r3d.Mat4, art: [u8], rig: u32, worlds: [[f32; 12]], placement: [f32; 12], hand_variant: u32, env: gh.lighting.Env) -> u32 {
+    let mesh_start = gh.charart.rig_mesh_start_in(art, rig)
+    let mesh_count = gh.charart.rig_mesh_count_in(art, rig)
+    // Total rig verts (meshes are contiguous in bake order).
+    let total_verts = 0u32
+    let mi0 = 0u32
+    while mi0 < mesh_count {
+        total_verts += gh.charart.mesh_vert_count_in(art, mesh_start + mi0)
+        mi0 += 1u32
+    }
+    if total_verts == 0u32 { return 0u32 }
+    let verts = Vec.filled<gh.r3d.Vertex>(total_verts.to_u64(), gh.r3d.vertex(gh.r3d.vec3(0.0, 0.0, 0.0), 0.0, 0.0, 0xffffffffu32))
+    let drawn = 0u32
+    let local_off = 0u32
+    let mi = 0u32
+    while mi < mesh_count {
+        let mesh = mesh_start + mi
+        let variant = gh.charart.mesh_variant_in(art, mesh)
+        let vcount = gh.charart.mesh_vert_count_in(art, mesh)
+        let vstart = gh.charart.mesh_vert_start_in(art, mesh)
+        if variant == gh.charart.HAND_NONE || variant == hand_variant {
+            // Skin matrices per palette slot (placement applied last).
+            let skins: [[f32; 12]; 4] = [[0.0f32; 12]; 4]
+            let have: [bool; 4] = [false; 4]
+            let slot = 0u32
+            while slot < 4u32 {
+                let pal = gh.charart.mesh_palette_in(art, mesh, slot)
+                if pal >= 0i32 && pal.to_u32() < worlds.len().to_u32() {
+                    let off = gh.charart.mesh_offset_cols_in(art, mesh, slot)
+                    skins[slot.to_u64()] = gh.charart.mat12_mul(placement, gh.charart.mat12_mul(worlds[pal.to_u64()], off))
+                    have[slot.to_u64()] = true
+                }
+                slot += 1u32
+            }
+            // Skin this mesh's vertices (rig-local slot local_off..).
+            let vi = 0u32
+            while vi < vcount {
+                let gv = vstart + vi
+                let vert = gh.charart.vert_in(art, gv)
+                let (vx, vy, vz) = (vert.x, vert.y, vert.z)
+                let (nx0, ny0, nz0) = (vert.nx, vert.ny, vert.nz)
+                let (px, py, pz) = (0.0f32, 0.0f32, 0.0f32)
+                let (dnx, dny, dnz) = (0.0f32, 0.0f32, 0.0f32)
+                let wsum = 0.0f32
+                let s2 = 0u32
+                while s2 < 4u32 {
+                    let w = vert.w[s2.to_u64()]
+                    if w > 0.0 && have[s2.to_u64()] {
+                        let sk = skins[s2.to_u64()]
+                        let (ax, ay, az) = gh.charart.mat12_point(sk, vx, vy, vz)
+                        let (bx, by, bz) = gh.charart.mat12_dir(sk, nx0, ny0, nz0)
+                        px += w * ax
+                        py += w * ay
+                        pz += w * az
+                        dnx += w * bx
+                        dny += w * by
+                        dnz += w * bz
+                        wsum += w
+                    }
+                    s2 += 1u32
+                }
+                if wsum <= 0.0 {
+                    // No bone (keyboard, drum seat): already in rig space.
+                    let (ax, ay, az) = gh.charart.mat12_point(placement, vx, vy, vz)
+                    let (bx, by, bz) = gh.charart.mat12_dir(placement, nx0, ny0, nz0)
+                    px = ax
+                    py = ay
+                    pz = az
+                    dnx = bx
+                    dny = by
+                    dnz = bz
+                }
+                let rp = gh.scene_render.milo_pos(px, py, pz)
+                let rn = gh.scene_render.milo_dir(dnx, dny, dnz)
+                verts[(local_off + vi).to_u64()] = gh.r3d.Vertex {
+                    pos: rp, normal: rn, u: vert.u, v: vert.v,
+                    color: gh.lighting.shade(0xffffffffu32, gh.lighting.at(env, rp, gh.r3d.vec3_normalized(rn))),
+                }
+                vi += 1u32
+            }
+            // Draw this mesh's triangles.
+            let tex_id = gh.charart.mesh_tex_id_in(art, mesh)
+            let tex = gh.r3d.tex_none()
+            if tex_id >= 0i32 {
+                gh.charart.tex_into(mut tex, art, tex_id)
+            }
+            let mat = gh.r3d.material_textured(0u32)
+            mat.tex_wrap = gh.r3d.WRAP_REPEAT
+            mat.tex_filter = gh.r3d.FILTER_BILINEAR // close-ups magnify the skins
+            // No backface culling for skinned characters: thin
+            // shells/props (crowd hair, the bassist's guitar, mic
+            // stand) carry strip winding that culls their front
+            // faces under the venue camera, leaving bald heads
+            // and a guitar-less bassist.  Characters cover a
+            // small screen area; skinning dominates their cost.
+            mat.cull_back = false
+            if !gh.r3d.tex_is_valid(tex) {
+                mat.has_texture = false
+            }
+            if (gh.charart.mesh_flags_in(art, mesh) & gh.charart.MESH_FLAG_HAS_ALPHA) != 0u32 {
+                mat.blend = gh.r3d.BLEND_MASKED
+                mat.alpha_test = 128u32
+                mat.cull_back = false
+            }
+            let istart = gh.charart.mesh_index_start_in(art, mesh)
+            let icount = gh.charart.mesh_index_count_in(art, mesh)
+            let ii = 0u32
+            while ii + 2u32 < icount {
+                let (ia, ib, ic2) = gh.charart.tri_in(art, istart + ii)
+                if ia < vcount && ib < vcount && ic2 < vcount {
+                    drawn += gh.r3d.draw_tri_in(mut fb, mut zb, vp, view_proj, verts[(local_off + ia).to_u64()], verts[(local_off + ib).to_u64()], verts[(local_off + ic2).to_u64()], mat, tex)
+                }
+                ii += 3u32
+            }
+        }
+        local_off += vcount
+        mi += 1u32
+    }
+    drawn
+}
+
+/// Pose one rig instance (bind locals -> clip layers in order ->
+/// worlds) and draw it at `placement`.  Layers are (clip, phase)
+/// triples; clip 0xffffffff skips a layer.
+pub fn draw_rig_instance(mut fb: [u32], mut zb: [f32], vp: gh.r3d.Viewport, view_proj: gh.r3d.Mat4, art: [u8], rig: u32, clip_a: u32, phase_a: f32, clip_b: u32, phase_b: f32, clip_c: u32, phase_c: f32, placement: [f32; 12], hand_variant: u32, env: gh.lighting.Env) -> u32 {
+    let worlds = pose_rig(art, rig, clip_a, phase_a, clip_b, phase_b, clip_c, phase_c)
+    draw_skinned_rig_in(mut fb, mut zb, vp, view_proj, art, rig, worlds, placement, hand_variant, env)
+}
+
+/// `pose_rig` for a guitarist holding the guitar in pack `guitar`: its neck
+/// and hand spots replace the rig's own, as when the original merges the
+/// guitar's file into the character. `guitar` may be empty.
+pub fn pose_guitarist(art: [u8], guitar: [u8], rig: u32, clip_a: u32, phase_a: f32, clip_b: u32, phase_b: f32, clip_c: u32, phase_c: f32) -> Vec<[f32; 12]> {
+    let locals = rig_bind_locals(art, rig)
+    if gh.charart.header_valid_in(guitar) {
+        // Bone 0 is where the guitar hangs, which is the character's choice.
+        for i in 1..gh.charart.rig_bone_count_in(guitar, 0u32) {
+            for b in 0..locals.len().to_u32() {
+                if gh.charart.same_bone_in(art, rig, b, guitar, 0u32, i) { locals[b.to_u64()] = gh.charart.bone_local_cols_in(guitar, 0u32, i) }
+            }
+        }
+    }
+    apply_clip_layer(art, rig, clip_a, phase_a, mut locals)
+    apply_clip_layer(art, rig, clip_b, phase_b, mut locals)
+    apply_clip_layer(art, rig, clip_c, phase_c, mut locals)
+    rig_worlds(art, rig, locals)
+}
+
+/// Draw the guitar in pack `guitar` where rig `rig` holds it.
+pub fn draw_guitar(mut fb: [u32], mut zb: [f32], vp: gh.r3d.Viewport, view_proj: gh.r3d.Mat4, art: [u8], rig: u32, worlds: [[f32; 12]], guitar: [u8], placement: [f32; 12], env: gh.lighting.Env) -> u32 {
+    let b = gh.charart.find_bone_in(art, rig, "bone_pos_guitar.mesh")
+    if b < 0i32 || !gh.charart.header_valid_in(guitar) { return 0u32 }
+    let held: [[f32; 12]; 1] = [worlds[b.to_u64()]]
+    draw_skinned_rig_in(mut fb, mut zb, vp, view_proj, guitar, 0u32, held, placement, gh.charart.HAND_NONE, env)
+}
+
+/// Rig-space bone matrices for up to three clip layers (NO clip =
+/// 0xffffffff).
+pub fn pose_rig(art: [u8], rig: u32, clip_a: u32, phase_a: f32, clip_b: u32, phase_b: f32, clip_c: u32, phase_c: f32) -> Vec<[f32; 12]> {
+    let locals = rig_bind_locals(art, rig)
+    apply_clip_layer(art, rig, clip_a, phase_a, mut locals)
+    apply_clip_layer(art, rig, clip_b, phase_b, mut locals)
+    apply_clip_layer(art, rig, clip_c, phase_c, mut locals)
+    rig_worlds(art, rig, locals)
+}
+
+/// The 2D band over a 2D stage: status renders, drummer at the back and the
+/// singer in front. Draws nothing without the status art.
+pub fn draw_performers(mut g: gh.Game, live: bool, accent: u32) {
+    gh.draw.fill_circle_a(mut g, 480, 132, 92, gh.draw.mix_rgb(accent, gh.draw.rgb(60u32, 30u32, 40u32), 90), 26u32)
+    gh.draw.fill_circle_a(mut g, 480, 130, 44, gh.draw.rgb(255u32, 190u32, 110u32), 22u32)
+    let excited = live && (g.combo >= 15u32 || g.sp_timer > 0u32)
+    let pulse = ((g.anim_ms / 30u32) % 40u32).to_i32()
+    let song = if live { g.cur_song.to_u32() } else { g.sel_song.to_u32() }
+    let guitarist_sprite = if song < 64u32 {
+        art_meta.SONG_STATUS[song.to_u64()].to_u32()
+    } else {
+        SPRITE_DEFAULT
+    }
+    draw_role(mut g, ROLE_DRUMMER, guitarist_sprite, live, excited, pulse)
+    draw_role(mut g, ROLE_GUITARIST, guitarist_sprite, live, excited, pulse)
+    draw_role(mut g, ROLE_BASSIST, guitarist_sprite, live, excited, pulse)
+    draw_role(mut g, ROLE_SINGER, guitarist_sprite, live, excited, pulse)
+}
+
+/// Animated full-body character preview for the career hub info
+/// panel: the posed 3D guitarist (offscreen-rendered into the
+/// rect) when its outfit rig is baked, else its status render
+/// with a gentle menu bob and guitar prop.  Falls back to the
+/// plain status sprite (draw_status no-ops without status art).
+pub fn draw_hub_preview(mut g: gh.Game, sprite: u32, x: i32, y: i32, w: i32, h: i32) {
+    if w <= 0i32 || h <= 0i32 { return }
+    if g.char_art_loaded == 1u8 && gh.charart.header_valid(g) {
+        let rig = gh.charart.find_rig_in(g.char_art, gh.charart.ROLE_GUITARIST, sprite.to_i32())
+        if rig >= 0i32 && draw_hub_rig_3d(mut g, rig.to_u32(), x, y, w, h) {
+            return
+        }
+    }
+    let pulse = ((g.anim_ms / 30u32) % 40u32).to_i32()
+    let (dx, dy) = offset_for(ROLE_GUITARIST, false, false, pulse)
+    gh.draw.draw_status(mut g, sprite, x + dx, y + dy, w, h, 255u32)
+    draw_guitar_prop(mut g, ROLE_GUITARIST, x + dx, y + dy, w, h, guitar_dip(false, pulse))
+}
+
+/// Even light from the front for the menu preview.
+fn hub_env() -> gh.lighting.Env {
+    let e = gh.lighting.unlit()
+    e.ambient = gh.r3d.vec3(0.7, 0.7, 0.7)
+    e.count = 1u64
+    e.color[0] = gh.r3d.vec3(0.4, 0.4, 0.4)
+    e.at[0] = gh.r3d.vec3_normalized(gh.r3d.vec3(-0.4, 0.5, 0.8))
+    e
+}
+
+/// Render guitarist rig `rig` into the (x,y,w,h) panel rect via a
+/// small offscreen buffer (sentinel-clear blit).  True when drawn.
+fn draw_hub_rig_3d(mut g: gh.Game, rig: u32, x: i32, y: i32, w: i32, h: i32) -> bool {
+    let height = gh.charart.rig_height_in(g.char_art, rig)
+    if height <= 0.0 { return false }
+    let sentinel = 0xffff00ffu32
+    let fb = Vec.filled<u32>((w * h).to_u64(), sentinel)
+    let zb = Vec.filled<f32>((w * h).to_u64(), 2.0f32)
+    let vp = gh.r3d.viewport_for(w, h, 0.1, 2000.0)
+    let fov = 0.75f32
+    let dist = height / (2.0 * (std.f32.sin(fov * 0.5) / std.f32.cos(fov * 0.5)) * 0.94)
+    let cy = height * 0.52
+    let eye = gh.scene_render.milo_pos(0.0, -dist, cy)
+    let target = gh.scene_render.milo_pos(0.0, 0.0, cy)
+    let cam = gh.r3d.camera_new(eye, target, gh.r3d.vec3_y(), fov, 0.1, 2000.0)
+    let view_proj = gh.r3d.camera_view_proj_vp(cam, vp)
+    let pulse = ((g.anim_ms / 30u32) % 40u32).to_i32()
+    let (_dx, dy) = offset_for(ROLE_GUITARIST, false, false, pulse)
+    let place = placement_mat12(0.0, 0.0, (-dy).to_f32() * 0.3, std.f32.PI, 1.0)
+    let p_base = clip_phase(g.char_art, char_art_meta.CLIP_GTR_BASE, g.anim_ms, 0.0, 0u32)
+    let p_strum = clip_phase(g.char_art, char_art_meta.CLIP_GTR_STRUM, g.anim_ms, 0.0, 0u32)
+    let worlds = pose_guitarist(g.char_art, g.guitar_art, rig, char_art_meta.CLIP_GTR_BASE, p_base, char_art_meta.CLIP_GTR_STRUM, p_strum, char_art_meta.CLIP_GTR_FRET, 0.0)
+    gh.stage_world.hold_guitar(g.char_art, rig, mut worlds, 5.0, 3u32)
+    twist_arms(g.char_art, rig, mut worlds)
+    gh.hair.swing(g.char_art, rig, mut worlds, mut g.hair[0], rig + 1u32, g.anim_ms)
+    let env = hub_env()
+    let drawn = draw_skinned_rig_in(mut fb, mut zb, vp, view_proj, g.char_art, rig, worlds, place, gh.charart.HAND_NONE, env)
+    if g.guitar_id != 0u8 { let _ = draw_guitar(mut fb, mut zb, vp, view_proj, g.char_art, rig, worlds, g.guitar_art, place, env) }
+    if drawn == 0u32 { return false }
+    let row = 0i32
+    while row < h {
+        let col = 0i32
+        while col < w {
+            let px = fb[(row * w + col).to_u64()]
+            if px != sentinel {
+                let gx = x + col
+                let gy = y + row
+                if gx >= 0i32 && gx < 960i32 && gy >= 0i32 && gy < 540i32 {
+                    g.fb[(gy * 960 + gx).to_u64()] = px
+                }
+            }
+            col += 1i32
+        }
+        row += 1i32
+    }
+    true
+}
+
+test "char_stage 3d placement" {
+    // Yaw PI (band facing the audience): (1,2,3) -> (-1,-2,3)+T,
+    // yaw 0 (crowd facing the stage) is the identity rotation.
+    let p = placement_mat12(10.0, 20.0, 30.0, std.f32.PI, 1.0)
+    let (x1, y1, z1) = gh.charart.mat12_point(p, 1.0, 2.0, 3.0)
+    assert std.f32.abs(x1 - 9.0) < 0.001 && std.f32.abs(y1 - 18.0) < 0.001 && std.f32.abs(z1 - 33.0) < 0.001
+    let p0 = placement_mat12(10.0, 20.0, 30.0, 0.0, 2.0)
+    let (x0, y0, z0) = gh.charart.mat12_point(p0, 1.0, 2.0, 3.0)
+    assert std.f32.abs(x0 - 12.0) < 0.001 && std.f32.abs(y0 - 24.0) < 0.001 && std.f32.abs(z0 - 36.0) < 0.001
+}
+
+test "char_stage sprite selection dedups the guitarist outfit" {
+    assert SPRITE_COUNT == 19u32
+    assert font_meta.STATUS_IDS[SPRITE_SINGER.to_u64()] == "rock20"
+    assert font_meta.STATUS_IDS[SPRITE_BASSIST.to_u64()] == "glam20"
+    assert font_meta.STATUS_IDS[SPRITE_DRUMMER.to_u64()] == "metal20"
+    assert font_meta.STATUS_IDS[SPRITE_DEFAULT.to_u64()] == "punk10"
+    // Guitarist passes through, clamped to the default sprite.
+    assert sprite_for_role(ROLE_GUITARIST, 6u32) == 6u32
+    assert sprite_for_role(ROLE_GUITARIST, 99u32) == SPRITE_DEFAULT
+    // Fixed roles keep their sprites when there is no clash...
+    assert sprite_for_role(ROLE_SINGER, 6u32) == SPRITE_SINGER
+    assert sprite_for_role(ROLE_BASSIST, 6u32) == SPRITE_BASSIST
+    assert sprite_for_role(ROLE_DRUMMER, 6u32) == SPRITE_DRUMMER
+    // ...and shift by one (never onto the guitarist) on a clash,
+    // which is the rock2/glam1/metal2 song case for singer/bassist.
+    assert sprite_for_role(ROLE_SINGER, SPRITE_SINGER) == SPRITE_SINGER + 1u32
+    assert sprite_for_role(ROLE_BASSIST, SPRITE_BASSIST) == SPRITE_BASSIST + 1u32
+    assert sprite_for_role(ROLE_DRUMMER, SPRITE_DRUMMER) == SPRITE_DRUMMER + 1u32
+    // Unknown roles fall back to the default sprite.
+    assert sprite_for_role(99u32, 6u32) == SPRITE_DEFAULT
+    // No role ever duplicates the guitarist (all guitarist sprites).
+    let gs = 0u32
+    while gs < SPRITE_COUNT {
+        assert sprite_for_role(ROLE_SINGER, gs) != gs
+        assert sprite_for_role(ROLE_BASSIST, gs) != gs
+        assert sprite_for_role(ROLE_DRUMMER, gs) != gs
+        gs += 1u32
+    }
+}
+
+test "char_stage slot rects match the horizon band staging" {
+    let (gx, gy, gw, ghgt) = slot_rect(ROLE_GUITARIST)
+    assert gx + gw / 2 == 372 && gy + ghgt == 124 && gw == 44 && ghgt == 88
+    let (sx, sy, sw, sh) = slot_rect(ROLE_SINGER)
+    assert sx + sw / 2 == 480 && sy + sh == 124 && sw == 46 && sh == 92
+    let (bx, by, bw, bh) = slot_rect(ROLE_BASSIST)
+    assert bx + bw / 2 == 594 && by + bh == 124 && bw == 44 && bh == 88
+    let (dx0, dy0, dw0, dh0) = slot_rect(ROLE_DRUMMER)
+    assert dx0 + dw0 / 2 == 480 && dy0 + dh0 == 100 && dy0 <= sy
+    // All slots inside the 960x540 frame and above the horizon band
+    // the highway owns (feet at or above y=124).
+    let roles: [u32; 4] = [ROLE_GUITARIST, ROLE_SINGER, ROLE_BASSIST, ROLE_DRUMMER]
+    let ri = 0u64
+    while ri < 4u64 {
+        let (x, y, w, h) = slot_rect(roles[ri])
+        assert x >= 0 && y >= 0 && x + w <= 960 && y + h <= 124
+        assert w > 0 && h == w * 2 && h >= 60
+        ri += 1u64
+    }
+    // Sprite alpha: rear drummer faded, front row full live.
+    assert sprite_alpha(ROLE_DRUMMER, true) == 205u32
+    assert sprite_alpha(ROLE_DRUMMER, false) == 170u32
+    assert sprite_alpha(ROLE_GUITARIST, true) == 255u32
+    assert sprite_alpha(ROLE_SINGER, false) == 235u32
+}
+
+test "char_stage beat offsets are bounded and role shaped" {
+    // Every role/live/excited/pulse combo stays in a small box so
+    // performers never leave their slot or cover the highway.
+    let roles: [u32; 4] = [ROLE_GUITARIST, ROLE_SINGER, ROLE_BASSIST, ROLE_DRUMMER]
+    let ri = 0u64
+    while ri < 4u64 {
+        let live_i = 0u32
+        while live_i < 2u32 {
+            let exc_i = 0u32
+            while exc_i < 2u32 {
+                let p = 0i32
+                while p < 40i32 {
+                    let (dx, dy) = offset_for(roles[ri], live_i == 1u32, exc_i == 1u32, p)
+                    assert dx >= -3 && dx <= 3
+                    assert dy <= 0 && dy >= -13
+                    p += 1
+                }
+                exc_i += 1u32
+            }
+            live_i += 1u32
+        }
+        ri += 1u64
+    }
+    // Shape spot-checks at the beat peak (pulse 39).
+    let (_gx, gdy) = offset_for(ROLE_GUITARIST, true, false, 39)
+    assert gdy == -(39 / 5)
+    let (_bx, bdy) = offset_for(ROLE_BASSIST, true, false, 39)
+    assert bdy == -(39 / 3) && bdy < gdy
+    let (sdx, _sdy) = offset_for(ROLE_SINGER, true, false, 39)
+    assert sdx == 39 / 6 - 3
+    let (_dx2, ddy) = offset_for(ROLE_DRUMMER, true, false, 39)
+    assert ddy == -(((39 * 2) % 40) / 6)
+    // Excited widens the guitarist bounce only.
+    let (_ex, edy) = offset_for(ROLE_GUITARIST, true, true, 39)
+    assert edy == -(39 / 5) - (39 / 20)
+    // Menu motion is gentler than live motion for the same pulse.
+    let (_mx, mdy) = offset_for(ROLE_BASSIST, false, false, 39)
+    assert mdy == -(39 / 10)
+}
+
+test "char_stage instrument props stay inside the performer slots" {
+    let (gx, gy, gw, ggh) = slot_rect(ROLE_GUITARIST)
+    let dip = guitar_dip(true, 7)
+    assert dip == 3
+    assert guitar_dip(false, 7) == 2
+    assert guitar_dip(true, 0) == 0
+    let (bcx, bcy, brx, bry) = guitar_body(ROLE_GUITARIST, gx, gy, gw, ggh, dip)
+    assert bcx == gx + gw / 2 + 3 && brx == 12 && bry == 6
+    assert bcy >= gy + ggh * 2 / 3 && bcy <= gy + ggh * 2 / 3 + 3
+    let (tx, ty) = guitar_tip(ROLE_GUITARIST, gx, gy, gw, ggh, dip)
+    assert tx == gx + gw + 10 && ty == gy + ggh * 2 / 5 + dip
+    // Bassist mirrors: body left of centre, tip out to the left.
+    let (bx, by, bw, bh) = slot_rect(ROLE_BASSIST)
+    let (bbx, _bby, _brx, _bry) = guitar_body(ROLE_BASSIST, bx, by, bw, bh, 0)
+    assert bbx == bx + bw / 2 - 3
+    let (btx, _bty) = guitar_tip(ROLE_BASSIST, bx, by, bw, bh, 0)
+    assert btx == bx - 10
+    // Mic sits inside the singer slot, a quarter down.
+    let (sx, sy, sw, sh) = slot_rect(ROLE_SINGER)
+    let (mx, my) = mic_pos(sx, sy, sw, sh)
+    assert mx == sx + sw - 5 && my == sy + sh / 4
+    assert mx >= sx && mx < sx + sw
+}
+
+test "char_stage reach_hand lands on the target and keeps bone lengths" {
+    // One rig, four bones: upper -> fore -> hand, and a free target.
+    let art = Vec.filled<u8>(char_art_meta.BONE_OFF + 4u64 * char_art_meta.BONE_STRIDE, 0u8)
+    gh.charart.write_header(mut art)
+    art[char_art_meta.RIG_OFF + 12u64] = 4u8
+    let parents: [u8; 4] = [255u8, 0u8, 1u8, 255u8]
+    for i in 0..4u64 {
+        for k in 0..4u64 {
+            art[char_art_meta.BONE_OFF + i * char_art_meta.BONE_STRIDE + k] = if parents[i] == 255u8 { 255u8 } else if k == 0u64 { parents[i] } else { 0u8 }
+        }
+    }
+    let at: [f32; 12] = [0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 19.0, 0.0, 0.0, 4.0, 9.0, 7.0]
+    let worlds = Vec.filled<[f32; 12]>(4u64, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+    for i in 0..4u64 {
+        for k in 0..3u64 { worlds[i][9u64 + k] = at[i * 3u64 + k] }
+    }
+    let fore = gh.r3d.vec3_len(gh.r3d.vec3_sub(world_pos(worlds, 2u32), world_pos(worlds, 1u32)))
+    reach_hand(art, 0u32, mut worlds, 0u32, 1u32, 2u32, 3u32)
+    assert gh.r3d.vec3_len(gh.r3d.vec3_sub(world_pos(worlds, 2u32), world_pos(worlds, 3u32))) < 0.05
+    assert std.f32.abs(gh.r3d.vec3_len(world_pos(worlds, 1u32)) - 10.0) < 0.01
+    assert std.f32.abs(gh.r3d.vec3_len(gh.r3d.vec3_sub(world_pos(worlds, 2u32), world_pos(worlds, 1u32))) - fore) < 0.01
+    assert std.f32.abs(worlds[2u64][0] - 1.0) < 0.001
+}
+
+test "arm roll is measured around the arm" {
+    let id = gh.charart.mat12_identity()
+    let m = gh.charart.mat12_mul(gh.charart.axis_rot_mat12(2u32, 0.7), gh.charart.axis_rot_mat12(0u32, 0.4))
+    assert std.f32.abs(roll_of(id, m) - 0.4) < 0.001
+    assert std.f32.abs(roll_of(m, gh.charart.mat12_mul(m, gh.charart.axis_rot_mat12(0u32, -1.2))) + 1.2) < 0.001
+    assert std.f32.abs(wrap_angle(3.5) - (3.5 - 2.0 * std.f32.PI)) < 0.001
+}

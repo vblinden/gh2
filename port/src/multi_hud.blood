@@ -1,0 +1,551 @@
+namespace gh.multi_hud
+
+// The two-player HUDs in their own 3D scenes. Versus modes (hud_vs.milo) give
+// each player the single-player score, streak and star meters on the outer
+// side, with the needle that shows who leads between them. Co-op
+// (hud_coop.milo) stacks one shared set of meters in the middle. Meshes that
+// single player does not have are in multi_hud_meta (tools/build_multi_hud.py).
+
+pub const AT_REST_MS: u32 = 1000000u32
+const NEVER: u32 = 0u32
+const WHITE: u32 = 0xffffffffu32
+const BLACK: u32 = 0xff000000u32
+
+const SCENE_LEAD: u32 = 0u32
+const SCENE_CROWD: u32 = 1u32
+const SCENE_STAR: u32 = 2u32
+const SCENE_STREAK: u32 = 3u32
+const SCENE_SCORE: u32 = 4u32
+
+const CAM_FOV: f32 = 0.602416
+const CAM_NEAR: f32 = 400.0
+const CAM_FAR: f32 = 1500.0
+
+/// Score difference at which the lead needle is hard over.
+const LEAD_MAX: i32 = 10000
+const FRAMES_PER_MS: f32 = 0.03
+/// Not a colour: keep the mesh's own.
+const KEEP: u32 = 0u32
+
+/// What changed for each player, worked out from the play state once a frame.
+/// Times are anim_ms stamps, 0 for never.
+@repr(C) @derive(Copy)
+pub struct State {
+    pub deploy_ms: [u32; 2] = [0u32; 2],
+    pub mult_ms: [u32; 2] = [0u32; 2],
+    pub message_ms: [u32; 2] = [0u32; 2],
+    pub broken_ms: [u32; 2] = [0u32; 2],
+    /// Last time the guitar was held up for star power.
+    pub tilt_ms: [u32; 2] = [0u32; 2],
+    pub mult: [u32; 2] = [0u32; 2],
+    pub combo: [u32; 2] = [0u32; 2],
+    pub starred: [bool; 2] = [false; 2],
+    pub ready: [bool; 2] = [false; 2],
+}
+
+/// The part of the play state one player's meters show.
+@derive(Copy)
+pub struct Meters {
+    pub score: u32 = 0u32,
+    pub combo: u32 = 0u32,
+    pub health: i32 = 0,
+    /// Star tube level, permille.
+    pub tube: u32 = 0u32,
+    pub star_power: bool = false,
+    pub ready: bool = false,
+    pub filling: bool = false,
+}
+
+/// Follow one player's meters; `now` is anim_ms.
+pub fn track(mut s: State, player: u64, m: Meters, now: u32) {
+    let mult = gh.orig.streak_multiplier(m.combo.to_i32()).to_u32()
+    if m.star_power && !s.starred[player] { s.deploy_ms[player] = now }
+    if mult > s.mult[player] && s.mult[player] > 0u32 { s.mult_ms[player] = now }
+    if m.ready && !s.ready[player] && !m.star_power { s.message_ms[player] = now }
+    s.starred[player] = m.star_power
+    s.mult[player] = mult
+    s.ready[player] = m.ready
+    s.combo[player] = m.combo
+}
+
+pub fn since(stamp: u32, now: u32) -> u32 {
+    if stamp == NEVER || now < stamp { AT_REST_MS } else { now - stamp }
+}
+
+/// Lit lamps of ten and their colour (0 off, 1 gold, 2 green, 3 purple):
+/// ten hits fill the row, the next one starts it again in the next colour.
+pub fn streak_lamps(combo: u32) -> (u32, u32) {
+    if combo == 0u32 { return (0u32, 0u32) }
+    let lit = if combo >= 30u32 || combo % 10u32 == 0u32 { 10u32 } else { combo % 10u32 }
+    let mult = gh.orig.streak_multiplier(combo.to_i32()).to_u32()
+    let tier = if lit == 10u32 { mult - 1u32 } else { mult }
+    (lit, std.num.min(tier, 3u32))
+}
+
+/// score_colors.mnm.
+pub fn streak_color(mult: u32, star_power: bool) -> u32 {
+    if star_power { return gh.draw.rgb(0u32, 191u32, 255u32) }
+    if mult <= 1u32 { return gh.draw.rgb(255u32, 255u32, 255u32) }
+    if mult == 2u32 { return gh.draw.rgb(255u32, 219u32, 0u32) }
+    if mult == 3u32 { return gh.draw.rgb(143u32, 255u32, 0u32) }
+    gh.draw.rgb(184u32, 128u32, 255u32)
+}
+
+// ---- cameras and placement ---------------------------------------------------
+
+/// Milo axes and position as an r3d matrix.
+fn placed(xa: gh.r3d.Vec3, ya: gh.r3d.Vec3, za: gh.r3d.Vec3, t: gh.r3d.Vec3) -> gh.r3d.Mat4 {
+    let x = gh.scene_render.milo_pos(xa.x, xa.y, xa.z)
+    let y = gh.scene_render.milo_pos(za.x, za.y, za.z)
+    let z = gh.scene_render.milo_pos(-ya.x, -ya.y, -ya.z)
+    let p = gh.scene_render.milo_pos(t.x, t.y, t.z)
+    gh.r3d.Mat4 { m: [
+        x.x, y.x, z.x, p.x,
+        x.y, y.y, z.y, p.y,
+        x.z, y.z, z.z, p.z,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+}
+
+/// A HUD camera in milo terms: position, forward and up. The scenes were laid
+/// out for 4:3, so on a wide screen the picture keeps its shape and moves by
+/// `shift` (-1 left edge, 0 middle, 1 right edge).
+fn hud_camera(eye: gh.r3d.Vec3, fwd: gh.r3d.Vec3, up: gh.r3d.Vec3, shift: f32, vp: gh.r3d.Viewport) -> gh.r3d.Mat4 {
+    let e = gh.scene_render.milo_pos(eye.x, eye.y, eye.z)
+    let f = gh.scene_render.milo_pos(fwd.x, fwd.y, fwd.z)
+    let view = gh.r3d.mat4_look_at(e, gh.r3d.vec3_add(e, f), gh.scene_render.milo_pos(up.x, up.y, up.z))
+    let proj = gh.r3d.mat4_perspective(CAM_FOV, 4.0 / 3.0, CAM_NEAR, CAM_FAR)
+    let part = 4.0 / 3.0 * vp.h.to_f32() / vp.w.to_f32()
+    let fit = gh.r3d.mat4_mul(gh.r3d.mat4_translate(shift * (1.0 - part), 0.0, 0.0), gh.r3d.mat4_scale(part, 1.0, 1.0))
+    gh.r3d.mat4_mul(fit, gh.r3d.mat4_mul(proj, view))
+}
+
+pub fn versus_view(shift: f32, vp: gh.r3d.Viewport) -> gh.r3d.Mat4 {
+    hud_camera(gh.r3d.vec3(0.0, -800.0, -12.0), gh.r3d.vec3(0.0, 1.0, 0.0), gh.r3d.vec3(0.0, 0.0, 1.0), shift, vp)
+}
+
+pub fn coop_view(vp: gh.r3d.Viewport) -> gh.r3d.Mat4 {
+    hud_camera(gh.r3d.vec3(34.401741, -981.301575, 88.764359), gh.r3d.vec3(0.024966, 0.998422, -0.049979), gh.r3d.vec3(0.001249, 0.049963, 0.998739), 0.0, vp)
+}
+
+/// score_shake.tnm, as a turn away from its resting pose.
+fn streak_shake(age_ms: u32) -> gh.r3d.Mat4 {
+    let keys: [f32; 25] = [0.0, 0.0, 0.341184, 0.939948, 0.0, 0.009397, -0.031724, 0.283824, 0.958173, 2.0, -0.012781, 0.030856, 0.382443, 0.9233, 4.0, -0.013465, 0.04144, 0.308693, 0.950058, 6.0, 0.0, 0.0, 0.341184, 0.939948, 8.0]
+    let f = age_ms.to_f32() * FRAMES_PER_MS
+    if f >= 8.0 { return gh.r3d.mat4_identity() }
+    let rest = gh.r3d.quat(0.0, 0.0, -0.341184, 0.939948)
+    gh.scene_render.hud_group_matrix(gh.r3d.quat_mul(rest, gh.scene_render.hud_rot_key(keys, 5u64, f)), 0.0, 0.0, 0.0, 1.0)
+}
+
+/// score1.grp / score2.grp of hud_vs.milo at frame 0..480 of the slide.
+pub fn versus_group(player: u32, slide_frame: f32) -> gh.r3d.Mat4 {
+    if player == 1u32 {
+        let xs: [f32; 12] = [520.0, 0.0, 396.0, 100.0, 230.0, 175.0, 260.0, 250.0, 230.0, 380.0, 200.0, 480.0]
+        let x = gh.scene_render.hud_x_key(xs, 6u64, slide_frame)
+        return placed(gh.r3d.vec3(0.496335, -0.060343, 0.0), gh.r3d.vec3(0.060343, 0.496335, 0.0), gh.r3d.vec3(0.0, 0.0, 0.5), gh.r3d.vec3(x, 0.0, 130.0))
+    }
+    let xs: [f32; 12] = [-520.0, 0.0, -396.818909, 100.0, -230.0, 175.0, -260.0, 250.0, -230.0, 380.0, -200.0, 480.0]
+    let x = gh.scene_render.hud_x_key(xs, 6u64, slide_frame)
+    placed(gh.r3d.vec3(0.5, 0.0, 0.0), gh.r3d.vec3(0.0, 0.5, 0.0), gh.r3d.vec3(0.0, 0.0, 0.5), gh.r3d.vec3(x, 0.0, 130.0))
+}
+
+/// BandLeadMeter1, dropping in from above.
+pub fn lead_group(slide_frame: f32) -> gh.r3d.Mat4 {
+    let zs: [f32; 12] = [300.0, 0.0, 300.0, 100.0, -124.0, 175.0, -94.0, 250.0, -115.0, 380.0, -104.793648, 480.0]
+    gh.scene_render.hud_group_matrix(gh.r3d.quat_identity(), -3.14, 0.0, gh.scene_render.hud_x_key(zs, 6u64, slide_frame), 0.6)
+}
+
+/// coop_meter.grp `frame` (0..19) into its entry; it shakes on star power.
+pub fn coop_group(frame: f32, shake_ms: u32) -> gh.r3d.Mat4 {
+    let zs: [f32; 12] = [500.0, 0.0, -7.0, 5.0, 12.0, 9.0, -6.0, 14.0, 0.0, 16.0, -5.0, 19.0]
+    let enter: [f32; 25] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 5.0, -0.00569, 0.043242, 0.130317, 0.990393, 6.6, -0.003799, -0.043448, -0.087011, 0.995125, 9.0, 0.0, 0.0, 0.0, 1.0, 12.0]
+    let shake: [f32; 25] = [0.0, 0.0, 0.0, 1.0, 0.0, -0.269898, 0.02638, 0.186214, 0.944162, 2.0, 0.037461, -0.048876, -0.132091, 0.98915, 4.0, -0.130368, 0.043241, -0.005692, 0.990386, 6.0, 0.0, 0.0, 0.0, 1.0, 8.0]
+    let f = shake_ms.to_f32() * FRAMES_PER_MS
+    let rot = if f < 8.0 { gh.scene_render.hud_rot_key(shake, 5u64, f) } else { gh.scene_render.hud_rot_key(enter, 5u64, frame) }
+    gh.scene_render.hud_group_matrix(rot, 55.0, 0.0, gh.scene_render.hud_x_key(zs, 6u64, frame), 1.15)
+}
+
+/// score_meter.view, the co-op score above the meters.
+pub fn coop_score_group(frame: f32) -> gh.r3d.Mat4 {
+    let zs: [f32; 12] = [500.0, 0.0, 180.0, 5.0, 195.0, 9.0, 182.0, 14.0, 175.0, 16.0, 185.0, 19.0]
+    let turn: [f32; 35] = [0.0, 0.0, 0.325456, 0.945478, 0.0, 0.0, 0.0, 0.3255, 0.945462, 5.0, 0.0, 0.0, 0.382683, 0.92388, 5.01, 0.0, 0.0, 0.216433, 0.976267, 9.0, 0.0, 0.0, 0.382683, 0.92388, 14.0, 0.0, 0.0, 0.292364, 0.956281, 16.0, 0.0, 0.0, 0.325412, 0.945493, 19.0]
+    let view = gh.scene_render.hud_group_matrix(gh.scene_render.hud_rot_key(turn, 7u64, frame), 55.0, -0.96, gh.scene_render.hud_x_key(zs, 6u64, frame), 0.85)
+    let display = placed(gh.r3d.vec3(0.9042, -0.7103, 0.0), gh.r3d.vec3(0.7103, 0.9042, 0.0), gh.r3d.vec3(0.0, 0.0, 1.15), gh.r3d.vec3(-6.4553, 4.6684, 68.2977))
+    gh.r3d.mat4_mul(view, display)
+}
+
+fn child(group: gh.r3d.Mat4, x: f32, y: f32, z: f32, scale: f32) -> gh.r3d.Mat4 {
+    gh.r3d.mat4_mul(group, gh.scene_render.hud_group_matrix(gh.r3d.quat_identity(), x, y, z, scale))
+}
+
+// ---- drawing -----------------------------------------------------------------
+
+/// How one mesh differs from the way it is stored.
+struct Look {
+    /// "" keeps the mesh's own texture.
+    tex: str = "",
+    tint: u32 = 0u32,
+    /// 0..1; negative keeps the material's own.
+    alpha: f32 = -1.0,
+    /// The texture is a stencil for the tint.
+    stencil: bool = false,
+    /// Star tube fill 0..1 for meshes that grow with it; negative at rest.
+    fill: f32 = -1.0,
+    /// Cut off past this distance from the middle.
+    reach: f32 = 100000.0,
+}
+
+fn chan(x: f32) -> u32 { (gh.r3d.clamp_f32(x, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+fn color(r: f32, g: f32, b: f32) -> u32 { gh.draw.rgb(chan(r), chan(g), chan(b)) }
+
+fn baked_vertex(m: u64, i: u64, fill: f32) -> gh.r3d.Vertex {
+    let k = (multi_hud_meta.VERT_START[m].to_u64() + i) * 6u64
+    let p = gh.r3d.vec3(multi_hud_meta.VERTS[k], multi_hud_meta.VERTS[k + 1u64], multi_hud_meta.VERTS[k + 2u64])
+    let row = multi_hud_meta.WARP_START[m]
+    if fill >= 0.0 && row >= 0i32 {
+        // Keys at frames 0, 1 and 100.
+        let w = (row.to_u64() + i) * 9u64
+        let f = fill * 100.0
+        let (a, t) = if f < 1.0 { (w, f) } else { (w + 3u64, (f - 1.0) / 99.0) }
+        let c = a + 3u64
+        p = gh.r3d.vec3(
+            multi_hud_meta.WARP[a] + (multi_hud_meta.WARP[c] - multi_hud_meta.WARP[a]) * t,
+            multi_hud_meta.WARP[a + 1u64] + (multi_hud_meta.WARP[c + 1u64] - multi_hud_meta.WARP[a + 1u64]) * t,
+            multi_hud_meta.WARP[a + 2u64] + (multi_hud_meta.WARP[c + 2u64] - multi_hud_meta.WARP[a + 2u64]) * t)
+    }
+    gh.r3d.vertex(p, multi_hud_meta.VERTS[k + 3u64], multi_hud_meta.VERTS[k + 4u64], gh.r3d.pack_color_a(255u32, 255u32, 255u32, chan(multi_hud_meta.VERTS[k + 5u64])))
+}
+
+/// `v`, a corner of the flat quad that `a` and `b` lie on too, pulled in to
+/// `reach` from the middle with its texture.
+fn clip_reach(v: gh.r3d.Vertex, a: gh.r3d.Vertex, b: gh.r3d.Vertex, reach: f32) -> gh.r3d.Vertex {
+    let edge = gh.r3d.clamp_f32(v.pos.x, -reach, reach)
+    if edge == v.pos.x { return v }
+    let other = if std.f32.abs(a.pos.x - v.pos.x) > 0.001 { a } else { b }
+    let t = (edge - v.pos.x) / (other.pos.x - v.pos.x)
+    gh.r3d.vertex(gh.r3d.vec3(edge, v.pos.y, v.pos.z), v.u + (other.u - v.u) * t, v.v, v.color)
+}
+
+fn draw_baked_in(mut fb: [u32], art: [u8], mvp: gh.r3d.Mat4, m: u64, look: Look) {
+    let c = m * 4u64
+    let own = color(multi_hud_meta.COLORS[c], multi_hud_meta.COLORS[c + 1u64], multi_hud_meta.COLORS[c + 2u64])
+    let blend = multi_hud_meta.BLEND[m]
+    let mat = gh.r3d.material_overlay()
+    mat.tint = if look.tint == KEEP { own } else { look.tint }
+    mat.alpha = chan(if look.alpha >= 0.0 { look.alpha } else { multi_hud_meta.COLORS[c + 3u64] })
+    if mat.alpha == 0u32 { return }
+    if blend == 1u32 { mat.alpha = 255u32 }
+    if blend == 2u32 || blend == 4u32 { mat.blend = gh.r3d.BLEND_ADDITIVE }
+    if blend == 5u32 { mat.blend = gh.r3d.BLEND_SUBTRACT }
+    if multi_hud_meta.CUT[m] != 0u32 { mat.alpha_test = 16u32 }
+    mat.tex_wrap = gh.r3d.WRAP_REPEAT
+    let tex = gh.r3d.tex_none()
+    let id = if look.tex == "" { multi_hud_meta.TEXTURES[m] } else { look.tex }
+    if id != "" {
+        let idx = gh.miloart.tex_index(id)
+        if idx < 0i32 { return }
+        gh.r3d.tex_milo_in_into(mut tex, art, idx.to_u32())
+        if !gh.r3d.tex_is_valid(tex) { return }
+        mat.has_texture = true
+        mat.tex_filter = if look.stencil { gh.r3d.FILTER_MASK_SOLID } else { gh.r3d.FILTER_BILINEAR }
+    }
+    let vp = gh.r3d.viewport_default()
+    let zb: Vec<f32> = Vec.filled<f32>(0u64, 0.0)
+    let first = multi_hud_meta.INDEX_START[m].to_u64()
+    let count = multi_hud_meta.INDEX_COUNT[m].to_u64()
+    let i = 0u64
+    while i + 2u64 < count {
+        let ia = multi_hud_meta.INDICES[first + i].to_u64()
+        let ib = multi_hud_meta.INDICES[first + i + 1u64].to_u64()
+        let ic = multi_hud_meta.INDICES[first + i + 2u64].to_u64()
+        let va = baked_vertex(m, ia, look.fill)
+        let vb = baked_vertex(m, ib, look.fill)
+        let vc = baked_vertex(m, ic, look.fill)
+        gh.r3d.draw_tri_in(mut fb, mut zb, vp, mvp, clip_reach(va, vb, vc, look.reach), clip_reach(vb, vc, va, look.reach), clip_reach(vc, va, vb, look.reach), mat, tex)
+        i += 3u64
+    }
+}
+
+fn starts(name: str, prefix: str) -> bool {
+    name.len() >= prefix.len() && name[0..prefix.len()] == prefix
+}
+
+fn draw_baked(mut g: gh.Game, mvp: gh.r3d.Mat4, m: u64, look: Look) {
+    draw_baked_in(mut g.fb, g.milo_art, mvp, m, look)
+}
+
+// ---- versus ------------------------------------------------------------------
+
+/// Leader (0 nobody, 1 or 2) and lead needle frame, 0 all player 1 .. 100 all
+/// player 2.
+pub fn lead_needle(p1_score: u32, p2_score: u32) -> (u32, f32) {
+    let diff = p1_score.to_i32() - p2_score.to_i32()
+    let part = gh.r3d.clamp_f32(diff.to_f32() / LEAD_MAX.to_f32(), -1.0, 1.0)
+    let leader = if diff > 0 { 1u32 } else if diff < 0 { 2u32 } else { 0u32 }
+    (leader, 50.0 - 50.0 * part)
+}
+
+/// Where the needle stands; hard over it trembles (multi_hud_arrow_left/right).
+fn lead_needle_pose(p1_score: u32, p2_score: u32, now: u32) -> gh.r3d.Mat4 {
+    let sweep: [f32; 15] = [0.67433, -0.212615, 0.212615, 0.67433, 0.0, 0.706805, 0.009256, -0.009251, 0.707025, 50.0, 0.670483, 0.224359, -0.224358, 0.670592, 100.0]
+    let left: [f32; 15] = [0.67413, -0.212668, 0.212557, 0.674514, 0.0, 0.679161, -0.195228, 0.195116, 0.679973, 5.0, 0.668916, -0.227622, 0.227511, 0.669918, 10.0]
+    let right: [f32; 15] = [0.667486, 0.233111, -0.233111, 0.667568, 0.0, 0.67933, 0.195146, -0.195146, 0.679833, 5.0, 0.667342, 0.233224, -0.233224, 0.667627, 10.0]
+    let diff = p1_score.to_i32() - p2_score.to_i32()
+    let shake = (now % 333u32).to_f32() * FRAMES_PER_MS
+    let (_leader, frame) = lead_needle(p1_score, p2_score)
+    let q = if diff > LEAD_MAX { gh.scene_render.hud_rot_key(left, 3u64, shake) } else if diff < 0 - LEAD_MAX { gh.scene_render.hud_rot_key(right, 3u64, shake) } else { gh.scene_render.hud_rot_key(sweep, 3u64, frame) }
+    gh.r3d.mat4_mul(gh.scene_render.hud_group_matrix(q, 2.030592, -1.76769, -57.340813, 1.0), gh.r3d.mat4_scale(2.5, 1.0, 1.0))
+}
+
+fn draw_lead_meter(mut g: gh.Game, vp_matrix: gh.r3d.Mat4, p1_score: u32, p2_score: u32) {
+    let (leader, _frame) = lead_needle(p1_score, p2_score)
+    let needle = gh.r3d.mat4_mul(vp_matrix, lead_needle_pose(p1_score, p2_score, g.anim_ms))
+    for m in 0..multi_hud_meta.MESH_COUNT {
+        if multi_hud_meta.SCENE[m] != SCENE_LEAD { continue }
+        let name = multi_hud_meta.NAMES[m]
+        let look = Look {}
+        let mvp = vp_matrix
+        if name == "multi_hud_lens.mesh" {
+            look.tex = if leader == 1u32 { "hud_multi_hud_lens_left" } else if leader == 2u32 { "hud_multi_hud_lens_right" } else { "hud_multi_hud_lens" }
+        } else if name == "multi_hud_logo.mesh" {
+            look.tint = if leader == 1u32 { color(0.0, 0.4, 1.0) } else if leader == 2u32 { color(1.0, 0.3, 0.3) } else { WHITE }
+        } else if name == "multi_hud_glow_left.mesh" {
+            if leader != 1u32 { continue }
+        } else if name == "multi_hud_glow_right.mesh" {
+            if leader != 2u32 { continue }
+        } else if name == "multi_hud_glow_middle.mesh" {
+            if leader == 0u32 { continue }
+            look.tint = if leader == 1u32 { color(0.0, 0.4, 1.0) } else { color(1.0, 0.0, 0.0) }
+        } else if name == "multi_hud_arrow.mesh" {
+            mvp = needle
+        }
+        draw_baked(mut g, mvp, m, look)
+    }
+}
+
+/// hud_vs.milo at `slide_frame` (0..480) of its entry.
+pub fn draw_versus(mut g: gh.Game, p1: Meters, p2: Meters, slide_frame: f32) {
+    let vp = gh.r3d.viewport_default()
+    let now = g.anim_ms
+    let middle = gh.r3d.mat4_mul(versus_view(0.0, vp), lead_group(slide_frame))
+    draw_lead_meter(mut g, middle, p1.score, p2.score)
+    for player in 0..2u32 {
+        let m = if player == 0u32 { p1 } else { p2 }
+        let view = versus_view(if player == 0u32 { -1.0 } else { 1.0 }, vp)
+        let group = versus_group(player, slide_frame)
+        let shadow = if player == 0u32 { "spraypaint.mesh" } else { "spraypaint1.mesh" }
+        for k in 0..multi_hud_meta.MESH_COUNT {
+            if multi_hud_meta.NAMES[k] == shadow { draw_baked(mut g, gh.r3d.mat4_mul(view, group), k, Look {}) }
+        }
+        let mult = gh.orig.streak_multiplier(m.combo.to_i32()).to_u32()
+        let shown = if m.star_power { mult * gh.orig.STAR_MULTIPLIER.to_u32() } else { mult }
+        let streak = gh.r3d.mat4_mul(group, streak_shake(since(g.multi_hud.mult_ms[player.to_u64()], now)))
+        let _s = gh.scene_render.draw_streak_display_mesh_g(mut g, view, streak, m.combo, mult, shown, m.star_power, now)
+        let _d = gh.scene_render.draw_score_display_mesh_g(mut g, view, group, m.score)
+        let star = child(group, 0.0, 0.0, if player == 0u32 { 51.0669 } else { 57.3478 }, 1.0)
+        let _t = gh.scene_render.draw_star_meter_mesh_g(mut g, view, star, m.tube, m.star_power, m.ready, now)
+    }
+}
+
+// ---- co-op -------------------------------------------------------------------
+
+fn crowd_needle_pose(health: i32) -> gh.r3d.Mat4 {
+    let keys: [f32; 20] = [0.0, -0.325498, 0.0, 0.945463, 0.0, 0.0, -0.126332, 0.0, 0.991947, 33.0, 0.0, 0.14132, 0.0, 0.989911, 66.0, 0.0, 0.309004, 0.0, 0.95101, 100.0]
+    let frame = gh.r3d.clamp_f32(health.to_f32() / 10.0, 0.0, 100.0)
+    gh.scene_render.hud_group_matrix(gh.scene_render.hud_rot_key(keys, 4u64, frame), 0.359802, -6.945709, -116.783508, 1.0)
+}
+
+/// Colour of a co-op crowd lamp with the meter in `zone` (0 red .. 2 green).
+fn lamp_color(name: str, zone: u32) -> u32 {
+    if name == "rock_light_red.mesh" { return if zone == 0u32 { color(0.6, 0.0, 0.0) } else { color(0.3, 0.1, 0.0) } }
+    if name == "rock_light_yellow.mesh" { return if zone == 0u32 { color(0.15, 0.15, 0.0) } else if zone == 1u32 { color(0.65, 0.65, 0.0) } else { color(0.15, 0.2, 0.0) } }
+    if name == "rock_light_green.mesh" { return if zone == 2u32 { color(0.0, 0.9, 0.0) } else { color(0.1, 0.3, 0.0) } }
+    if name == "rock_light_red_front.mesh" { return if zone == 0u32 { color(0.2, 0.0, 0.0) } else { 0xff000000u32 } }
+    if name == "rock_light_yellow_front.mesh" { return if zone == 1u32 { color(0.3, 0.3, 0.0) } else { 0xff000000u32 } }
+    if zone == 2u32 { color(0.0, 0.2, 0.0) } else { 0xff000000u32 }
+}
+
+fn draw_coop_crowd(mut g: gh.Game, place: gh.r3d.Mat4, m: Meters, beat: f32) {
+    let zone = if m.health < 330 { 0u32 } else if m.health < 660 { 1u32 } else { 2u32 }
+    let warning = gh.ui_hud_extras.rock_is_warning(m.health)
+    // Both pulses run 15 of the 480 frames in a beat, over and over.
+    let phase = (beat * 480.0) % 15.0 / 15.0
+    let face = if m.star_power { color(phase, 0.1 + 0.9 * phase, 1.0) } else if warning { color(0.8 + 0.2 * phase, 0.2 + 0.8 * phase, 0.2 + 0.8 * phase) } else if zone == 0u32 { color(1.0, 0.0, 0.0) } else if zone == 1u32 { color(1.0, 1.0, 0.0) } else { color(0.2, 0.8, 0.0) }
+    let needle = gh.r3d.mat4_mul(place, crowd_needle_pose(m.health))
+    for k in 0..multi_hud_meta.MESH_COUNT {
+        if multi_hud_meta.SCENE[k] != SCENE_CROWD { continue }
+        let name = multi_hud_meta.NAMES[k]
+        let look = Look {}
+        let mvp = place
+        if starts(name, "rock_light_") {
+            look.tint = lamp_color(name, zone)
+        } else if name == "coop_crowd_face.mesh" {
+            look.tint = face
+        } else if name == "coop_frame_thinner.mesh" {
+            look.tint = if warning && !m.star_power { color(1.0, 0.2 + 0.8 * phase, 0.2 + 0.8 * phase) } else { WHITE }
+        } else if name == "frame_glow.mesh" {
+            look.tint = if zone == 0u32 { color(0.8, 0.2, 0.2) } else if zone == 1u32 { color(0.8, 1.0, 0.0) } else { color(0.1, 0.8, 0.1) }
+        } else if name == "rock_needle.mesh" {
+            mvp = needle
+        }
+        draw_baked(mut g, mvp, k, look)
+    }
+}
+
+/// Bolt texture of lightning quad `quad` (1..4) around the co-op tube.
+fn coop_bolt(quad: u32, now: u32) -> str {
+    let f = ((now * 30u32) / 1000u32 + (quad - 1u32) * 3u32) % 18u32
+    if f < 6u32 { return "xlocz_coop_star_lightning_final" }
+    if f < 9u32 { return "xlocz_coop_star_lightning_01_01" }
+    if f < 12u32 { return "xlocz_coop_star_lightning_01_02" }
+    if f < 15u32 { return "xlocz_coop_star_lightning_02_03" }
+    "xlocz_coop_star_lightning_02_04"
+}
+
+fn inside_bolt(now: u32) -> str {
+    let f = (now * 30u32) / 1000u32 / 10u32 % 5u32
+    if f == 0u32 { return "xlocz_coop_star_sp_lightning_inside_01" }
+    if f == 1u32 { return "xlocz_coop_star_sp_lightning_inside_03" }
+    if f == 2u32 { return "xlocz_coop_star_sp_lightning_inside_04" }
+    if f == 3u32 { return "xlocz_coop_star_sp_lightning_inside_05" }
+    "xlocz_coop_star_sp_lightning_inside_02"
+}
+
+fn draw_coop_star(mut g: gh.Game, place: gh.r3d.Mat4, m: Meters, engaging: [bool; 2]) {
+    let now = g.anim_ms
+    let fill = m.tube.to_f32() / 1000.0
+    // Lamps and ready glow swell once every 100 frames, played 10 times as fast.
+    let swell = 1.0 - std.f32.abs((now % 333u32).to_f32() / 166.5 - 1.0)
+    for k in 0..multi_hud_meta.MESH_COUNT {
+        if multi_hud_meta.SCENE[k] != SCENE_STAR { continue }
+        let name = multi_hud_meta.NAMES[k]
+        if name == "coop_outline.mesh" { continue }
+        let look = Look {}
+        if name == "coop_sp_glow_in.mesh" {
+            if m.tube == 0u32 { continue }
+            look.fill = fill
+        } else if name == "coop_sp_glow_out.mesh" {
+            if !m.ready && !m.star_power { continue }
+            look.fill = fill
+            look.alpha = swell
+        } else if name == "lightning_in.mesh" {
+            if !m.filling || m.tube == 0u32 { continue }
+            look.tex = inside_bolt(now)
+            look.reach = 107.0 * fill
+        } else if starts(name, "lightning_") {
+            if !m.filling && !m.star_power { continue }
+            look.tex = coop_bolt(gh.scene_render.star_lightning_quad(name), now)
+        } else if starts(name, "coop_sp_eng_") {
+            let on = if starts(name, "coop_sp_eng_lft") { engaging[0] } else { engaging[1] }
+            if name == "coop_sp_eng_lft_glow.mesh" || name == "coop_sp_eng_rgt_glow.mesh" {
+                if !on { continue }
+                look.tint = color(0.0, 1.0, 0.0)
+                look.alpha = swell
+            } else {
+                look.tint = if on { color(0.4 - 0.4 * swell, 0.4 + 0.6 * swell, 0.4 - 0.4 * swell) } else { color(0.4, 0.4, 0.4) }
+            }
+        }
+        draw_baked(mut g, place, k, look)
+    }
+}
+
+/// `prefix` followed by the digit `d`.
+fn digit_id(prefix: str, d: u32) -> str {
+    "${prefix}${d}"
+}
+
+fn draw_coop_streak(mut g: gh.Game, place: gh.r3d.Mat4, m: Meters) {
+    let now = g.anim_ms
+    let mult = gh.orig.streak_multiplier(m.combo.to_i32()).to_u32()
+    let shown = if m.star_power { mult * gh.orig.STAR_MULTIPLIER.to_u32() } else { mult }
+    let (lit, tier) = streak_lamps(m.combo)
+    let tint = streak_color(mult, m.star_power)
+    for k in 0..multi_hud_meta.MESH_COUNT {
+        if multi_hud_meta.SCENE[k] != SCENE_STREAK { continue }
+        let name = multi_hud_meta.NAMES[k]
+        let look = Look {}
+        let lamp = gh.scene_render.streak_pip_index(name)
+        if lamp > 0u32 {
+            look.tex = digit_id("xlocz_coop_streak_display_score_streak_", if lamp <= lit { tier } else { 0u32 })
+        } else if name == "score_mult_2.mesh" || name == "score_mult_3.mesh" {
+            if shown <= 1u32 { continue }
+            look.tex = if name == "score_mult_2.mesh" { digit_id("xlocz_coop_streak_display_score_", shown) } else { "xlocz_coop_streak_display_score_x" }
+            look.stencil = true
+            look.tint = BLACK
+        } else if name == "score_mult_glow.mesh" {
+            if shown <= 1u32 { continue }
+            look.tint = tint
+        } else if name == "score_mult_frame.mesh" {
+            look.tint = if m.star_power { tint } else { WHITE }
+        } else if starts(name, "streakbreak_") {
+            let p = if name == "streakbreak_left.mesh" { 0u64 } else { 1u64 }
+            if since(g.multi_hud.broken_ms[p], now) < BROKEN_MS { look.tex = "xlocz_coop_streak_display_streakbreak_red" }
+        }
+        draw_baked(mut g, place, k, look)
+    }
+}
+
+/// How long the lamp of the player who dropped the streak stays red.
+const BROKEN_MS: u32 = 1000u32
+
+fn draw_coop_score(mut g: gh.Game, place: gh.r3d.Mat4, score: u32) {
+    for k in 0..multi_hud_meta.MESH_COUNT {
+        if multi_hud_meta.SCENE[k] != SCENE_SCORE { continue }
+        let name = multi_hud_meta.NAMES[k]
+        let look = Look {}
+        if starts(name, "score_num_") && name != "score_num_frame.mesh" {
+            // score_num_1 is the leftmost of seven.
+            let cell = 0u32
+            while cell < 7u32 && name != "score_num_${7u32 - cell}.mesh" { cell += 1u32 }
+            let d = gh.hudart.digit_at(score, cell, 7u32)
+            if d < 0i32 { continue }
+            look.tex = digit_id("xlocz_coop_score_score_", d.to_u32())
+            look.stencil = true
+            look.tint = BLACK
+        }
+        draw_baked(mut g, place, k, look)
+    }
+}
+
+/// hud_coop.milo `enter_ms` into its entry; `engaging` marks who is holding
+/// their guitar up for star power, `beat` is the position within the beat.
+pub fn draw_coop(mut g: gh.Game, m: Meters, engaging: [bool; 2], enter_ms: u32, beat: f32) {
+    let vp = gh.r3d.viewport_default()
+    let frame = std.f32.min(enter_ms.to_f32() * FRAMES_PER_MS, 19.0)
+    let view = coop_view(vp)
+    let group = gh.r3d.mat4_mul(view, coop_group(frame, since(g.multi_hud.deploy_ms[0], g.anim_ms)))
+    draw_coop_score(mut g, gh.r3d.mat4_mul(view, coop_score_group(frame)), m.score)
+    let star = child(group, 0.0, 0.0, -5.0642, 0.6)
+    // The shadow behind all three meters is part of the star tube's scene.
+    for k in 0..multi_hud_meta.MESH_COUNT {
+        if multi_hud_meta.NAMES[k] == "coop_outline.mesh" { draw_baked(mut g, star, k, Look {}) }
+    }
+    draw_coop_crowd(mut g, child(group, 0.0, -0.9514, -51.7869, 0.57), m, beat)
+    draw_coop_star(mut g, star, m, engaging)
+    draw_coop_streak(mut g, child(group, 0.682, -14.1593, -82.6536, 0.6), m)
+}
+
+test "streak lamps fill in the next colour after every ten hits" {
+    let rows: [u32; 27] = [0u32, 0u32, 0u32, 1u32, 1u32, 1u32, 9u32, 9u32, 1u32, 10u32, 10u32, 1u32, 11u32, 1u32, 2u32, 20u32, 10u32, 2u32, 25u32, 5u32, 3u32, 30u32, 10u32, 3u32, 77u32, 10u32, 3u32]
+    for i in 0..9u64 {
+        let (lit, tier) = streak_lamps(rows[i * 3u64])
+        assert lit == rows[i * 3u64 + 1u64] && tier == rows[i * 3u64 + 2u64]
+    }
+}
+
+test "the lead needle leans to the player who is ahead" {
+    let (nobody, middle) = lead_needle(500u32, 500u32)
+    assert nobody == 0u32 && middle == 50.0
+    let (first, left) = lead_needle(1000000u32, 0u32)
+    assert first == 1u32 && left == 0.0
+    let (second, right) = lead_needle(0u32, 1000000u32)
+    assert second == 2u32 && right == 100.0
+}
+
+test "both versus meters sit at mirrored places once they slid in" {
+    let p1 = versus_group(0u32, 480.0)
+    let p2 = versus_group(1u32, 480.0)
+    assert p1.m[3] == -200.0 && p2.m[3] == 200.0 && p1.m[7] == p2.m[7]
+    assert versus_group(0u32, 0.0).m[3] == -520.0
+}

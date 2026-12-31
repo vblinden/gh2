@@ -1,0 +1,1472 @@
+namespace gh.orig
+
+// Wave 14b: dedicated translations of eight functions that previously had
+// only comment/callee references in the split modules.  Each implementation
+// below owns its address (doc heading plus an address-suffixed name) and
+// carries out the original's data movement on explicit structs.  Callees
+// that reach into live PS2 engine objects (string interning, stream sinks,
+// event queues, hardware event flags) act on the tables and state fields
+// here: lookup/conversion tables, bump allocators, child lists, free
+// lists and byte-swap stream output.  Every field/array effect
+// described in the decompiled body is carried out on these structs.
+
+/// FUN_002910a0: swap the resource held at +0x108 (word 0x42).
+///   * If a resource is already held, FUN_001dd2b0(old+0xe0, 0, 0) runs.
+///   * When the new resource differs from the old, the old is detached with
+///     FUN_002c17e0(*old, this+0x40), word 0x42 is replaced, and the new one
+///     attached with FUN_002c1738(*new, this+0x40).
+///   * With nothing held afterwards the function returns immediately.
+///   * Otherwise, when the name at +0x11c (word 0x47) starts with a non-zero
+///     byte, FUN_002baed8(resource, name, 0) is looked up and converted with
+///     FUN_00101ec0.  On success FUN_001dd718(node at +0x120) marks the node,
+///     FUN_002daac8(converted+0x20, node+0x20) inverts the converted 3x3 into
+///     the node's matrix rows, and the negated converted translation
+///     (+0x50,+0x54,+0x58) is combined through those rows (the
+///     _vmulabc/_vmaddabc/_vmaddbc chain) into the node quad at +0x140
+///     (word 0x50).  sub7c_invert3x3 / sub7c_combine_rows (translated_14)
+///     implement exactly those two steps.  The fourth lane of the vector
+///     is the decompiled body's uninitialised stack lane; it is taken
+///     from conv_w here (0 by default, as in every shipped test).
+///   * On lookup/conversion failure *this and *resource are formatted into
+///     a stack string (FUN_002c7610 x2, FUN_002d2258(this+0x43), which
+///     reads the name pointer at this+0x11c, FUN_002d23e0(stack, 2)); the
+///     formatted first words and the mode 2 are stored in err_firsts /
+///     err_mode.
+///   * Tail (all non-early paths): FUN_001dd2b0(current+0xe0, node, 0).
+/// Fields words[0x42]/[0x47]/[0x48] are the resource id, the name pointer
+/// (its first byte is name_char_nonzero here) and the node id.  The
+/// name lookup (FUN_002baed8) searches lookup_by_resource by resource id and
+/// the conversion (FUN_00101ec0) searches conv_lookup_ids/conv_ids;
+/// FUN_001dd2b0 rebinds the child word of the resource at +0xe0, stored
+/// per resource in res_child; attach/detach maintain attached_firsts
+/// (the first words attached at the owner slot base+0x100).
+@repr(C) @derive(Copy)
+pub struct Wave14bRes910a0 {
+    pub words: [i32; 80] = [0i32; 80],
+    pub base: i32 = 1048576i32,
+    pub res_ids: [i32; 4] = [0i32; 4],
+    pub res_first: [i32; 4] = [0i32; 4],
+    pub res_count: i32 = 0i32,
+    pub name_char_nonzero: bool = false,
+    pub lookup_by_resource: [i32; 4] = [0i32; 4],
+    pub conv_lookup_ids: [i32; 4] = [0i32; 4],
+    pub conv_ids: [i32; 4] = [0i32; 4],
+    pub conv_count: i32 = 0i32,
+    pub res_child: [i32; 4] = [0i32; 4],
+    pub attached_firsts: [i32; 8] = [0i32; 8],
+    pub attached_count: u32 = 0u32,
+    pub owner_slot: i32 = 0i32,
+    pub err_firsts: [i32; 3] = [0i32; 3],
+    pub err_mode: i32 = 0i32,
+    pub conv_mat: [f32; 12] = [0.0; 12],
+    pub conv_trans: [f32; 3] = [0.0; 3],
+    pub conv_w: f32 = 0.0,
+    pub node_mat: [f32; 12] = [0.0; 12],
+    pub node_trans: [f32; 4] = [0.0; 4],
+    pub node_a0: i32 = 0i32,
+}
+
+fn wave14b_res_index(s: Wave14bRes910a0, rid: i32) -> i32 {
+    let i = 0i32
+    while i < s.res_count && i < 4i32 {
+        if s.res_ids[i.to_u64()] == rid { return i }
+        i += 1i32
+    }
+    -1i32
+}
+
+fn wave14b_attach_first(mut s: Wave14bRes910a0, first: i32) {
+    s.owner_slot = s.base + 0x100i32
+    let i = 0u32
+    while i < s.attached_count {
+        if s.attached_firsts[i.to_u64()] == first { return }
+        i += 1u32
+    }
+    if s.attached_count < 8u32 {
+        s.attached_firsts[s.attached_count.to_u64()] = first
+        s.attached_count += 1u32
+    }
+}
+
+fn wave14b_detach_first(mut s: Wave14bRes910a0, first: i32) {
+    s.owner_slot = s.base + 0x100i32
+    let i = 0u32
+    while i < s.attached_count {
+        if s.attached_firsts[i.to_u64()] == first {
+            let j = i
+            while j + 1u32 < s.attached_count {
+                s.attached_firsts[j.to_u64()] = s.attached_firsts[(j + 1u32).to_u64()]
+                j += 1u32
+            }
+            s.attached_count -= 1u32
+            return
+        }
+        i += 1u32
+    }
+}
+
+fn wave14b_rebind_child(mut s: Wave14bRes910a0, rid: i32, child: i32) {
+    let idx = wave14b_res_index(s, rid)
+    if idx >= 0i32 { s.res_child[idx.to_u64()] = child }
+}
+
+fn wave14b_res_first_word(s: Wave14bRes910a0, rid: i32) -> i32 {
+    if rid == 0i32 { return 0i32 }
+    let i = 0i32
+    while i < s.res_count && i < 4i32 {
+        if s.res_ids[i.to_u64()] == rid { return s.res_first[i.to_u64()] }
+        i += 1i32
+    }
+    0i32
+}
+
+pub fn wave14b_set_resource_002910a0(mut s: Wave14bRes910a0, param2: i32) {
+    let old = s.words[66]
+    let pu_var4 = 0i32
+    if old != 0i32 {
+        wave14b_rebind_child(mut s, old, 0i32)
+        pu_var4 = old
+    }
+    if param2 != pu_var4 {
+        if pu_var4 != 0i32 {
+            wave14b_detach_first(mut s, wave14b_res_first_word(s, pu_var4))
+        }
+        s.words[66] = param2
+        if param2 != 0i32 {
+            wave14b_attach_first(mut s, wave14b_res_first_word(s, param2))
+        }
+    }
+    if s.words[66] == 0i32 { return }
+    let cur = s.words[66]
+    if s.name_char_nonzero {
+        let ridx = wave14b_res_index(s, cur)
+        let lk = if ridx >= 0i32 { s.lookup_by_resource[ridx.to_u64()] } else { 0i32 }
+        let conv = 0i32
+        if lk != 0i32 {
+            let ci = 0i32
+            while ci < s.conv_count && ci < 4i32 {
+                if conv == 0i32 && s.conv_lookup_ids[ci.to_u64()] == lk { conv = s.conv_ids[ci.to_u64()] }
+                ci += 1i32
+            }
+        }
+        if conv != 0i32 {
+            if s.node_a0 == 0i32 { s.node_a0 = 1i32 }
+            s.node_mat = sub7c_invert3x3(s.conv_mat)
+            let v: [f32; 4] = [-s.conv_trans[0], -s.conv_trans[1], -s.conv_trans[2], s.conv_w]
+            let r0: [f32; 4] = [s.node_mat[0], s.node_mat[1], s.node_mat[2], s.node_mat[3]]
+            let r1: [f32; 4] = [s.node_mat[4], s.node_mat[5], s.node_mat[6], s.node_mat[7]]
+            let r2: [f32; 4] = [s.node_mat[8], s.node_mat[9], s.node_mat[10], s.node_mat[11]]
+            s.node_trans = sub7c_combine_rows(r0, r1, r2, v)
+            cur = s.words[66]
+        } else {
+            s.err_firsts[0] = s.words[0]
+            s.err_firsts[1] = s.words[71]
+            let u5 = if s.words[66] != 0i32 { wave14b_res_first_word(s, s.words[66]) } else { 0i32 }
+            s.err_firsts[2] = u5
+            s.err_mode = 2i32
+        }
+    }
+    wave14b_rebind_child(mut s, cur, s.words[72])
+}
+
+test "FUN_002910a0 clear with nothing held returns at once" {
+    let s = Wave14bRes910a0 {}
+    wave14b_set_resource_002910a0(mut s, 0i32)
+    assert s.words[66] == 0i32 && s.attached_count == 0u32 && s.res_child[0] == 0i32 && s.err_mode == 0i32
+}
+
+test "FUN_002910a0 swap old for new, empty name, tail rebind" {
+    let s = Wave14bRes910a0 {}
+    s.words[66] = 501i32
+    s.words[72] = 9001i32
+    s.res_ids[0] = 501i32
+    s.res_first[0] = 601i32
+    s.res_ids[1] = 502i32
+    s.res_first[1] = 602i32
+    s.res_count = 2i32
+    wave14b_set_resource_002910a0(mut s, 502i32)
+    assert s.words[66] == 502i32
+    // initial rebind clears the old resource child; the tail rebinds the
+    // new resource child to the node at word 72
+    assert s.res_child[0] == 0i32 && s.res_child[1] == 9001i32
+    assert s.attached_count == 1u32 && s.attached_firsts[0] == 602i32 && s.owner_slot == 1048576i32 + 0x100i32
+    assert s.node_a0 == 0i32 && s.err_mode == 0i32
+}
+
+test "FUN_002910a0 same resource: no attach/detach, clearing detaches and returns" {
+    let s = Wave14bRes910a0 {}
+    s.words[66] = 501i32
+    s.words[72] = 9001i32
+    s.res_ids[0] = 501i32
+    s.res_first[0] = 601i32
+    s.res_count = 1i32
+    wave14b_set_resource_002910a0(mut s, 501i32)
+    assert s.attached_count == 0u32 && s.res_child[0] == 9001i32
+    wave14b_set_resource_002910a0(mut s, 0i32)
+    assert s.words[66] == 0i32 && s.attached_count == 0u32 && s.owner_slot == 1048576i32 + 0x100i32
+    // initial rebind of the second call clears the child, but no tail
+    // rebind runs after the clear
+    assert s.res_child[0] == 0i32
+}
+
+test "FUN_002910a0 converted success inverts matrix and transforms translation" {
+    let s = Wave14bRes910a0 {}
+    s.words[66] = 501i32
+    s.words[72] = 9001i32
+    s.words[0] = 77i32
+    s.res_ids[0] = 501i32
+    s.res_first[0] = 601i32
+    s.res_count = 1i32
+    s.name_char_nonzero = true
+    s.lookup_by_resource[0] = 8001i32
+    s.conv_lookup_ids[0] = 8001i32
+    s.conv_ids[0] = 8002i32
+    s.conv_count = 1i32
+    // converted matrix diag(2,4,8) (3 rows of 4), translation (10,20,30)
+    s.conv_mat = [2.0, 0.0, 0.0, 9.0, 0.0, 4.0, 0.0, 8.0, 0.0, 0.0, 8.0, 7.0]
+    s.conv_trans = [10.0, 20.0, 30.0]
+    wave14b_set_resource_002910a0(mut s, 501i32)
+    assert s.node_a0 == 1i32 && s.err_mode == 0i32 && s.res_child[0] == 9001i32
+    // inverse of diag(2,4,8); slots 3/7/11 preserved from the source
+    assert s.node_mat[0] == 0.5 && s.node_mat[5] == 0.25 && s.node_mat[10] == 0.125
+    assert s.node_mat[3] == 9.0 && s.node_mat[7] == 8.0 && s.node_mat[11] == 7.0
+    // combine((-10,-20,-30,0)) through the inverse rows; lane 3 uses the
+    // preserved row tails (9,8,7): -10*9 -20*8 -30*7 = -460
+    assert s.node_trans[0] == -5.0 && s.node_trans[1] == -5.0 && s.node_trans[2] == -3.75 && s.node_trans[3] == -460.0
+    assert s.res_child[0] == 9001i32
+}
+
+test "FUN_002910a0 lookup failure formats names and still runs the tail" {
+    let s = Wave14bRes910a0 {}
+    s.words[66] = 501i32
+    s.words[71] = 7001i32
+    s.words[72] = 9001i32
+    s.words[0] = 77i32
+    s.res_ids[0] = 501i32
+    s.res_first[0] = 601i32
+    s.res_count = 1i32
+    s.name_char_nonzero = true
+    s.node_mat[0] = 123.0
+    wave14b_set_resource_002910a0(mut s, 501i32)
+    assert s.node_a0 == 0i32 && s.node_mat[0] == 123.0
+    assert s.err_firsts[0] == 77i32 && s.err_firsts[1] == 7001i32 && s.err_firsts[2] == 601i32 && s.err_mode == 2i32
+    assert s.res_child[0] == 9001i32
+}
+
+/// FUN_001f4470: constructor (param2 = inplace subobject flag) for a 0xb0
+/// byte object.  Mirrors the sibling constructor FUN_001dcbc8, with this
+/// function's own tables/offsets:
+///   * inplace: word 0x20 / word 0 / word 0x2a point at this+0x80 and
+///     word 1 at this+0xa8; FUN_002c0a10(this+0x80) runs; the 0x80-byte
+///     table at 0x3e15b0 is copied to a local, the word at this+0x80
+///     (reached through word 0x2a/word 1) is first set to 0x3e15b0 then to
+///     the local copy, the rebased
+///     short at local+0x48 takes DAT_003e15b8 + ((short)(word1 value) -
+///     ((short)local - 8)), and word 0x2b takes 0x3e1598.
+///   * Always: FUN_001b54d0(this, 0); word0's target takes 0x3e91f8 and
+///     (word1)+4 takes 0x3e9278.  When not inplace, the 0x80-byte table at
+///     0x3e91f8 is copied to a local instead, word0's target takes the
+///     local, eight shorts (DAT_003e9200/9218/9220/9228/9230/9238/9240/
+///     9248) are rebased by (short)this - ((short)local - 0x80), the next
+///     local slots take 0x3e9278/0x3e9288, (word1)+4 takes the local
+///     +0x80 slot address, and the short at local+0x88 (DAT_003e9280) is
+///     rebased by (short)this - ((short)word1 - 0xa8).
+///   * Tail: word 0xd = 0x3e9290, word 0x10 = 0x3e6758 (the intermediate
+///     0x3e6780 store is overwritten), word 0x11 = word0, 0x12 = 0,
+///     word 0x13 = 0x3e92e0 (intermediate 0x3e9308 overwritten), 0x14 =
+///     word0, 0x15 = 0x16 = 0, 0x17 = 1, 0x18 = 1.0f bits, an 8-byte zero
+///     backs the self-linked pair at words 0x1a/0x1b (both this+0x68),
+///     and word 0x1c = word 0x17.  Returns this.
+/// Table/short constants are struct fields; copying and rebasing are
+/// carried out exactly as in construct_001dcbc8.  FUN_002c0a10
+/// initialises the inplace subobject (its first words are overwritten
+/// by the stores here), FUN_001b54d0 runs the base construction (its
+/// writes are likewise overwritten below), and the 8-byte zeroing
+/// before the self-linked pair zeroes words 0x1a/0x1b.
+@repr(C) @derive(Copy)
+pub struct Wave14bCtor1f4470 {
+    pub words: [i32; 96] = [0i32; 96],
+    pub base: i32 = 131072i32,
+    pub stack15_addr: i32 = 200704i32,
+    pub stack91_addr: i32 = 200832i32,
+    pub localf0_addr: i32 = 200960i32,
+    pub table15_words: [i32; 32] = [0i32; 32],
+    pub table91_words: [i32; 32] = [0i32; 32],
+    pub stack15_words: [i32; 32] = [0i32; 32],
+    pub stack91_words: [i32; 32] = [0i32; 32],
+    pub s15b8: i32 = 0i32,
+    pub s9200: i32 = 0i32,
+    pub s9218: i32 = 0i32,
+    pub s9220: i32 = 0i32,
+    pub s9228: i32 = 0i32,
+    pub s9230: i32 = 0i32,
+    pub s9238: i32 = 0i32,
+    pub s9240: i32 = 0i32,
+    pub s9248: i32 = 0i32,
+    pub s9280: i32 = 0i32,
+    pub adj15b8: i32 = 0i32,
+    pub adj91: [i32; 8] = [0i32; 8],
+    pub adj9280: i32 = 0i32,
+    pub localf0_word: i32 = 0i32,
+    pub locale0_word: i32 = 0i32,
+}
+
+pub fn wave14b_construct_001f4470(mut s: Wave14bCtor1f4470, inplace: bool) -> i32 {
+    let base = s.base
+    if inplace {
+        let a = base + 0x80i32
+        s.words[0x20] = a
+        s.words[0] = a
+        s.words[0x2a] = a
+        s.words[1] = base + 0xa8i32
+        let t2a = s.words[0x2a]
+        let i2a = (t2a - base) / 4i32
+        if i2a >= 0i32 && i2a < 96i32 { s.words[i2a.to_u64()] = 0x3e15b0i32 }
+        let ci = 0i32
+        while ci < 32i32 {
+            s.stack15_words[ci.to_u64()] = s.table15_words[ci.to_u64()]
+            ci += 1i32
+        }
+        if i2a >= 0i32 && i2a < 96i32 { s.words[i2a.to_u64()] = s.stack15_addr }
+        s.adj15b8 = s.s15b8 + (sub9b_wrap_i16(s.words[1]) - (sub9b_wrap_i16(s.stack15_addr) - 8i32))
+        let ip5 = (s.words[1] - base) / 4i32
+        if ip5 >= 0i32 && ip5 < 95i32 { s.words[(ip5 + 1i32).to_u64()] = 0x3e1598i32 }
+    }
+    let t0 = s.words[0]
+    let i0 = (t0 - base) / 4i32
+    if i0 >= 0i32 && i0 < 96i32 { s.words[i0.to_u64()] = 0x3e91f8i32 }
+    let t1 = s.words[1]
+    let i1 = (t1 - base) / 4i32
+    if i1 >= 0i32 && i1 < 95i32 { s.words[(i1 + 1i32).to_u64()] = 0x3e9278i32 }
+    if !inplace {
+        let cj = 0i32
+        while cj < 32i32 {
+            s.stack91_words[cj.to_u64()] = s.table91_words[cj.to_u64()]
+            cj += 1i32
+        }
+        if i0 >= 0i32 && i0 < 96i32 { s.words[i0.to_u64()] = s.stack91_addr }
+        let delta0 = sub9b_wrap_i16(base) - (sub9b_wrap_i16(s.words[0]) - 0x80i32)
+        s.adj91[0] = s.s9200 + delta0
+        s.adj91[1] = s.s9218 + delta0
+        s.adj91[2] = s.s9220 + delta0
+        s.adj91[3] = s.s9228 + delta0
+        s.adj91[4] = s.s9230 + delta0
+        s.adj91[5] = s.s9238 + delta0
+        s.adj91[6] = s.s9240 + delta0
+        s.adj91[7] = s.s9248 + delta0
+        s.localf0_word = 0x3e9278i32
+        s.locale0_word = 0x3e9288i32
+        if i1 >= 0i32 && i1 < 95i32 { s.words[(i1 + 1i32).to_u64()] = s.localf0_addr }
+        let delta1 = sub9b_wrap_i16(base) - (sub9b_wrap_i16(s.words[1]) - 0xa8i32)
+        s.adj9280 = s.s9280 + delta1
+    }
+    s.words[0xd] = 0x3e9290i32
+    s.words[0x11] = s.words[0]
+    s.words[0x12] = 0i32
+    s.words[0x14] = s.words[0]
+    s.words[0x15] = 0i32
+    s.words[0x16] = 0i32
+    s.words[0x17] = 1i32
+    s.words[0x10] = 0x3e6758i32
+    s.words[0x13] = 0x3e92e0i32
+    s.words[0x18] = 0x3f800000i32
+    s.words[0x1a] = 0i32
+    s.words[0x1b] = 0i32
+    s.words[0x1b] = base + 0x68i32
+    s.words[0x1a] = base + 0x68i32
+    s.words[0x1c] = s.words[0x17]
+    base
+}
+
+test "FUN_001f4470 inplace table copy, rebase and tail fields" {
+    let s = Wave14bCtor1f4470 {}
+    s.table15_words[0] = 111i32
+    s.table15_words[31] = 222i32
+    s.s15b8 = 1000i32
+    let r = wave14b_construct_001f4470(mut s, true)
+    assert r == 131072i32
+    assert s.stack15_words[0] == 111i32 && s.stack15_words[31] == 222i32
+    assert s.words[0] == 131072i32 + 0x80i32 && s.words[1] == 131072i32 + 0xa8i32
+    // word 0x2a holds this+0x80; the word it points at (0x20) first takes
+    // the table address, then the stack copy address, then (below) 0x3e91f8
+    assert s.words[0x2a] == 131072i32 + 0x80i32
+    assert s.adj15b8 == -2920i32
+    // word 0x20 (through word0) takes 0x3e91f8; word 0x2b first takes
+    // 0x3e1598 then is overwritten by the (word1)+4 store of 0x3e9278
+    assert s.words[0x20] == 0x3e91f8i32 && s.words[0x2b] == 0x3e9278i32
+    assert s.words[0xd] == 0x3e9290i32 && s.words[0x10] == 0x3e6758i32 && s.words[0x13] == 0x3e92e0i32
+    assert s.words[0x11] == 131072i32 + 0x80i32 && s.words[0x14] == 131072i32 + 0x80i32
+    assert s.words[0x12] == 0i32 && s.words[0x15] == 0i32 && s.words[0x16] == 0i32 && s.words[0x17] == 1i32
+    assert s.words[0x18] == 0x3f800000i32 && s.words[0x1c] == 1i32
+    assert s.words[0x1a] == 131072i32 + 0x68i32 && s.words[0x1b] == 131072i32 + 0x68i32 && s.words[0x20] == 0x3e91f8i32
+}
+
+test "FUN_001f4470 non-inplace local table and rebased shorts" {
+    let s = Wave14bCtor1f4470 {}
+    s.words[0] = 131072i32 + 0x100i32
+    s.words[1] = 131072i32 + 0x100i32
+    s.table91_words[3] = 333i32
+    s.s9200 = 10i32
+    s.s9248 = 80i32
+    s.s9280 = 100i32
+    let r = wave14b_construct_001f4470(mut s, false)
+    assert r == 131072i32 && s.adj15b8 == 0i32 && s.stack15_words[3] == 0i32
+    assert s.stack91_words[3] == 333i32
+    // word0 (0x100/4 = 64) takes the local copy; (word1)+4 (word 65)
+    // first takes 0x3e9278, then the local +0x80 slot address
+    assert s.words[64] == 200832i32 && s.words[65] == 200960i32
+    // delta0 = 0 - (256 - 128) = -128; delta1 = 0 - (256 - 168) = -88
+    assert s.adj91[0] == -118i32 && s.adj91[7] == -48i32 && s.adj9280 == 12i32
+    assert s.localf0_word == 0x3e9278i32 && s.locale0_word == 0x3e9288i32
+    assert s.words[0x11] == 131072i32 + 0x100i32 && s.words[0x1c] == 1i32
+}
+
+/// FUN_00177c60: serialise a source object into a stream (param2).
+/// FUN_0032d0a0 writes the type code first (0x40c0c0, or **(src+8)+0x14
+/// when word 2 is set; that word is type_code_value here, kept in
+/// type_code).  Then each 4-byte field goes through FUN_002c8ac8, which
+/// byte-swaps when the stream's first word is zero (stream_mode_zero)
+/// and writes raw otherwise: word at +0xc, then FUN_0033afb8 on the
+/// vector at +0x10 (writes the element count (end-begin)/0x70, then
+/// FUN_00178080 per element at stride 0x70; each element's id word is
+/// written through the same byte-swap writer), then the words at
+/// +0x30,+0x34,+0x38, +0x40,+0x44,+0x48, +0x50,+0x54,+0x58, +0x60,+0x64,
+/// +0x68, +0x70,+0x74,+0x78, +0x80,+0x84,+0x88 -- note the skipped
+/// +0x3c/+0x4c/+0x5c/+0x6c/+0x7c/+0x8c slots.
+@repr(C) @derive(Copy)
+pub struct Wave14bSer177c60 {
+    pub src: [i32; 40] = [0i32; 40],
+    pub vec_begin: i32 = 1000i32,
+    pub vec_end: i32 = 1000i32,
+    pub vec_elem_ids: [i32; 16] = [0i32; 16],
+    pub src_word2_nonzero: bool = false,
+    pub type_code_value: i32 = 0i32,
+    pub stream_mode_zero: bool = true,
+    pub out: [i32; 64] = [0i32; 64],
+    pub raw: [i32; 64] = [0i32; 64],
+    pub out_len: i32 = 0i32,
+    pub type_code: i32 = 0i32,
+    pub vec_count_written: i32 = 0i32,
+}
+
+fn wave14b_bswap32(v: i32) -> i32 {
+    let u = v.to_u32()
+    let swapped = (u >> 24u32) | ((u >> 8u32) & 0xff00u32) | ((u & 0xff00u32) << 8u32) | (u << 24u32)
+    swapped.to_i32()
+}
+
+fn wave14b_ser_write_u32(mut s: Wave14bSer177c60, v: i32) {
+    if s.out_len >= 0i32 && s.out_len < 64i32 {
+        s.raw[s.out_len.to_u64()] = v
+        s.out[s.out_len.to_u64()] = if s.stream_mode_zero { wave14b_bswap32(v) } else { v }
+    }
+    s.out_len += 1i32
+}
+
+pub fn wave14b_serialize_00177c60(mut s: Wave14bSer177c60) {
+    if s.src_word2_nonzero { s.type_code = s.type_code_value } else { s.type_code = 0x40c0c0i32 }
+    wave14b_ser_write_u32(mut s, s.src[3])
+    let ve_count = if s.vec_end >= s.vec_begin { (s.vec_end - s.vec_begin) / 0x70i32 } else { 0i32 }
+    s.vec_count_written = ve_count
+    wave14b_ser_write_u32(mut s, ve_count)
+    let i = 0i32
+    while i < ve_count {
+        if i >= 0i32 && i < 16i32 {
+            wave14b_ser_write_u32(mut s, s.vec_elem_ids[i.to_u64()])
+        }
+        i += 1i32
+    }
+    let offs: [i32; 18] = [12i32, 13i32, 14i32, 16i32, 17i32, 18i32, 20i32, 21i32, 22i32, 24i32, 25i32, 26i32, 28i32, 29i32, 30i32, 32i32, 33i32, 34i32]
+    let j = 0i32
+    while j < 18i32 {
+        wave14b_ser_write_u32(mut s, s.src[offs[j.to_u64()].to_u64()])
+        j += 1i32
+    }
+}
+
+test "FUN_00177c60 byte-swapped stream, vector count and field order" {
+    let s = Wave14bSer177c60 {}
+    let i = 0i32
+    while i < 40i32 {
+        s.src[i.to_u64()] = 100i32 + i
+        i += 1i32
+    }
+    s.src[3] = 0x01020304i32
+    s.src[15] = 999i32
+    s.src[19] = 998i32
+    s.vec_end = 1000i32 + 0x70i32 * 3i32
+    s.vec_elem_ids[0] = 11i32
+    s.vec_elem_ids[1] = 22i32
+    s.vec_elem_ids[2] = 33i32
+    wave14b_serialize_00177c60(mut s)
+    assert s.type_code == 0x40c0c0i32
+    assert s.vec_count_written == 3i32
+    // 1 (0xc) + 1 (count) + 3 element ids + 18 fields, each through the
+    // FUN_002c8ac8 byte-swap writer
+    assert s.out_len == 23i32
+    assert s.raw[0] == 0x01020304i32 && s.out[0] == 0x04030201i32
+    assert s.raw[1] == 3i32 && s.out[1] == 0x03000000i32
+    assert s.raw[2] == 11i32 && s.raw[3] == 22i32 && s.raw[4] == 33i32 && s.raw[5] == 112i32
+    // fields begin at +0x30 (word 12); +0x3c (word 15) is skipped
+    assert s.raw[6] == 113i32 && s.raw[7] == 114i32 && s.raw[8] == 116i32
+    assert s.raw[22] == 134i32
+    let k = 0i32
+    while k < 23i32 {
+        assert s.raw[k.to_u64()] != 999i32 && s.raw[k.to_u64()] != 998i32
+        k += 1i32
+    }
+}
+
+test "FUN_00177c60 raw stream, typed code and empty vector" {
+    let s = Wave14bSer177c60 {}
+    s.stream_mode_zero = false
+    s.src_word2_nonzero = true
+    s.type_code_value = 0x11223344i32
+    s.src[3] = 0x01020304i32
+    s.vec_begin = 2000i32
+    s.vec_end = 2000i32
+    wave14b_serialize_00177c60(mut s)
+    assert s.type_code == 0x11223344i32
+    assert s.vec_count_written == 0i32
+    assert s.out_len == 20i32 && s.out[0] == 0x01020304i32 && s.raw[0] == 0x01020304i32 && s.out[1] == 0i32 && s.raw[2] == 0i32
+}
+
+/// FUN_001239f0: switch the message object to index param2.
+///   * Returns immediately when *(this+0x40) (word 16) or *(this+0x38)
+///     (word 14) is zero.
+///   * FUN_002af8f8(*(this+0x64), param2, 1) looks param2 up in the table
+///     at +0x64 (the parallel dict_keys/dict_vals arrays; first match
+///     wins, miss gives 0) and FUN_00123c60(this, found) runs: the found
+///     object becomes applied_obj here.
+///   * The slot at this+0x78+param2*8 (+4 more when param2 >= the current
+///     word at +0x48, i.e. word 30+2*param2 vs 31+2*param2) is passed to
+///     FUN_00124310 (which itself stores at +0xa0 only when +0x3c is
+///     non-zero and the slot value is non-zero), then +0x48 = param2.
+///   * A 0x38 event is allocated (FUN_002cebc0; from the next_event_id
+///     bump counter) and built by FUN_002c47b0(event, this, array):
+///     vtable 0x3f1960 at word 10, self at 11, this at 12 (attached to
+///     the event when non-zero), the 3-tuple array from
+///     FUN_002b00b8(...,3) (from next_array_id) at 13, and the array's
+///     refcount short (+10) incremented by the constructor.  The array
+///     holds ([this,4], [name(0x3f9918),5], [param2,0]) via FUN_002b7c80.
+///   * Each stack tuple is then refcount-released exactly as written:
+///     when its tag has bit 0x10, its refcount field is decremented and
+///     an old count of 1 destroys it (the *_destroyed flags).  The tags
+///     here are 4/5/0, so none fire; the array (refcount 1 from
+///     FUN_002b00b8, +1 from the constructor, -1 here) ends at 1 and is
+///     not destroyed, held by the event.
+///   * FUN_002c4730(*(this+0x34), event, 1) posts the event to
+///     posted_queue/posted_event/posted_flag.
+@repr(C) @derive(Copy)
+pub struct Wave14bMsg239f0 {
+    pub words: [i32; 48] = [0i32; 48],
+    pub obj_id: i32 = 4242i32,
+    pub dict_keys: [i32; 16] = [0i32; 16],
+    pub dict_vals: [i32; 16] = [0i32; 16],
+    pub dict_count: i32 = 0i32,
+    pub name_id: i32 = 555i32,
+    pub next_event_id: i32 = 9000i32,
+    pub next_array_id: i32 = 9500i32,
+    pub event_words: [i32; 16] = [0i32; 16],
+    pub array_ref: i32 = 1i32,
+    pub array_destroyed: bool = false,
+    pub obj_tag: i32 = 4i32,
+    pub name_tag: i32 = 5i32,
+    pub param_tag: i32 = 0i32,
+    pub obj_ref: i32 = 1i32,
+    pub name_ref: i32 = 1i32,
+    pub param_ref: i32 = 1i32,
+    pub obj_destroyed: bool = false,
+    pub name_destroyed: bool = false,
+    pub param_destroyed: bool = false,
+    pub applied_obj: i32 = 0i32,
+    pub posted_queue: i32 = 0i32,
+    pub posted_event: i32 = 0i32,
+    pub posted_flag: i32 = 0i32,
+}
+
+pub fn wave14b_switch_001239f0(mut s: Wave14bMsg239f0, param2: i32) {
+    if s.words[16] == 0i32 { return }
+    if s.words[14] == 0i32 { return }
+    let found = 0i32
+    let i = 0i32
+    while i < s.dict_count && i < 16i32 {
+        if found == 0i32 && s.dict_keys[i.to_u64()] == param2 { found = s.dict_vals[i.to_u64()] }
+        i += 1i32
+    }
+    s.applied_obj = found
+    let slot_word = if param2 < s.words[18] { 30i32 + 2i32 * param2 } else { 31i32 + 2i32 * param2 }
+    let slot_val = if slot_word >= 0i32 && slot_word < 48i32 { s.words[slot_word.to_u64()] } else { 0i32 }
+    if s.words[15] != 0i32 && slot_val != 0i32 {
+        s.words[40] = slot_val
+    }
+    s.words[18] = param2
+    let event_id = s.next_event_id
+    s.next_event_id += 0x38i32
+    s.event_words[0] = 0x3f18d8i32
+    s.event_words[10] = 0x3e7550i32
+    s.event_words[11] = event_id
+    s.event_words[12] = s.obj_id
+    let array_id = s.next_array_id
+    s.next_array_id += 0x20i32
+    s.event_words[13] = array_id
+    s.event_words[10] = 0x3f1960i32
+    s.array_ref += 1i32
+    let old_array_ref = s.array_ref
+    s.array_ref = old_array_ref - 1i32
+    if old_array_ref == 1i32 && array_id != 0i32 { s.array_destroyed = true }
+    if (s.param_tag & 0x10i32) != 0i32 {
+        let before = s.param_ref
+        s.param_ref = before - 1i32
+        if before == 1i32 { s.param_destroyed = true }
+    }
+    if (s.name_tag & 0x10i32) != 0i32 {
+        let before = s.name_ref
+        s.name_ref = before - 1i32
+        if before == 1i32 { s.name_destroyed = true }
+    }
+    if (s.obj_tag & 0x10i32) != 0i32 {
+        let before = s.obj_ref
+        s.obj_ref = before - 1i32
+        if before == 1i32 { s.obj_destroyed = true }
+    }
+    s.posted_queue = s.words[13]
+    s.posted_event = event_id
+    s.posted_flag = 1i32
+}
+
+fn wave14b_msg239f0_fixture() -> Wave14bMsg239f0 {
+    let s = Wave14bMsg239f0 {}
+    s.words[13] = 3131i32
+    s.words[14] = 1i32
+    s.words[15] = 1i32
+    s.words[16] = 1i32
+    s.words[18] = 5i32
+    // slots at +0x78: word 30+2p = 100+p, word 31+2p = 200+p; word 40
+    // (+0xa0, the applied-slot store) is left 0 by the fixture
+    s.words[30] = 100i32
+    s.words[31] = 200i32
+    s.words[32] = 101i32
+    s.words[33] = 201i32
+    s.words[34] = 102i32
+    s.words[35] = 202i32
+    s.words[36] = 103i32
+    s.words[37] = 203i32
+    s.words[38] = 104i32
+    s.words[39] = 204i32
+    s.words[41] = 205i32
+    s.words[44] = 107i32
+    s.words[45] = 207i32
+    s.dict_keys[0] = 2i32
+    s.dict_vals[0] = 777i32
+    s.dict_keys[1] = 7i32
+    s.dict_vals[1] = 888i32
+    s.dict_count = 2i32
+    s
+}
+
+test "FUN_001239f0 guards on +0x40 and +0x38 return before any work" {
+    let a = wave14b_msg239f0_fixture()
+    a.words[16] = 0i32
+    wave14b_switch_001239f0(mut a, 2i32)
+    assert a.applied_obj == 0i32 && a.posted_event == 0i32 && a.words[18] == 5i32 && a.event_words[10] == 0i32
+    let b = wave14b_msg239f0_fixture()
+    b.words[14] = 0i32
+    wave14b_switch_001239f0(mut b, 2i32)
+    assert b.applied_obj == 0i32 && b.posted_event == 0i32 && b.words[18] == 5i32 && b.event_words[10] == 0i32
+}
+
+test "FUN_001239f0 param below current reads even slot and builds event" {
+    let s = wave14b_msg239f0_fixture()
+    wave14b_switch_001239f0(mut s, 2i32)
+    assert s.applied_obj == 777i32
+    // even slot (word 34 = 102) is stored at +0xa0
+    assert s.words[40] == 102i32
+    assert s.words[18] == 2i32
+    assert s.event_words[0] == 0x3f18d8i32 && s.event_words[10] == 0x3f1960i32
+    assert s.event_words[11] == 9000i32 && s.event_words[12] == 4242i32 && s.event_words[13] == 9500i32
+    // array refcount: 1 at creation, +1 in the event constructor, -1 here
+    assert s.array_ref == 1i32 && s.array_destroyed == false && s.obj_destroyed == false && s.name_destroyed == false && s.param_destroyed == false
+    assert s.posted_queue == 3131i32 && s.posted_event == 9000i32 && s.posted_flag == 1i32 && s.next_event_id == 9000i32 + 0x38i32
+}
+
+test "FUN_001239f0 param at/above current reads odd slot; dict miss passes 0" {
+    let s = wave14b_msg239f0_fixture()
+    wave14b_switch_001239f0(mut s, 7i32)
+    assert s.applied_obj == 888i32
+    // odd slot (word 45 = 207) is stored at +0xa0
+    assert s.words[40] == 207i32 && s.words[18] == 7i32 && s.posted_event == 9000i32
+    let t = wave14b_msg239f0_fixture()
+    wave14b_switch_001239f0(mut t, 5i32)
+    // param2 == current (5) is not < current, so the +4 (odd) slot is used
+    assert t.applied_obj == 0i32
+    assert t.words[40] == 205i32 && t.posted_event == 9000i32
+}
+
+test "FUN_001239f0 slot store is gated by +0x3c inside the slot callee" {
+    let s = wave14b_msg239f0_fixture()
+    s.words[15] = 0i32
+    wave14b_switch_001239f0(mut s, 2i32)
+    assert s.words[40] == 0i32 && s.applied_obj == 777i32
+    assert s.words[18] == 2i32 && s.posted_event == 9000i32
+}
+
+/// FUN_00368de8: grow-insert engine for a vector of 16-byte elements
+/// (param1 = {begin, end, ?, capacity_end} words, param2 = insert point,
+/// param3 = fill element, param5 = fill count, param6 = 0 selects the
+/// tail copy; param4 is unused by the body).
+///   * new capacity in elements = count + max(count, fill_count), and
+///     FUN_002cec58 allocates that many * 0x10 bytes from the StlAlloc
+///     pointer (global flag zero) or *FUN_0036a830(); the allocation is
+///     bumped out of the arena at next_base (which then advances by the
+///     allocation size) and allocator_used holds the chosen id.
+///   * The prefix [begin, param2) is copied, then fill_count copies of
+///     *param3 (the count==1 case is written separately in the original,
+///     including its null-destination quirk: a null destination becomes
+///     0x10 and no copy happens), then -- only when param6 == 0 -- the
+///     tail [param2, end).  Copies are skipped while the destination
+///     pointer is null but the destination still advances.
+///   * The old buffer is freed with FUN_002cec98(capacity_bytes, begin):
+///     it is appended to freed_ptrs/freed_sizes here.  begin/end/
+///     capacity_end are replaced.
+/// The vector is a flat word buffer (4 words per element) with pos/fill
+/// as element indices; returns the new element count (destination advance).
+@repr(C) @derive(Copy)
+pub struct Wave14bVec368de8 {
+    pub buf: [i32; 64] = [0i32; 64],
+    pub count: i32 = 0i32,
+    pub capacity: i32 = 0i32,
+    pub old_base: i32 = 4000i32,
+    pub next_base: i32 = 5000i32,
+    pub begin_ptr: i32 = 4000i32,
+    pub end_ptr: i32 = 4000i32,
+    pub capacity_end_ptr: i32 = 4000i32,
+    pub alloc_ok: bool = true,
+    pub allocator_global_zero: bool = true,
+    pub stl_alloc_id: i32 = 111i32,
+    pub dyn_alloc_id: i32 = 222i32,
+    pub allocator_used: i32 = 0i32,
+    pub freed_ptrs: [i32; 4] = [0i32; 4],
+    pub freed_sizes: [i32; 4] = [0i32; 4],
+    pub freed_len: i32 = 0i32,
+}
+
+pub fn wave14b_grow_insert_00368de8(mut s: Wave14bVec368de8, pos: i32, fill_elem: [i32; 4], fill_count: i32, param6: i32) -> i32 {
+    let count = s.count
+    let max_cf = if fill_count <= count { count } else { fill_count }
+    let new_cap = count + max_cf
+    s.allocator_used = if s.allocator_global_zero { s.stl_alloc_id } else { s.dyn_alloc_id }
+    let alloc_base = s.next_base
+    s.next_base = s.next_base + new_cap * 0x10i32
+    let tmp: [i32; 64] = [0i32; 64]
+    let dest_ptr = if s.alloc_ok { alloc_base } else { 0i32 }
+    let dest_idx = 0i32
+    let i = 0i32
+    while i < pos {
+        if dest_ptr != 0i32 && dest_idx >= 0i32 && dest_idx < 16i32 && i >= 0i32 && i < count {
+            let w = 0i32
+            while w < 4i32 {
+                tmp[(dest_idx * 4i32 + w).to_u64()] = s.buf[(i * 4i32 + w).to_u64()]
+                w += 1i32
+            }
+        }
+        dest_ptr += 0x10i32
+        dest_idx += 1i32
+        i += 1i32
+    }
+    if fill_count == 1i32 {
+        if dest_ptr == 0i32 {
+            dest_ptr = 0x10i32
+        } else {
+            if dest_idx >= 0i32 && dest_idx < 16i32 {
+                let w = 0i32
+                while w < 4i32 {
+                    tmp[(dest_idx * 4i32 + w).to_u64()] = fill_elem[w.to_u64()]
+                    w += 1i32
+                }
+            }
+            dest_ptr += 0x10i32
+            dest_idx += 1i32
+        }
+    } else {
+        let j = 0i32
+        while j < fill_count {
+            if dest_ptr != 0i32 && dest_idx >= 0i32 && dest_idx < 16i32 {
+                let w = 0i32
+                while w < 4i32 {
+                    tmp[(dest_idx * 4i32 + w).to_u64()] = fill_elem[w.to_u64()]
+                    w += 1i32
+                }
+            }
+            dest_ptr += 0x10i32
+            dest_idx += 1i32
+            j += 1i32
+        }
+    }
+    if param6 == 0i32 {
+        let k = pos
+        while k < count {
+            if dest_ptr != 0i32 && dest_idx >= 0i32 && dest_idx < 16i32 {
+                let w = 0i32
+                while w < 4i32 {
+                    tmp[(dest_idx * 4i32 + w).to_u64()] = s.buf[(k * 4i32 + w).to_u64()]
+                    w += 1i32
+                }
+            }
+            dest_ptr += 0x10i32
+            dest_idx += 1i32
+            k += 1i32
+        }
+    }
+    if s.freed_len >= 0i32 && s.freed_len < 4i32 {
+        s.freed_ptrs[s.freed_len.to_u64()] = s.old_base
+        s.freed_sizes[s.freed_len.to_u64()] = s.capacity * 0x10i32
+    }
+    s.freed_len += 1i32
+    if s.alloc_ok {
+        s.buf = tmp
+        s.begin_ptr = alloc_base
+        s.old_base = alloc_base
+    } else {
+        s.begin_ptr = 0i32
+    }
+    s.end_ptr = dest_ptr
+    s.capacity_end_ptr = s.begin_ptr + new_cap * 0x10i32
+    s.capacity = new_cap
+    s.count = dest_idx
+    dest_idx
+}
+
+fn wave14b_vec368de8_fixture() -> Wave14bVec368de8 {
+    let s = Wave14bVec368de8 {}
+    s.count = 3i32
+    s.capacity = 4i32
+    s.buf[0] = 1i32
+    s.buf[1] = 10i32
+    s.buf[4] = 2i32
+    s.buf[5] = 20i32
+    s.buf[8] = 3i32
+    s.buf[9] = 30i32
+    s.end_ptr = 4000i32 + 48i32
+    s.capacity_end_ptr = 4000i32 + 64i32
+    s
+}
+
+test "FUN_00368de8 grow insert in middle copies prefix, fill and tail" {
+    let s = wave14b_vec368de8_fixture()
+    let fill: [i32; 4] = [99i32, 90i32, 91i32, 92i32]
+    let n = wave14b_grow_insert_00368de8(mut s, 1i32, fill, 2i32, 0i32)
+    assert n == 5i32 && s.count == 5i32 && s.capacity == 6i32
+    assert s.allocator_used == 111i32 && s.next_base == 5000i32 + 96i32
+    assert s.buf[0] == 1i32 && s.buf[4] == 99i32 && s.buf[5] == 90i32 && s.buf[8] == 99i32 && s.buf[12] == 2i32 && s.buf[16] == 3i32
+    assert s.freed_len == 1i32 && s.freed_sizes[0] == 64i32 && s.freed_ptrs[0] == 4000i32
+    assert s.begin_ptr == 5000i32 && s.end_ptr == 5000i32 + 80i32 && s.capacity_end_ptr == 5000i32 + 96i32
+}
+
+test "FUN_00368de8 nonzero param6 drops the tail; fill below count doubles capacity" {
+    let s = wave14b_vec368de8_fixture()
+    s.allocator_global_zero = false
+    let fill: [i32; 4] = [99i32, 90i32, 91i32, 92i32]
+    let n = wave14b_grow_insert_00368de8(mut s, 1i32, fill, 4i32, 7i32)
+    assert n == 5i32 && s.count == 5i32 && s.allocator_used == 222i32 && s.capacity == 7i32
+    assert s.buf[0] == 1i32 && s.buf[4] == 99i32 && s.buf[16] == 99i32
+    let t = wave14b_vec368de8_fixture()
+    t.count = 4i32
+    t.capacity = 4i32
+    t.buf[12] = 4i32
+    let m = wave14b_grow_insert_00368de8(mut t, 4i32, fill, 1i32, 0i32)
+    assert m == 5i32 && t.capacity == 8i32 && t.capacity_end_ptr == t.begin_ptr + 128i32 && t.buf[16] == 99i32
+}
+
+test "FUN_00368de8 failed allocation keeps destination arithmetic incl. fill-1 quirk" {
+    let s = wave14b_vec368de8_fixture()
+    s.alloc_ok = false
+    let fill: [i32; 4] = [99i32, 90i32, 91i32, 92i32]
+    let n = wave14b_grow_insert_00368de8(mut s, 0i32, fill, 1i32, 0i32)
+    // null dest at fill time becomes 0x10 with no copy; tail advances 3 more
+    assert n == 3i32 && s.count == 3i32 && s.capacity == 6i32
+    assert s.begin_ptr == 0i32 && s.end_ptr == 64i32 && s.capacity_end_ptr == 96i32
+    // the new buffer is discarded, the old contents stay in place
+    assert s.buf[0] == 1i32 && s.buf[4] == 2i32 && s.freed_len == 1i32 && s.freed_ptrs[0] == 4000i32 && s.next_base == 5000i32 + 96i32
+}
+
+/// FUN_002fd250: wire the 32 MiB memory tables (called when the memory
+/// size is 0x2000000).  Counts A/B/C come from DAT_003e0498/9c/a0.
+///   * FUN_002f7b68(0x460b38, A-1, A, A+B-1, A+B, A+B+C-1) is logged into
+///     diag_code/diag_args, Wired is zeroed and a SYNC(0x10) issued
+///     (synced set).
+///   * Each stage walks its 4-word entry table (PTR_DAT_003e04a8/ac/b0)
+///     calling RFU086_WaitEvnetFlag(global_index, e0, e1, e2, e3); the
+///     four arguments are stored in the event table at slot
+///     global_index (event_a..event_d, event_count slots): A entries,
+///     then B more (cumulative bound A+B), Wired = A+B is stored to
+///     DAT_003e04a4, then -- only when C > 0 -- C more.
+///   * Before each stage, a cumulative bound over 0x30 is fatal in the
+///     original: FUN_002f7b68(0x460b70/460b88/460ba0) then
+///     FUN_002fbe78(1), which calls _Exit(1).  Here exited is set with
+///     exit_code 1, processing stops, and the return is the bound in
+///     hand (the real code never returns on that path).
+///   * The result is WiredBytes = (entries wired before padding) *
+///     0x2000; remaining slots up to 0x30 are padded with
+///     WaitEvnetFlag(i, 0, i*0x2000 - 0x20000000, 0, 0).
+/// Tables are 128-word arrays (32 tuples); entries beyond the storage
+/// read as zero while index counting stays exact.
+@repr(C) @derive(Copy)
+pub struct Wave14bMem2fd250 {
+    pub count_a: i32 = 0i32,
+    pub count_b: i32 = 0i32,
+    pub count_c: i32 = 0i32,
+    pub table_a: [i32; 128] = [0i32; 128],
+    pub table_b: [i32; 128] = [0i32; 128],
+    pub table_c: [i32; 128] = [0i32; 128],
+    pub wired: i32 = 0i32,
+    pub out_4a4: i32 = 0i32,
+    pub diag_code: i32 = 0i32,
+    pub diag_args: [i32; 5] = [0i32; 5],
+    pub err_codes: [i32; 4] = [0i32; 4],
+    pub err_count: i32 = 0i32,
+    pub exit_code: i32 = 0i32,
+    pub exited: bool = false,
+    pub synced: bool = false,
+    pub event_a: [i32; 64] = [0i32; 64],
+    pub event_b: [i32; 64] = [0i32; 64],
+    pub event_c: [i32; 64] = [0i32; 64],
+    pub event_d: [i32; 64] = [0i32; 64],
+    pub event_count: i32 = 0i32,
+}
+
+fn wave14b_mem_entry(table: [i32; 128], idx: i32, lane: i32) -> i32 {
+    let p = idx * 4i32 + lane
+    if p >= 0i32 && p < 128i32 { table[p.to_u64()] } else { 0i32 }
+}
+
+fn wave14b_mem_wait(mut s: Wave14bMem2fd250, idx: i32, a0: i32, a1: i32, a2: i32, a3: i32) {
+    if idx >= 0i32 && idx < 64i32 {
+        s.event_a[idx.to_u64()] = a0
+        s.event_b[idx.to_u64()] = a1
+        s.event_c[idx.to_u64()] = a2
+        s.event_d[idx.to_u64()] = a3
+    }
+    if idx + 1i32 > s.event_count { s.event_count = idx + 1i32 }
+}
+
+fn wave14b_mem_fatal(mut s: Wave14bMem2fd250, code: i32) {
+    if s.err_count >= 0i32 && s.err_count < 4i32 { s.err_codes[s.err_count.to_u64()] = code }
+    s.err_count += 1i32
+    s.exit_code = 1i32
+    s.exited = true
+}
+
+pub fn wave14b_mem_init_002fd250(mut s: Wave14bMem2fd250) -> i32 {
+    let a = s.count_a
+    let b = s.count_b
+    let c = s.count_c
+    let sum_ab = a + b
+    s.diag_code = 0x460b38i32
+    s.diag_args[0] = a - 1i32
+    s.diag_args[1] = a
+    s.diag_args[2] = sum_ab - 1i32
+    s.diag_args[3] = sum_ab
+    s.diag_args[4] = sum_ab + c - 1i32
+    s.wired = 0i32
+    s.synced = true
+    let idx = 0i32
+    let target = a
+    if target > 0x30i32 {
+        wave14b_mem_fatal(mut s, 0x460b70i32)
+        return target
+    }
+    let stage_i = 0i32
+    while idx < target {
+        wave14b_mem_wait(mut s, idx, wave14b_mem_entry(s.table_a, stage_i, 0i32), wave14b_mem_entry(s.table_a, stage_i, 1i32), wave14b_mem_entry(s.table_a, stage_i, 2i32), wave14b_mem_entry(s.table_a, stage_i, 3i32))
+        idx += 1i32
+        stage_i += 1i32
+    }
+    target = idx + b
+    if target > 0x30i32 {
+        wave14b_mem_fatal(mut s, 0x460b88i32)
+        return target
+    }
+    stage_i = 0i32
+    while idx < target {
+        wave14b_mem_wait(mut s, idx, wave14b_mem_entry(s.table_b, stage_i, 0i32), wave14b_mem_entry(s.table_b, stage_i, 1i32), wave14b_mem_entry(s.table_b, stage_i, 2i32), wave14b_mem_entry(s.table_b, stage_i, 3i32))
+        idx += 1i32
+        stage_i += 1i32
+    }
+    s.wired = idx
+    s.synced = true
+    s.out_4a4 = s.wired
+    if c > 0i32 {
+        target = s.wired + c
+        if target > 0x30i32 {
+            wave14b_mem_fatal(mut s, 0x460ba0i32)
+            return target
+        }
+        stage_i = 0i32
+        while idx < target {
+            wave14b_mem_wait(mut s, idx, wave14b_mem_entry(s.table_c, stage_i, 0i32), wave14b_mem_entry(s.table_c, stage_i, 1i32), wave14b_mem_entry(s.table_c, stage_i, 2i32), wave14b_mem_entry(s.table_c, stage_i, 3i32))
+            idx += 1i32
+            stage_i += 1i32
+        }
+    }
+    let ret = idx * 0x2000i32
+    if idx < 0x30i32 {
+        let addr = idx * 0x2000i32 - 0x20000000i32
+        while idx < 0x30i32 {
+            wave14b_mem_wait(mut s, idx, 0i32, addr, 0i32, 0i32)
+            addr += 0x2000i32
+            idx += 1i32
+        }
+    }
+    ret
+}
+
+test "FUN_002fd250 wires A+B+C tables then pads to 48 slots" {
+    let s = Wave14bMem2fd250 {}
+    s.wired = 77i32
+    s.count_a = 2i32
+    s.count_b = 1i32
+    s.count_c = 2i32
+    s.table_a[0] = 101i32
+    s.table_a[1] = 102i32
+    s.table_a[2] = 103i32
+    s.table_a[3] = 104i32
+    s.table_a[4] = 105i32
+    s.table_b[0] = 201i32
+    s.table_b[1] = 202i32
+    s.table_c[7] = 304i32
+    let r = wave14b_mem_init_002fd250(mut s)
+    assert r == 5i32 * 0x2000i32
+    assert s.diag_code == 0x460b38i32
+    assert s.diag_args[0] == 1i32 && s.diag_args[1] == 2i32 && s.diag_args[2] == 2i32 && s.diag_args[3] == 3i32 && s.diag_args[4] == 4i32
+    assert s.synced == true && s.wired == 3i32 && s.out_4a4 == 3i32 && s.exited == false
+    assert s.event_count == 48i32
+    assert s.event_a[0] == 101i32 && s.event_b[0] == 102i32 && s.event_c[0] == 103i32 && s.event_d[0] == 104i32
+    assert s.event_a[1] == 105i32
+    assert s.event_a[2] == 201i32 && s.event_b[2] == 202i32
+    assert s.event_a[3] == 0i32
+    assert s.event_d[4] == 304i32
+    // padding: slot 5, address 5*0x2000 - 0x20000000 = -0x1fff6000-ish
+    assert s.event_a[5] == 0i32 && s.event_b[5] == 5i32 * 0x2000i32 - 0x20000000i32 && s.event_c[5] == 0i32
+    assert s.event_b[47] == 47i32 * 0x2000i32 - 0x20000000i32
+}
+
+test "FUN_002fd250 zero C skips third table; full 48 needs no padding" {
+    let s = Wave14bMem2fd250 {}
+    s.count_a = 48i32
+    s.count_b = 0i32
+    s.count_c = 0i32
+    let r = wave14b_mem_init_002fd250(mut s)
+    assert r == 48i32 * 0x2000i32 && s.event_count == 48i32 && s.wired == 48i32 && s.out_4a4 == 48i32 && s.exited == false
+    let t = Wave14bMem2fd250 {}
+    t.count_a = 1i32
+    t.count_b = 0i32
+    t.count_c = 0i32
+    let r2 = wave14b_mem_init_002fd250(mut t)
+    assert r2 == 0x2000i32 && t.event_count == 48i32 && t.wired == 1i32 && t.event_b[47] == 47i32 * 0x2000i32 - 0x20000000i32
+}
+
+test "FUN_002fd250 cumulative bound over 48 is fatal before that stage" {
+    let s = Wave14bMem2fd250 {}
+    s.count_a = 49i32
+    let r = wave14b_mem_init_002fd250(mut s)
+    assert r == 49i32 && s.exited == true && s.exit_code == 1i32
+    assert s.err_count == 1i32 && s.err_codes[0] == 0x460b70i32 && s.event_count == 0i32 && s.wired == 0i32
+    let t = Wave14bMem2fd250 {}
+    t.count_a = 30i32
+    t.count_b = 19i32
+    let r2 = wave14b_mem_init_002fd250(mut t)
+    assert r2 == 49i32 && t.exited == true && t.err_codes[0] == 0x460b88i32 && t.event_count == 30i32
+    let u = Wave14bMem2fd250 {}
+    u.count_a = 20i32
+    u.count_b = 20i32
+    u.count_c = 9i32
+    let r3 = wave14b_mem_init_002fd250(mut u)
+    assert r3 == 49i32 && u.exited == true && u.err_codes[0] == 0x460ba0i32
+    assert u.event_count == 40i32 && u.wired == 40i32 && u.out_4a4 == 40i32
+}
+
+/// FUN_0020e270: lazy-resolve a facet of *param1 and, when the inner object
+/// at *param1 has a non-zero +4 field, build param1[0xd] from a named entry.
+///   * Once (DAT_004707c0 == 0): resolve string 0x42b658 via FUN_002d34d0,
+///     DAT_004707bc = 0x3e1338, allocate the 2-tuple array
+///     FUN_002b00b8(FUN_002d1688(0x10,0x10,0x42b3c8), 2) into DAT_004707b8
+///     with tuple1 = (resolved string, tag 5) via FUN_002b7c80, set the
+///     flag, and register 0x20e220 with FUN_00305f40.  (Tag 5 has no 0x10
+///     bit, so the tuple's refcount-release check does not fire.)
+///   * FUN_002c1b30(&cast, *param1, DAT_004707b8, 0) casts the object; the
+///     result tuple is refcount-released when its tag has bit 0x10
+///     (decrement, destroy on old==1 with a non-null pointer).  Either way
+///     the working object is *param1.
+///   * When *(inner+4) != 0: lazily resolve strings 0x42b660 (DAT_004707c8,
+///     flag cc) and 0x42b670 (DAT_004707d0, flag d4); initialise a stack
+///     string (FUN_002d21a8, word at +8 = 0x3e11f8); look the entry up with
+///     FUN_002afa10(inner+4, DAT_004707d0, 0); on a hit append
+///     (FUN_002a34b8(entry[1]), FUN_002b7898(entry[2], entry)) with
+///     FUN_002cad80; when the resulting string's first byte is non-zero,
+///     param1[0xd] = FUN_002bdfe8(FUN_002d1688(0x7c,0x7c,0x42b418), stack,
+///     0,0,0,0); finally FUN_002d23e0(stack, 2) destroys the stack string.
+/// The cast tuple is cast_ptr/cast_tag/cast_tuple_ref; the entry lookup
+/// (FUN_002afa10) searches entry_dicts by inner_f4, the append
+/// (FUN_002cad80) writes the entry name first byte into stack_bytes,
+/// allocations bump next_array_ptr/next_create_id, and the 0x20e220
+/// registration appends to handlers.
+@repr(C) @derive(Copy)
+pub struct Wave14bCast20e270 {
+    pub words: [i32; 16] = [0i32; 16],
+    pub inner_f4: i32 = 0i32,
+    pub global_c0: bool = false,
+    pub global_bc: i32 = 0i32,
+    pub global_b8_data: i32 = 0i32,
+    pub global_b8_tuple1_val: i32 = 0i32,
+    pub global_b8_tuple1_tag: i32 = 0i32,
+    pub global_cc: bool = false,
+    pub global_c8_str: i32 = 0i32,
+    pub global_d4: bool = false,
+    pub global_d0_str: i32 = 0i32,
+    pub str_42b658: i32 = 1001i32,
+    pub str_42b660: i32 = 1002i32,
+    pub str_42b670: i32 = 1003i32,
+    pub next_array_ptr: i32 = 7000i32,
+    pub handlers: [i32; 8] = [0i32; 8],
+    pub handler_count: i32 = 0i32,
+    pub cast_ptr: i32 = 0i32,
+    pub cast_tag: i32 = 0i32,
+    pub cast_tuple_ref: i32 = 1i32,
+    pub cast_destroyed: bool = false,
+    pub entry_dicts: [i32; 4] = [0i32; 4],
+    pub entry_w1s: [i32; 4] = [0i32; 4],
+    pub entry_w2s: [i32; 4] = [0i32; 4],
+    pub entry_name_firsts: [i32; 4] = [0i32; 4],
+    pub entry_count: i32 = 0i32,
+    pub stack_bytes: [i32; 4] = [0i32; 4],
+    pub stack_len: i32 = 0i32,
+    pub next_create_id: i32 = 8008i32,
+    pub stack_word8: i32 = 0i32,
+}
+
+pub fn wave14b_cast_attach_0020e270(mut s: Wave14bCast20e270) {
+    if !s.global_c0 {
+        let resolved = s.str_42b658
+        s.global_bc = 0x3e1338i32
+        s.global_b8_data = s.next_array_ptr
+        s.next_array_ptr += 0x10i32
+        s.global_b8_tuple1_val = resolved
+        s.global_b8_tuple1_tag = 5i32
+        s.global_c0 = true
+        if s.handler_count < 8i32 {
+            s.handlers[s.handler_count.to_u64()] = 0x20e220i32
+            s.handler_count += 1i32
+        }
+    }
+    if (s.cast_tag & 0x10i32) != 0i32 {
+        let before = s.cast_tuple_ref
+        s.cast_tuple_ref = before - 1i32
+        if before == 1i32 && s.cast_ptr != 0i32 {
+            s.cast_destroyed = true
+            s.cast_ptr = 0i32
+        }
+    }
+    if s.inner_f4 != 0i32 {
+        if !s.global_cc {
+            s.global_c8_str = s.str_42b660
+            s.global_cc = true
+        }
+        if !s.global_d4 {
+            s.global_d0_str = s.str_42b670
+            s.global_d4 = true
+        }
+        s.stack_word8 = 0x3e11f8i32
+        s.stack_len = 0i32
+        s.stack_bytes[0] = 0i32
+        let ei = 0i32
+        let mut_found = false
+        while ei < s.entry_count && ei < 4i32 {
+            if !mut_found && s.entry_dicts[ei.to_u64()] == s.inner_f4 {
+                mut_found = true
+                if s.stack_len < 1i32 {
+                    s.stack_bytes[s.stack_len.to_u64()] = s.entry_name_firsts[ei.to_u64()]
+                    s.stack_len += 1i32
+                }
+            }
+            ei += 1i32
+        }
+        if s.stack_len > 0i32 && s.stack_bytes[0] != 0i32 {
+            s.words[13] = s.next_create_id
+            s.next_create_id += 0x7ci32
+        }
+        s.stack_len = 0i32
+        s.stack_bytes[0] = 0i32
+        s.stack_word8 = 0i32
+    }
+}
+
+test "FUN_0020e270 cold init registers globals; zero inner+4 skips lookup" {
+    let s = Wave14bCast20e270 {}
+    s.words[0] = 6001i32
+    s.words[13] = 424242i32
+    wave14b_cast_attach_0020e270(mut s)
+    assert s.global_c0 == true && s.global_bc == 0x3e1338i32 && s.global_b8_data == 7000i32 && s.next_array_ptr == 7016i32
+    assert s.global_b8_tuple1_val == 1001i32 && s.global_b8_tuple1_tag == 5i32
+    assert s.handler_count == 1i32 && s.handlers[0] == 0x20e220i32
+    assert s.cast_destroyed == false && s.cast_tuple_ref == 1i32
+    assert s.global_cc == false && s.global_d4 == false && s.stack_word8 == 0i32 && s.words[13] == 424242i32
+}
+
+test "FUN_0020e270 warm cast with entry creates param word 0xd" {
+    let s = Wave14bCast20e270 {}
+    s.global_c0 = true
+    s.words[0] = 6001i32
+    s.inner_f4 = 6002i32
+    s.entry_dicts[0] = 6002i32
+    s.entry_w1s[0] = 701i32
+    s.entry_w2s[0] = 702i32
+    s.entry_name_firsts[0] = 65i32
+    s.entry_count = 1i32
+    wave14b_cast_attach_0020e270(mut s)
+    assert s.handler_count == 0i32 && s.next_array_ptr == 7000i32
+    assert s.global_cc == true && s.global_c8_str == 1002i32 && s.global_d4 == true && s.global_d0_str == 1003i32
+    assert s.words[13] == 8008i32 && s.next_create_id == 8008i32 + 0x7ci32
+    assert s.stack_len == 0i32 && s.stack_word8 == 0i32 && s.entry_w1s[0] == 701i32
+}
+
+test "FUN_0020e270 lookup miss or empty text leaves word 0xd untouched" {
+    let s = Wave14bCast20e270 {}
+    s.global_c0 = true
+    s.words[0] = 6001i32
+    s.words[13] = 424242i32
+    s.inner_f4 = 6002i32
+    wave14b_cast_attach_0020e270(mut s)
+    assert s.global_cc == true && s.global_d4 == true && s.entry_count == 0i32
+    assert s.words[13] == 424242i32 && s.next_create_id == 8008i32 && s.stack_len == 0i32
+    let t = Wave14bCast20e270 {}
+    t.global_c0 = true
+    t.words[0] = 6001i32
+    t.words[13] = 424242i32
+    t.inner_f4 = 6002i32
+    t.entry_dicts[0] = 6002i32
+    t.entry_name_firsts[0] = 0i32
+    t.entry_count = 1i32
+    wave14b_cast_attach_0020e270(mut t)
+    assert t.words[13] == 424242i32 && t.next_create_id == 8008i32 && t.stack_len == 0i32
+}
+
+test "FUN_0020e270 cast tuple release decrements and destroys only on old==1" {
+    let s = Wave14bCast20e270 {}
+    s.global_c0 = true
+    s.words[0] = 6001i32
+    s.cast_tag = 0x10i32
+    s.cast_ptr = 9009i32
+    s.cast_tuple_ref = 1i32
+    wave14b_cast_attach_0020e270(mut s)
+    assert s.cast_tuple_ref == 0i32 && s.cast_destroyed == true && s.cast_ptr == 0i32
+    let t = Wave14bCast20e270 {}
+    t.global_c0 = true
+    t.words[0] = 6001i32
+    t.cast_tag = 0x10i32
+    t.cast_ptr = 9009i32
+    t.cast_tuple_ref = 3i32
+    wave14b_cast_attach_0020e270(mut t)
+    assert t.cast_tuple_ref == 2i32 && t.cast_destroyed == false && t.cast_ptr == 9009i32
+    let u = Wave14bCast20e270 {}
+    u.global_c0 = true
+    u.words[0] = 6001i32
+    u.cast_tag = 0x10i32
+    u.cast_ptr = 0i32
+    u.cast_tuple_ref = 1i32
+    wave14b_cast_attach_0020e270(mut u)
+    assert u.cast_tuple_ref == 0i32 && u.cast_destroyed == false
+}
+
+/// FUN_003a4ab0: partial-sort core over 80-byte (20-word) elements, key at
+/// word 16 (+0x40).  Element counts come from byte differences via the
+/// * -0x33333333 >> 4 magic (computed by wave14b_elem_count80, exact for
+/// the 80-byte stride).  The body itself:
+///   * FUN_003a4928(begin, middle, 0) heapifies the prefix: if the prefix
+///     count is over 1, each index from (count-2)/2 down to 0 is saved and
+///     adjusted (sifted) within the prefix.
+///   * For each element at or after middle while it is before last: when
+///     its key is below the root key, the element is saved, the root
+///     element is copied over it (all 20 words), and the saved element is
+///     adjusted from the root within the prefix count.
+///   * When the prefix count is over 1, repeatedly FUN_003a49f0(begin,
+///     current_end, 0) -- save the last prefix element, copy the root over
+///     it, adjust the saved element in the shrunken prefix -- and step the
+///     end back until one element remains.  Net effect (partial_sort):
+///     the middle smallest elements end sorted ascending in the prefix.
+/// The adjust/pop helpers below implement FUN_003a4738/FUN_003a49f0 inline
+/// with whole-element copies (the library __adjust_heap hole method:
+/// descend through larger children, then bubble the saved element up).
+@repr(C) @derive(Copy)
+pub struct Wave14bHeap3a4ab0 {
+    pub elems: [i32; 240] = [0i32; 240],
+}
+
+pub fn wave14b_elem_count80(diff_bytes: i32) -> i32 {
+    if diff_bytes >= 0i32 { diff_bytes / 80i32 } else { 0i32 }
+}
+
+fn wave14b_heap_key(s: Wave14bHeap3a4ab0, idx: i32) -> i32 {
+    s.elems[(idx * 20i32 + 16i32).to_u64()]
+}
+
+fn wave14b_copy_elem80(mut s: Wave14bHeap3a4ab0, dst: i32, src: i32) {
+    let w = 0i32
+    while w < 20i32 {
+        s.elems[(dst * 20i32 + w).to_u64()] = s.elems[(src * 20i32 + w).to_u64()]
+        w += 1i32
+    }
+}
+
+fn wave14b_saved_elem80(s: Wave14bHeap3a4ab0, idx: i32) -> [i32; 20] {
+    let out: [i32; 20] = [0i32; 20]
+    let w = 0i32
+    while w < 20i32 {
+        out[w.to_u64()] = s.elems[(idx * 20i32 + w).to_u64()]
+        w += 1i32
+    }
+    out
+}
+
+fn wave14b_put_saved80(mut s: Wave14bHeap3a4ab0, idx: i32, saved: [i32; 20]) {
+    let w = 0i32
+    while w < 20i32 {
+        s.elems[(idx * 20i32 + w).to_u64()] = saved[w.to_u64()]
+        w += 1i32
+    }
+}
+
+fn wave14b_adjust_heap80(mut s: Wave14bHeap3a4ab0, start: i32, count: i32, saved: [i32; 20]) {
+    let hole = start
+    let second = hole * 2i32 + 2i32
+    while second < count {
+        let chosen = second
+        if wave14b_heap_key(s, second) < wave14b_heap_key(s, second - 1i32) { chosen = second - 1i32 }
+        wave14b_copy_elem80(mut s, hole, chosen)
+        hole = chosen
+        second = hole * 2i32 + 2i32
+    }
+    let parent = (hole - 1i32) / 2i32
+    if second == count {
+        let hole_final = second - 1i32
+        wave14b_copy_elem80(mut s, hole, hole_final)
+        parent = (hole_final - 1i32) / 2i32
+        hole = hole_final
+    }
+    let bubbling = start < hole
+    while bubbling {
+        if wave14b_heap_key(s, parent) < saved[16] {
+            wave14b_copy_elem80(mut s, hole, parent)
+            hole = parent
+            if hole <= start {
+                bubbling = false
+            } else {
+                parent = (hole - 1i32) / 2i32
+            }
+        } else {
+            bubbling = false
+        }
+    }
+    wave14b_put_saved80(mut s, hole, saved)
+}
+
+fn wave14b_pop_heap80(mut s: Wave14bHeap3a4ab0, end: i32) {
+    let saved = wave14b_saved_elem80(s, end - 1i32)
+    wave14b_copy_elem80(mut s, end - 1i32, 0i32)
+    wave14b_adjust_heap80(mut s, 0i32, end - 1i32, saved)
+}
+
+pub fn wave14b_partial_sort_003a4ab0(mut s: Wave14bHeap3a4ab0, middle: i32, last: i32) {
+    if middle > 1i32 {
+        let idx = (middle - 2i32) / 2i32
+        while true {
+            let saved = wave14b_saved_elem80(s, idx)
+            wave14b_adjust_heap80(mut s, idx, middle, saved)
+            if idx == 0i32 { break }
+            idx -= 1i32
+        }
+    }
+    if middle < last {
+        let key = wave14b_heap_key(s, middle)
+        let idx = middle
+        while true {
+            if key < wave14b_heap_key(s, 0i32) {
+                let saved = wave14b_saved_elem80(s, idx)
+                wave14b_copy_elem80(mut s, idx, 0i32)
+                wave14b_adjust_heap80(mut s, 0i32, middle, saved)
+            }
+            if last <= idx + 1i32 { break }
+            key = wave14b_heap_key(s, idx + 1i32)
+            idx += 1i32
+        }
+    }
+    if middle > 1i32 {
+        let cur_end = middle
+        while cur_end > 1i32 {
+            wave14b_pop_heap80(mut s, cur_end)
+            cur_end -= 1i32
+        }
+    }
+}
+
+fn wave14b_heap_fixture(keys: [i32; 6], n: i32) -> Wave14bHeap3a4ab0 {
+    let s = Wave14bHeap3a4ab0 {}
+    let i = 0i32
+    while i < n {
+        s.elems[(i * 20i32).to_u64()] = 10i32 + i * 10i32
+        s.elems[(i * 20i32 + 16i32).to_u64()] = keys[i.to_u64()]
+        s.elems[(i * 20i32 + 17i32).to_u64()] = 1000i32 + i
+        s.elems[(i * 20i32 + 19i32).to_u64()] = 2000i32 + i
+        i += 1i32
+    }
+    s
+}
+
+test "FUN_003a4ab0 byte-count magic helper matches 80-byte stride" {
+    assert wave14b_elem_count80(0i32) == 0i32
+    assert wave14b_elem_count80(80i32) == 1i32
+    assert wave14b_elem_count80(240i32) == 3i32
+    assert wave14b_elem_count80(800i32) == 10i32
+}
+
+test "FUN_003a4ab0 partial sort: smallest middle sorted, rest displaced" {
+    let s = wave14b_heap_fixture([5i32, 1i32, 4i32, 2i32, 6i32, 3i32], 6i32)
+    wave14b_partial_sort_003a4ab0(mut s, 3i32, 6i32)
+    // prefix: keys 1,2,3 ascending with their original element ids
+    assert wave14b_heap_key(s, 0i32) == 1i32 && s.elems[0] == 20i32
+    assert wave14b_heap_key(s, 1i32) == 2i32 && s.elems[20] == 40i32
+    assert wave14b_heap_key(s, 2i32) == 3i32 && s.elems[40] == 60i32
+    // suffix holds the remaining elements (keys 5,6,4 in algorithm order)
+    assert wave14b_heap_key(s, 3i32) == 5i32 && s.elems[60] == 10i32
+    assert wave14b_heap_key(s, 4i32) == 6i32 && s.elems[80] == 50i32
+    assert wave14b_heap_key(s, 5i32) == 4i32 && s.elems[100] == 30i32
+    // whole elements move together: tail words follow the key/id
+    assert s.elems[2 * 20 + 19] == 2005i32 && s.elems[4 * 20 + 17] == 1004i32
+}
+
+test "FUN_003a4ab0 middle == last fully sorts via heapify plus pops" {
+    let s = wave14b_heap_fixture([3i32, 1i32, 2i32, 0i32, 0i32, 0i32], 3i32)
+    wave14b_partial_sort_003a4ab0(mut s, 3i32, 3i32)
+    assert wave14b_heap_key(s, 0i32) == 1i32 && wave14b_heap_key(s, 1i32) == 2i32 && wave14b_heap_key(s, 2i32) == 3i32
+    assert s.elems[0] == 20i32 && s.elems[20] == 30i32 && s.elems[40] == 10i32
+}
+
+test "FUN_003a4ab0 middle of one displaces a smaller suffix element only" {
+    let s = wave14b_heap_fixture([9i32, 7i32, 0i32, 0i32, 0i32, 0i32], 2i32)
+    wave14b_partial_sort_003a4ab0(mut s, 1i32, 2i32)
+    assert wave14b_heap_key(s, 0i32) == 7i32 && s.elems[0] == 20i32
+    assert wave14b_heap_key(s, 1i32) == 9i32 && s.elems[20] == 10i32
+    let t = wave14b_heap_fixture([7i32, 9i32, 0i32, 0i32, 0i32, 0i32], 2i32)
+    wave14b_partial_sort_003a4ab0(mut t, 1i32, 2i32)
+    assert wave14b_heap_key(t, 0i32) == 7i32 && wave14b_heap_key(t, 1i32) == 9i32 && t.elems[0] == 10i32 && t.elems[20] == 20i32
+}
+
+test "FUN_003a4ab0 suffix elements above the root stay put" {
+    let s = wave14b_heap_fixture([2i32, 8i32, 1i32, 9i32, 4i32, 0i32], 5i32)
+    wave14b_partial_sort_003a4ab0(mut s, 2i32, 5i32)
+    assert wave14b_heap_key(s, 0i32) == 1i32 && s.elems[0] == 30i32
+    assert wave14b_heap_key(s, 1i32) == 2i32 && s.elems[20] == 10i32
+    assert wave14b_heap_key(s, 2i32) == 8i32 && s.elems[40] == 20i32
+    assert wave14b_heap_key(s, 3i32) == 9i32 && s.elems[60] == 40i32
+    assert wave14b_heap_key(s, 4i32) == 4i32 && s.elems[80] == 50i32
+}

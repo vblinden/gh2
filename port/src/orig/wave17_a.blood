@@ -1,0 +1,1279 @@
+namespace gh.orig
+
+// Wave-17a dedicated translations. Each function below owns one original
+// address (doc heading plus address-suffixed name) and implements the real
+// control flow / data movement of the decompiled body on Blood data
+// structures. The five insert-fill originals are the same STL algorithm
+// instantiated for different element types (four 4-byte and one 2-byte);
+// each gets its own full body below, sharing only the primitive
+// memcpy/memmove/fill-read/fill-write models of the callees it actually
+// calls (FUN_003039a4 memcpy, FUN_00303a50 memmove). Pointers are i32 byte
+// addresses; the fill vectors store one element per i32 slot
+// in a fixed 64-element table based at `base`, so an index outside the
+// table sets `overflow` instead of writing out of bounds (the original
+// heap side is assumed large enough by callers, as in earlier waves).
+// For FUN_0017a6c8/FUN_0011b678 pointers are byte addresses into a word
+// array based at `base`; callees read concrete state in the struct: a
+// bump arena for allocation, a free list, a name-code registry and a
+// key lookup table (each noted per function).
+
+// ---------------------------------------------------------------------------
+// Shared state for the five in-place vector insert-fill originals.
+// The vector object at param_1 is represented by begin_ptr (word [0]) and
+// end_ptr (word [1]); param_2 is the insert position pointer, param_3 the
+// fill count and param_4 the fill-value pointer. Words at external
+// addresses (outside the vector) live in the ext_addrs/ext_vals table
+// that the fill dereference searches; the recursive in-range path copies
+// *param_4 into the stack temp cell (temp_addr/temp_val) instead.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17aFillVec {
+    pub buf: [i32; 64] = [0i32; 64],
+    pub base: i32 = 10000i32,
+    pub begin_ptr: i32 = 0i32,
+    pub end_ptr: i32 = 0i32,
+    // Words at external fill-pointer addresses, searched by address.
+    pub ext_addrs: [i32; 4] = [0i32; 4],
+    pub ext_vals: [i32; 4] = [0i32; 4],
+    pub ext_len: i32 = 0i32,
+    // Address and value cell of the stack temp used by the in-range
+    // recursion (uStack_80 in the originals).
+    pub temp_addr: i32 = 0x60000000i32,
+    pub temp_val: i32 = 0i32,
+    pub temp_present: bool = false,
+    pub overflow: bool = false,
+}
+
+pub fn w17a_make_fill_vec(stride: i32) -> W17aFillVec {
+    let s = W17aFillVec {}
+    s.base = 10000i32
+    s.begin_ptr = 10000i32
+    s.end_ptr = 10000i32 + 6i32 * stride
+    s.buf[0] = 10i32
+    s.buf[1] = 11i32
+    s.buf[2] = 12i32
+    s.buf[3] = 13i32
+    s.buf[4] = 14i32
+    s.buf[5] = 15i32
+    s.ext_addrs[0] = 900000i32
+    s.ext_vals[0] = 99i32
+    s.ext_len = 1i32
+    s
+}
+
+// Element read from the buffer by index.
+pub fn w17a_fill_elem(mut s: W17aFillVec, idx: i32) -> i32 {
+    if idx >= 0i32 && idx < 64i32 { return s.buf[idx.to_u64()] }
+    s.overflow = true
+    0i32
+}
+
+// *ptr read with the original's dereference rules: the stack temp cell
+// first, then the vector buffer for in-range pointers, then the word at
+// that external address from the ext table.
+pub fn w17a_fill_read(mut s: W17aFillVec, ptr: i32, stride: i32) -> i32 {
+    if s.temp_present && ptr == s.temp_addr { return s.temp_val }
+    if ptr >= s.begin_ptr && ptr < s.end_ptr {
+        let idx = (ptr - s.base) / stride
+        if idx >= 0i32 && idx < 64i32 { return s.buf[idx.to_u64()] }
+        s.overflow = true
+        return 0i32
+    }
+    let i = 0i32
+    while i < s.ext_len {
+        if s.ext_addrs[i.to_u64()] == ptr { return s.ext_vals[i.to_u64()] }
+        i = i + 1i32
+    }
+    s.overflow = true
+    0i32
+}
+
+// Element store; 2-byte instantiations wrap the value to u16 as the
+// original stores through undefined2 slots.
+pub fn w17a_fill_write(mut s: W17aFillVec, idx: i32, val: i32, stride: i32) {
+    let v = val
+    if stride == 2i32 { v = val & 65535i32 }
+    if idx >= 0i32 && idx < 64i32 {
+        s.buf[idx.to_u64()] = v
+    } else {
+        s.overflow = true
+    }
+}
+
+// FUN_003039a4 (memcpy): forward byte copy of count elements. The calls
+// in the insert-fill bodies have non-overlapping ranges, exactly the
+// case memcpy is used for there.
+pub fn w17a_fill_memcpy(mut s: W17aFillVec, dst_idx: i32, src_idx: i32, count: i32, stride: i32) {
+    let i = 0i32
+    while i < count {
+        let v = w17a_fill_elem(mut s, src_idx + i)
+        w17a_fill_write(mut s, dst_idx + i, v, stride)
+        i = i + 1i32
+    }
+}
+
+// FUN_00303a50 (memmove): copy count elements within the buffer,
+// backwards when dst > src so overlap is safe, as in the original.
+pub fn w17a_fill_memmove(mut s: W17aFillVec, dst_idx: i32, src_idx: i32, count: i32, stride: i32) {
+    if dst_idx > src_idx {
+        let i = count
+        while i > 0i32 {
+            let v = w17a_fill_elem(mut s, src_idx + (i - 1i32))
+            w17a_fill_write(mut s, dst_idx + (i - 1i32), v, stride)
+            i = i - 1i32
+        }
+    } else {
+        let i = 0i32
+        while i < count {
+            let v = w17a_fill_elem(mut s, src_idx + i)
+            w17a_fill_write(mut s, dst_idx + i, v, stride)
+            i = i + 1i32
+        }
+    }
+}
+
+// ===========================================================================
+// FUN_003b2dc8: in-place vector insert-fill for 4-byte elements
+// ===========================================================================
+
+/// FUN_003b2dc8(vec, pos, fill_count, fill_ptr):
+///   If fill_ptr lies in [vec.begin, vec.end) the fill value is copied
+///   to a stack temp and the function recurses on the temp (the fifth
+///   recursion argument dropped by the decompiler is
+///   (uint)&temp | 4). Otherwise, with
+///   remaining = (end - pos) >> 2 and diff = fill_count - remaining:
+///   when fill_count < remaining, the last fill_count elements are
+///   memcpy'd (FUN_003039a4) to the old end, end advances by
+///   fill_count*4, the tail [pos, end-fill_count) is memmove'd
+///   (FUN_00303a50, dropped length = (end-fill_count-pos) bytes) right
+///   by fill_count, and [pos, pos+fill_count) is filled from *fill_ptr
+///   (reread per element). When fill_count >= remaining, diff fill
+///   values are first appended at the old end, end is set past them,
+///   the remaining tail is memcpy'd past those appends, end advances
+///   by remaining*4, and [pos, old_end) is filled (the appends supply
+///   the rest of the fill region, so the final fill loop stops at the
+///   old end, exactly as in the original).
+pub fn w17a_insert_fill_003b2dc8(mut s: W17aFillVec, pos_ptr: i32, fill_count: i32, fill_ptr: i32) {
+    let in_vec = false
+    if s.begin_ptr <= fill_ptr { in_vec = fill_ptr < s.end_ptr }
+    if in_vec {
+        s.temp_val = w17a_fill_read(mut s, fill_ptr, 4i32)
+        s.temp_present = true
+        w17a_insert_fill_003b2dc8(mut s, pos_ptr, fill_count, s.temp_addr)
+        return
+    }
+    let pos_idx = (pos_ptr - s.base) / 4i32
+    let end_ptr0 = s.end_ptr
+    let end_idx = (end_ptr0 - s.base) / 4i32
+    let remaining = (end_ptr0 - pos_ptr) >> 2i32
+    let diff = fill_count - remaining
+    if fill_count < remaining {
+        let idx6 = end_idx - fill_count
+        if end_idx != idx6 { w17a_fill_memcpy(mut s, end_idx, idx6, fill_count, 4i32) }
+        s.end_ptr = s.end_ptr + fill_count * 4i32
+        if idx6 > pos_idx {
+            let dst_idx = end_idx - (idx6 - pos_idx)
+            w17a_fill_memmove(mut s, dst_idx, pos_idx, idx6 - pos_idx, 4i32)
+        }
+        let fill_end_idx = pos_idx + fill_count
+        if pos_idx != fill_end_idx {
+            let p = pos_idx
+            while true {
+                let v = w17a_fill_read(mut s, fill_ptr, 4i32)
+                w17a_fill_write(mut s, p, v, 4i32)
+                p = p + 1i32
+                if p == fill_end_idx { break }
+            }
+        }
+    } else {
+        let idx6 = end_idx
+        let d = diff
+        while d != 0i32 {
+            let v = w17a_fill_read(mut s, fill_ptr, 4i32)
+            w17a_fill_write(mut s, idx6, v, 4i32)
+            idx6 = idx6 + 1i32
+            d = d - 1i32
+        }
+        s.end_ptr = s.base + idx6 * 4i32
+        if end_idx != pos_idx { w17a_fill_memcpy(mut s, idx6, pos_idx, end_idx - pos_idx, 4i32) }
+        s.end_ptr = s.end_ptr + remaining * 4i32
+        if pos_idx != end_idx {
+            let p = pos_idx
+            while true {
+                let v = w17a_fill_read(mut s, fill_ptr, 4i32)
+                w17a_fill_write(mut s, p, v, 4i32)
+                p = p + 1i32
+                if p == end_idx { break }
+            }
+        }
+    }
+}
+
+test "FUN_003b2dc8 fill<remaining shifts tail, fill>=remaining appends then copies, in-range recurses on temp" {
+    let s = w17a_make_fill_vec(4i32)
+    w17a_insert_fill_003b2dc8(mut s, 10008i32, 2i32, 900000i32)
+    assert s.buf[0] == 10i32 && s.buf[1] == 11i32 && s.buf[2] == 99i32 && s.buf[3] == 99i32
+    assert s.buf[4] == 12i32 && s.buf[5] == 13i32 && s.buf[6] == 14i32 && s.buf[7] == 15i32
+    assert s.end_ptr == 10032i32
+    assert !s.overflow
+    let t = w17a_make_fill_vec(4i32)
+    w17a_insert_fill_003b2dc8(mut t, 10008i32, 6i32, 900000i32)
+    assert t.buf[2] == 99i32 && t.buf[7] == 99i32 && t.buf[8] == 12i32 && t.buf[11] == 15i32 && t.buf[1] == 11i32
+    assert t.end_ptr == 10048i32
+    let u = w17a_make_fill_vec(4i32)
+    w17a_insert_fill_003b2dc8(mut u, 10008i32, 2i32, 10012i32)
+    assert u.temp_val == 13i32
+    assert u.buf[2] == 13i32 && u.buf[3] == 13i32 && u.buf[4] == 12i32 && u.buf[7] == 15i32 && u.end_ptr == 10032i32
+    let v = w17a_make_fill_vec(4i32)
+    w17a_insert_fill_003b2dc8(mut v, 10008i32, 0i32, 900000i32)
+    assert v.buf[2] == 12i32 && v.buf[5] == 15i32 && v.end_ptr == 10024i32
+}
+
+// ===========================================================================
+// FUN_003b26e8: in-place vector insert-fill for 4-byte elements
+// ===========================================================================
+
+/// FUN_003b26e8(vec, pos, fill_count, fill_ptr): same algorithm as
+/// FUN_003b2dc8 (in-range fill recurses on a stack temp; fill <
+/// remaining memcpy/memmove tail
+/// shift then fill; fill >= remaining appends the excess fills, copies
+/// the tail past them and fills up to the old end). This instantiation
+/// is the identical 4-byte body under its own address.
+pub fn w17a_insert_fill_003b26e8(mut s: W17aFillVec, pos_ptr: i32, fill_count: i32, fill_ptr: i32) {
+    let in_vec = false
+    if s.begin_ptr <= fill_ptr { in_vec = fill_ptr < s.end_ptr }
+    if in_vec {
+        s.temp_val = w17a_fill_read(mut s, fill_ptr, 4i32)
+        s.temp_present = true
+        w17a_insert_fill_003b26e8(mut s, pos_ptr, fill_count, s.temp_addr)
+        return
+    }
+    let pos_idx = (pos_ptr - s.base) / 4i32
+    let end_ptr0 = s.end_ptr
+    let end_idx = (end_ptr0 - s.base) / 4i32
+    let remaining = (end_ptr0 - pos_ptr) >> 2i32
+    let diff = fill_count - remaining
+    if fill_count < remaining {
+        let idx6 = end_idx - fill_count
+        if end_idx != idx6 { w17a_fill_memcpy(mut s, end_idx, idx6, fill_count, 4i32) }
+        s.end_ptr = s.end_ptr + fill_count * 4i32
+        if idx6 > pos_idx {
+            let dst_idx = end_idx - (idx6 - pos_idx)
+            w17a_fill_memmove(mut s, dst_idx, pos_idx, idx6 - pos_idx, 4i32)
+        }
+        let fill_end_idx = pos_idx + fill_count
+        if pos_idx != fill_end_idx {
+            let p = pos_idx
+            while true {
+                let v = w17a_fill_read(mut s, fill_ptr, 4i32)
+                w17a_fill_write(mut s, p, v, 4i32)
+                p = p + 1i32
+                if p == fill_end_idx { break }
+            }
+        }
+    } else {
+        let idx6 = end_idx
+        let d = diff
+        while d != 0i32 {
+            let v = w17a_fill_read(mut s, fill_ptr, 4i32)
+            w17a_fill_write(mut s, idx6, v, 4i32)
+            idx6 = idx6 + 1i32
+            d = d - 1i32
+        }
+        s.end_ptr = s.base + idx6 * 4i32
+        if end_idx != pos_idx { w17a_fill_memcpy(mut s, idx6, pos_idx, end_idx - pos_idx, 4i32) }
+        s.end_ptr = s.end_ptr + remaining * 4i32
+        if pos_idx != end_idx {
+            let p = pos_idx
+            while true {
+                let v = w17a_fill_read(mut s, fill_ptr, 4i32)
+                w17a_fill_write(mut s, p, v, 4i32)
+                p = p + 1i32
+                if p == end_idx { break }
+            }
+        }
+    }
+}
+
+test "FUN_003b26e8 fill<remaining, fill==remaining and in-range temp recursion" {
+    let s = w17a_make_fill_vec(4i32)
+    w17a_insert_fill_003b26e8(mut s, 10008i32, 1i32, 900000i32)
+    assert s.buf[2] == 99i32 && s.buf[3] == 12i32 && s.buf[6] == 15i32 && s.end_ptr == 10028i32
+    let t = w17a_make_fill_vec(4i32)
+    w17a_insert_fill_003b26e8(mut t, 10008i32, 4i32, 900000i32)
+    assert t.buf[2] == 99i32 && t.buf[5] == 99i32 && t.buf[6] == 12i32 && t.buf[9] == 15i32 && t.end_ptr == 10040i32
+    let u = w17a_make_fill_vec(4i32)
+    w17a_insert_fill_003b26e8(mut u, 10004i32, 3i32, 10008i32)
+    assert u.temp_val == 12i32
+    assert u.buf[1] == 12i32 && u.buf[3] == 12i32 && u.buf[4] == 11i32 && u.buf[8] == 15i32 && u.end_ptr == 10036i32
+}
+
+// ===========================================================================
+// FUN_003c1dd0: in-place vector insert-fill for 4-byte elements
+// ===========================================================================
+
+/// FUN_003c1dd0(vec, pos, fill_count, fill_ptr): same algorithm as
+/// FUN_003b2dc8 (in-range fill recurses on a stack temp; fill <
+/// remaining memcpy/memmove tail
+/// shift then fill; fill >= remaining appends the excess fills, copies
+/// the tail past them and fills up to the old end). This instantiation
+/// is the identical 4-byte body under its own address.
+pub fn w17a_insert_fill_003c1dd0(mut s: W17aFillVec, pos_ptr: i32, fill_count: i32, fill_ptr: i32) {
+    let in_vec = false
+    if s.begin_ptr <= fill_ptr { in_vec = fill_ptr < s.end_ptr }
+    if in_vec {
+        s.temp_val = w17a_fill_read(mut s, fill_ptr, 4i32)
+        s.temp_present = true
+        w17a_insert_fill_003c1dd0(mut s, pos_ptr, fill_count, s.temp_addr)
+        return
+    }
+    let pos_idx = (pos_ptr - s.base) / 4i32
+    let end_ptr0 = s.end_ptr
+    let end_idx = (end_ptr0 - s.base) / 4i32
+    let remaining = (end_ptr0 - pos_ptr) >> 2i32
+    let diff = fill_count - remaining
+    if fill_count < remaining {
+        let idx6 = end_idx - fill_count
+        if end_idx != idx6 { w17a_fill_memcpy(mut s, end_idx, idx6, fill_count, 4i32) }
+        s.end_ptr = s.end_ptr + fill_count * 4i32
+        if idx6 > pos_idx {
+            let dst_idx = end_idx - (idx6 - pos_idx)
+            w17a_fill_memmove(mut s, dst_idx, pos_idx, idx6 - pos_idx, 4i32)
+        }
+        let fill_end_idx = pos_idx + fill_count
+        if pos_idx != fill_end_idx {
+            let p = pos_idx
+            while true {
+                let v = w17a_fill_read(mut s, fill_ptr, 4i32)
+                w17a_fill_write(mut s, p, v, 4i32)
+                p = p + 1i32
+                if p == fill_end_idx { break }
+            }
+        }
+    } else {
+        let idx6 = end_idx
+        let d = diff
+        while d != 0i32 {
+            let v = w17a_fill_read(mut s, fill_ptr, 4i32)
+            w17a_fill_write(mut s, idx6, v, 4i32)
+            idx6 = idx6 + 1i32
+            d = d - 1i32
+        }
+        s.end_ptr = s.base + idx6 * 4i32
+        if end_idx != pos_idx { w17a_fill_memcpy(mut s, idx6, pos_idx, end_idx - pos_idx, 4i32) }
+        s.end_ptr = s.end_ptr + remaining * 4i32
+        if pos_idx != end_idx {
+            let p = pos_idx
+            while true {
+                let v = w17a_fill_read(mut s, fill_ptr, 4i32)
+                w17a_fill_write(mut s, p, v, 4i32)
+                p = p + 1i32
+                if p == end_idx { break }
+            }
+        }
+    }
+}
+
+test "FUN_003c1dd0 append at end position, fill<remaining and in-range recursion" {
+    let s = w17a_make_fill_vec(4i32)
+    w17a_insert_fill_003c1dd0(mut s, 10024i32, 3i32, 900000i32)
+    assert s.buf[5] == 15i32 && s.buf[6] == 99i32 && s.buf[8] == 99i32 && s.end_ptr == 10036i32
+    let t = w17a_make_fill_vec(4i32)
+    w17a_insert_fill_003c1dd0(mut t, 10000i32, 3i32, 900000i32)
+    assert t.buf[0] == 99i32 && t.buf[2] == 99i32 && t.buf[3] == 10i32 && t.buf[8] == 15i32 && t.end_ptr == 10036i32
+    let u = w17a_make_fill_vec(4i32)
+    w17a_insert_fill_003c1dd0(mut u, 10008i32, 2i32, 10020i32)
+    assert u.temp_val == 15i32 && u.buf[2] == 15i32 && u.buf[3] == 15i32 && u.buf[4] == 12i32
+}
+
+// ===========================================================================
+// FUN_0035d288: in-place vector insert-fill for 2-byte elements
+// ===========================================================================
+
+/// FUN_0035d288(vec, pos, fill_count, fill_ptr): the 2-byte
+/// instantiation of the insert-fill algorithm. Element arithmetic is
+/// by 2 and in-range recursion drops the flag (uint)&temp | 2; the
+/// remaining count is (end - pos) >> 1. Fill values are stored through
+/// undefined2 slots, so stores wrap to u16 (see
+/// w17a_fill_write). Branch structure matches FUN_003b2dc8 exactly:
+/// in-range temp recursion; fill < remaining memcpy/memmove shift then
+/// fill; fill >= remaining append excess fills, memcpy the tail past
+/// them, then fill up to the old end.
+pub fn w17a_insert_fill_0035d288(mut s: W17aFillVec, pos_ptr: i32, fill_count: i32, fill_ptr: i32) {
+    let in_vec = false
+    if s.begin_ptr <= fill_ptr { in_vec = fill_ptr < s.end_ptr }
+    if in_vec {
+        s.temp_val = w17a_fill_read(mut s, fill_ptr, 2i32)
+        s.temp_present = true
+        w17a_insert_fill_0035d288(mut s, pos_ptr, fill_count, s.temp_addr)
+        return
+    }
+    let pos_idx = (pos_ptr - s.base) / 2i32
+    let end_ptr0 = s.end_ptr
+    let end_idx = (end_ptr0 - s.base) / 2i32
+    let remaining = (end_ptr0 - pos_ptr) >> 1i32
+    let diff = fill_count - remaining
+    if fill_count < remaining {
+        let idx6 = end_idx - fill_count
+        if end_idx != idx6 { w17a_fill_memcpy(mut s, end_idx, idx6, fill_count, 2i32) }
+        s.end_ptr = s.end_ptr + fill_count * 2i32
+        if idx6 > pos_idx {
+            let dst_idx = end_idx - (idx6 - pos_idx)
+            w17a_fill_memmove(mut s, dst_idx, pos_idx, idx6 - pos_idx, 2i32)
+        }
+        let fill_end_idx = pos_idx + fill_count
+        if pos_idx != fill_end_idx {
+            let p = pos_idx
+            while true {
+                let v = w17a_fill_read(mut s, fill_ptr, 2i32)
+                w17a_fill_write(mut s, p, v, 2i32)
+                p = p + 1i32
+                if p == fill_end_idx { break }
+            }
+        }
+    } else {
+        let idx6 = end_idx
+        let d = diff
+        while d != 0i32 {
+            let v = w17a_fill_read(mut s, fill_ptr, 2i32)
+            w17a_fill_write(mut s, idx6, v, 2i32)
+            idx6 = idx6 + 1i32
+            d = d - 1i32
+        }
+        s.end_ptr = s.base + idx6 * 2i32
+        if end_idx != pos_idx { w17a_fill_memcpy(mut s, idx6, pos_idx, end_idx - pos_idx, 2i32) }
+        s.end_ptr = s.end_ptr + remaining * 2i32
+        if pos_idx != end_idx {
+            let p = pos_idx
+            while true {
+                let v = w17a_fill_read(mut s, fill_ptr, 2i32)
+                w17a_fill_write(mut s, p, v, 2i32)
+                p = p + 1i32
+                if p == end_idx { break }
+            }
+        }
+    }
+}
+
+test "FUN_0035d288 2-byte arithmetic, u16 wrap of external fill and temp recursion" {
+    let s = w17a_make_fill_vec(2i32)
+    s.ext_vals[0] = 70000i32
+    w17a_insert_fill_0035d288(mut s, 10004i32, 2i32, 900000i32)
+    assert s.buf[2] == 4464i32 && s.buf[3] == 4464i32 && s.buf[4] == 12i32 && s.buf[7] == 15i32
+    assert s.end_ptr == 10016i32
+    let t = w17a_make_fill_vec(2i32)
+    w17a_insert_fill_0035d288(mut t, 10004i32, 5i32, 900000i32)
+    assert t.buf[2] == 99i32 && t.buf[6] == 99i32 && t.buf[7] == 12i32 && t.buf[10] == 15i32 && t.end_ptr == 10022i32
+    let u = w17a_make_fill_vec(2i32)
+    w17a_insert_fill_0035d288(mut u, 10004i32, 2i32, 10006i32)
+    assert u.temp_val == 13i32
+    assert u.buf[2] == 13i32 && u.buf[3] == 13i32 && u.buf[4] == 12i32 && u.end_ptr == 10016i32
+}
+
+// ===========================================================================
+// FUN_003b2a58: in-place vector insert-fill for 4-byte elements
+// ===========================================================================
+
+/// FUN_003b2a58(vec, pos, fill_count, fill_ptr): same algorithm as
+/// FUN_003b2dc8 (in-range fill recurses on a stack temp; fill <
+/// remaining memcpy/memmove tail
+/// shift then fill; fill >= remaining appends the excess fills, copies
+/// the tail past them and fills up to the old end). This instantiation
+/// is the identical 4-byte body under its own address.
+pub fn w17a_insert_fill_003b2a58(mut s: W17aFillVec, pos_ptr: i32, fill_count: i32, fill_ptr: i32) {
+    let in_vec = false
+    if s.begin_ptr <= fill_ptr { in_vec = fill_ptr < s.end_ptr }
+    if in_vec {
+        s.temp_val = w17a_fill_read(mut s, fill_ptr, 4i32)
+        s.temp_present = true
+        w17a_insert_fill_003b2a58(mut s, pos_ptr, fill_count, s.temp_addr)
+        return
+    }
+    let pos_idx = (pos_ptr - s.base) / 4i32
+    let end_ptr0 = s.end_ptr
+    let end_idx = (end_ptr0 - s.base) / 4i32
+    let remaining = (end_ptr0 - pos_ptr) >> 2i32
+    let diff = fill_count - remaining
+    if fill_count < remaining {
+        let idx6 = end_idx - fill_count
+        if end_idx != idx6 { w17a_fill_memcpy(mut s, end_idx, idx6, fill_count, 4i32) }
+        s.end_ptr = s.end_ptr + fill_count * 4i32
+        if idx6 > pos_idx {
+            let dst_idx = end_idx - (idx6 - pos_idx)
+            w17a_fill_memmove(mut s, dst_idx, pos_idx, idx6 - pos_idx, 4i32)
+        }
+        let fill_end_idx = pos_idx + fill_count
+        if pos_idx != fill_end_idx {
+            let p = pos_idx
+            while true {
+                let v = w17a_fill_read(mut s, fill_ptr, 4i32)
+                w17a_fill_write(mut s, p, v, 4i32)
+                p = p + 1i32
+                if p == fill_end_idx { break }
+            }
+        }
+    } else {
+        let idx6 = end_idx
+        let d = diff
+        while d != 0i32 {
+            let v = w17a_fill_read(mut s, fill_ptr, 4i32)
+            w17a_fill_write(mut s, idx6, v, 4i32)
+            idx6 = idx6 + 1i32
+            d = d - 1i32
+        }
+        s.end_ptr = s.base + idx6 * 4i32
+        if end_idx != pos_idx { w17a_fill_memcpy(mut s, idx6, pos_idx, end_idx - pos_idx, 4i32) }
+        s.end_ptr = s.end_ptr + remaining * 4i32
+        if pos_idx != end_idx {
+            let p = pos_idx
+            while true {
+                let v = w17a_fill_read(mut s, fill_ptr, 4i32)
+                w17a_fill_write(mut s, p, v, 4i32)
+                p = p + 1i32
+                if p == end_idx { break }
+            }
+        }
+    }
+}
+
+test "FUN_003b2a58 fill<remaining, fill>remaining and in-range recursion at offset 4" {
+    let s = w17a_make_fill_vec(4i32)
+    w17a_insert_fill_003b2a58(mut s, 10016i32, 1i32, 900000i32)
+    assert s.buf[4] == 99i32 && s.buf[5] == 14i32 && s.buf[6] == 15i32 && s.end_ptr == 10028i32
+    let t = w17a_make_fill_vec(4i32)
+    w17a_insert_fill_003b2a58(mut t, 10016i32, 4i32, 900000i32)
+    assert t.buf[4] == 99i32 && t.buf[7] == 99i32 && t.buf[8] == 14i32 && t.buf[9] == 15i32 && t.end_ptr == 10040i32
+    let u = w17a_make_fill_vec(4i32)
+    w17a_insert_fill_003b2a58(mut u, 10016i32, 2i32, 10004i32)
+    assert u.temp_val == 11i32
+    assert u.buf[4] == 11i32 && u.buf[5] == 11i32 && u.buf[6] == 14i32 && u.buf[7] == 15i32 && u.end_ptr == 10032i32
+}
+
+// ===========================================================================
+// FUN_0017a6c8: three allocate-and-push-front list node links
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W17aList0017a6c8 {
+    pub mem: [i32; 256] = [0i32; 256],
+    pub base: i32 = 20000i32,
+    // DAT_003dcb50 allocator selector: true when it is zero (the
+    // PTR_s_StlAlloc name is used), false for the FUN_00330080 name.
+    pub dat_cb50_zero: bool = true,
+    pub stl_alloc_name: i32 = 111111i32,
+    // Word at *FUN_00330080() (the lazy getter returns the constant
+    // 0x52fbe8 in the original; this is its pointee word).
+    pub alloc_name_from_330080: i32 = 222222i32,
+    // Bump arena for FUN_002cec58(0xc, name): each successful allocation
+    // returns next_node and advances it by 40; when next_node+12 would
+    // pass arena_end the allocator returns -8 (0xfffffff8).
+    pub next_node: i32 = 20480i32,
+    pub arena_end: i32 = 20640i32,
+    pub overflow: bool = false,
+}
+
+pub fn w17a_list_get_0017a6c8(mut s: W17aList0017a6c8, addr: i32) -> i32 {
+    let idx = (addr - s.base) / 4i32
+    if idx >= 0i32 && idx < 256i32 { return s.mem[idx.to_u64()] }
+    s.overflow = true
+    0i32
+}
+
+pub fn w17a_list_set_0017a6c8(mut s: W17aList0017a6c8, addr: i32, val: i32) {
+    let idx = (addr - s.base) / 4i32
+    if idx >= 0i32 && idx < 256i32 {
+        s.mem[idx.to_u64()] = val
+    } else {
+        s.overflow = true
+    }
+}
+
+// One repeated block of the original: payload = **(param1 + src_off)
+// (0 when that pointer is null), allocator name from the DAT_003dcb50
+// selector, node = FUN_002cec58(0xc, name); node[2] = payload unless
+// node == -8; then push-front link into the list at list_ptr:
+// node[0] = list_ptr + 4, node[1] = old head, *old_head = node,
+// *(list_ptr + 8) = node.
+pub fn w17a_list_link_0017a6c8(mut s: W17aList0017a6c8, param1: i32, list_ptr: i32, src_off: i32) {
+    let payload = 0i32
+    let src_ptr = w17a_list_get_0017a6c8(mut s, param1 + src_off)
+    if src_ptr != 0i32 { payload = w17a_list_get_0017a6c8(mut s, src_ptr) }
+    let alloc_name = 0i32
+    if s.dat_cb50_zero {
+        alloc_name = s.stl_alloc_name
+    } else {
+        alloc_name = s.alloc_name_from_330080
+    }
+    // FUN_002cec58(0xc, alloc_name): bump allocation; the allocator name
+    // is kept in the heap header word just before the returned node.
+    let node = -8i32
+    if s.next_node + 12i32 <= s.arena_end {
+        node = s.next_node
+        s.next_node = s.next_node + 40i32
+        w17a_list_set_0017a6c8(mut s, node - 4i32, alloc_name)
+    }
+    if node != -8i32 { w17a_list_set_0017a6c8(mut s, node + 8i32, payload) }
+    let old_head = w17a_list_get_0017a6c8(mut s, list_ptr + 8i32)
+    w17a_list_set_0017a6c8(mut s, node, list_ptr + 4i32)
+    w17a_list_set_0017a6c8(mut s, node + 4i32, old_head)
+    w17a_list_set_0017a6c8(mut s, old_head, node)
+    w17a_list_set_0017a6c8(mut s, list_ptr + 8i32, node)
+}
+
+pub fn w17a_make_list_0017a6c8() -> W17aList0017a6c8 {
+    let s = W17aList0017a6c8 {}
+    // param1 = 20000; +0x28 word10 -> objA at 20400 (word100 = 111)
+    s.mem[10] = 20400i32
+    s.mem[100] = 111i32
+    // param1 +0x34 word13 -> objB at 20440 (word110 = 333)
+    s.mem[13] = 20440i32
+    s.mem[110] = 333i32
+    // param2 = 20080; +8 word22 -> sentinel2 at 20240 (words60..62)
+    s.mem[22] = 20240i32
+    s.mem[60] = 4444i32
+    s.mem[61] = 5555i32
+    s.mem[62] = 6666i32
+    // param3 = 20160; +8 word42 -> sentinel3 at 20320 (words80..82)
+    s.mem[42] = 20320i32
+    s.mem[80] = 8888i32
+    s.mem[81] = 9999i32
+    s.mem[82] = 7777i32
+    s.next_node = 20480i32
+    s.arena_end = 20640i32
+    s
+}
+
+/// FUN_0017a6c8(param1, param2, param3): three identical
+/// allocate-and-push-front blocks (see w17a_list_link_0017a6c8): first
+/// the payload from *(param1+0x28) linked into the list at param3,
+/// then the same payload linked into the list at param2, then the
+/// payload from *(param1+0x34) linked into the list at param2 again.
+/// Allocator selection repeated per block: DAT_003dcb50 == 0 uses the
+/// StlAlloc name, otherwise *FUN_00330080(). FUN_002cec58(0xc, name)
+/// bump-allocates from the arena in the struct; the node[2] payload
+/// store is skipped exactly when the allocator returns -8
+/// (0xfffffff8, arena exhausted), while the link stores still run
+/// (and flag overflow in this representation).
+pub fn w17a_link3_0017a6c8(mut s: W17aList0017a6c8, param1: i32, param2: i32, param3: i32) {
+    w17a_list_link_0017a6c8(mut s, param1, param3, 0x28i32)
+    w17a_list_link_0017a6c8(mut s, param1, param2, 0x28i32)
+    w17a_list_link_0017a6c8(mut s, param1, param2, 0x34i32)
+}
+
+test "FUN_0017a6c8 three push-front links chain through param2, allocator selector and -8 alloc" {
+    let s = w17a_make_list_0017a6c8()
+    w17a_link3_0017a6c8(mut s, 20000i32, 20080i32, 20160i32)
+    // Node1 (20480) into param3 list; node2 (20520) then node3 (20560) into param2 list.
+    assert s.mem[120] == 20164i32 && s.mem[121] == 20320i32 && s.mem[122] == 111i32
+    assert s.mem[80] == 20480i32 && s.mem[42] == 20480i32
+    assert s.mem[130] == 20560i32 && s.mem[131] == 20240i32 && s.mem[132] == 111i32
+    assert s.mem[60] == 20520i32
+    assert s.mem[140] == 20084i32 && s.mem[141] == 20520i32 && s.mem[142] == 333i32 && s.mem[22] == 20560i32
+    assert s.mem[119] == 111111i32 && s.mem[139] == 111111i32 && s.next_node == 20600i32 && !s.overflow
+    let t = w17a_make_list_0017a6c8()
+    t.dat_cb50_zero = false
+    t.mem[10] = 0i32
+    w17a_link3_0017a6c8(mut t, 20000i32, 20080i32, 20160i32)
+    assert t.mem[119] == 222222i32 && t.mem[129] == 222222i32 && t.mem[139] == 222222i32
+    assert t.mem[122] == 0i32 && t.mem[132] == 0i32 && t.mem[142] == 333i32 && t.mem[22] == 20560i32 && t.mem[141] == 20520i32
+    let u = w17a_make_list_0017a6c8()
+    u.arena_end = 20528i32
+    w17a_link3_0017a6c8(mut u, 20000i32, 20080i32, 20160i32)
+    // Blocks 2 and 3 find the arena exhausted and get -8; their payload
+    // stores are skipped and their link stores flag overflow.
+    assert u.mem[131] == 0i32 && u.mem[60] == -8i32 && u.overflow
+    assert u.mem[140] == 0i32 && u.mem[141] == 0i32 && u.mem[142] == 0i32 && u.mem[22] == -8i32
+    assert u.mem[122] == 111i32 && u.mem[119] == 111111i32 && u.next_node == 20520i32
+}
+
+// ===========================================================================
+// FUN_0011b678: practice-section sync, then clear flags past key search
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W17aPractice0011b678 {
+    pub mem: [i32; 1024] = [0i32; 1024],
+    pub base: i32 = 10000i32,
+    // DAT_003dcb50 selector used inside the FUN_003120b0 assign model.
+    pub dat_cb50_zero: bool = true,
+    pub stl_alloc_name: i32 = 111111i32,
+    // Word at *FUN_003132d8() used as the allocator name on the
+    // nonzero-selector path of the assign realloc.
+    pub alloc_name_3132d8: i32 = 222222i32,
+    // Bump arena for FUN_002cec58 in the assign realloc, and the free
+    // list the replaced destination buffer is pushed onto.
+    pub alloc_next: i32 = 13072i32,
+    pub alloc_end: i32 = 14096i32,
+    pub free_ptrs: [i32; 4] = [0i32; 4],
+    pub free_sizes: [i32; 4] = [0i32; 4],
+    pub free_len: i32 = 0i32,
+    // Intern cache for FUN_002d34d0(stack, code): string-address code ->
+    // interned id, searched linearly; a miss interns a fresh id from
+    // next_reg_id and inserts it.
+    pub reg_codes: [i32; 4] = [0i32; 4],
+    pub reg_ids: [i32; 4] = [0i32; 4],
+    pub reg_len: i32 = 0i32,
+    pub next_reg_id: i32 = 424243i32,
+    // Lookup table for FUN_00244c10(*(param2+4)): key word -> result
+    // pointer (FUN_0011cf58 then adds 8).
+    pub cf58_keys: [i32; 4] = [0i32; 4],
+    pub cf58_ptrs: [i32; 4] = [0i32; 4],
+    pub cf58_len: i32 = 0i32,
+    // DAT_003d8688 global object pointer.
+    pub global_ptr: i32 = 12048i32,
+    pub overflow: bool = false,
+}
+
+pub fn w17a_practice_get_0011b678(mut s: W17aPractice0011b678, addr: i32) -> i32 {
+    let idx = (addr - s.base) / 4i32
+    if idx >= 0i32 && idx < 1024i32 { return s.mem[idx.to_u64()] }
+    s.overflow = true
+    0i32
+}
+
+pub fn w17a_practice_set_0011b678(mut s: W17aPractice0011b678, addr: i32, val: i32) {
+    let idx = (addr - s.base) / 4i32
+    if idx >= 0i32 && idx < 1024i32 {
+        s.mem[idx.to_u64()] = val
+    } else {
+        s.overflow = true
+    }
+}
+
+// (diff * -0x55555555) >> 2 with the product truncated to i32, then
+// >> 1 more: the 24-byte element count used by FUN_003120b0/FUN_0011b678.
+pub fn w17a_magic24_0011b678(diff: i32) -> i32 {
+    let p = (diff.to_i64() * (-1431655765i64)).to_i32()
+    p >> 3i32
+}
+
+// One 24-byte element copy as in FUN_003120b0: three undefined8
+// stores (puVar6[0..2] = puVar8[0..2]), i.e. all six words.
+pub fn w17a_practice_copy24_0011b678(mut s: W17aPractice0011b678, dst: i32, src: i32) {
+    let o = 0i32
+    while o < 24i32 {
+        w17a_practice_set_0011b678(mut s, dst + o, w17a_practice_get_0011b678(mut s, src + o))
+        o = o + 4i32
+    }
+}
+
+pub fn w17a_make_practice_0011b678() -> W17aPractice0011b678 {
+    let s = W17aPractice0011b678 {}
+    // param1 = 10000; dst 24-byte vector at +0x2c: word11 begin (dst
+    // storage 10768), word12 end (+4 elems), word14 cap end (+6 elems).
+    s.mem[11] = 10768i32
+    s.mem[12] = 10864i32
+    s.mem[14] = 10912i32
+    // param2 = 10256; +0x18 word70 = 1818, +0x1c word71 = 1919,
+    // +4 word65 = 1653; src vector at +0x28: word74 begin 10512,
+    // word75 end (+4 elems), word77 cap.
+    s.mem[65] = 1653i32
+    s.mem[70] = 1818i32
+    s.mem[71] = 1919i32
+    s.mem[74] = 10512i32
+    s.mem[75] = 10608i32
+    s.mem[77] = 10656i32
+    // Source 24-byte elements at word128: w0, w1(+4), w2(+8), w3, w4,
+    // w5(+0x14) = flag word cleared by the search loop.
+    let e = 0i32
+    while e < 4i32 {
+        let b = (128i32 + e * 6i32).to_u64()
+        s.mem[b] = 1000i32 + e
+        s.mem[b + 1u64] = (e + 1i32) * 10i32
+        s.mem[b + 5u64] = 111i32 + e * 111i32
+        e = e + 1i32
+    }
+    s.mem[130] = 20i32
+    s.mem[136] = 200i32
+    s.mem[142] = 300i32
+    s.mem[148] = 400i32
+    // Destination storage at word192 starts as junk the assign overwrites.
+    let j = 0i32
+    while j < 24i32 {
+        s.mem[(192i32 + j).to_u64()] = 9999i32
+        j = j + 1i32
+    }
+    // 16-byte key elements at word256; word1 (+4) is the key.
+    s.mem[257] = 15i32
+    s.mem[261] = 25i32
+    s.mem[265] = 250i32
+    s.mem[269] = 350i32
+    // The 16-byte vector object FUN_0011cf58 returns: word384/385.
+    // FUN_00244c10 keyed by *(param2+4) (=1653) yields 11528; +8 = 11536.
+    s.mem[384] = 11024i32
+    s.mem[385] = 11088i32
+    s.cf58_keys[0] = 1653i32
+    s.cf58_ptrs[0] = 11528i32
+    s.cf58_len = 1i32
+    // Intern cache pre-seeded with the 0x3f6ac8 name code.
+    s.reg_codes[0] = 0x3f6ac8i32
+    s.reg_ids[0] = 424242i32
+    s.reg_len = 1i32
+    s.next_reg_id = 424243i32
+    // Global at 12048 (word512): +0x28 word522 -> inner at 11792;
+    // +0x260 word664 player count = 1. Inner +0x20 word456 -> table
+    // at 12304; table[0] = 777, table[3] = -1 (fallback taken).
+    s.mem[522] = 11792i32
+    s.mem[456] = 12304i32
+    s.mem[576] = 777i32
+    s.mem[579] = -1i32
+    s.mem[664] = 1i32
+    s
+}
+
+/// FUN_0011b678(param1, param2):
+///   FUN_003120b0(param1+0x2c, param2+0x28) assigns the source 24-byte
+///   vector into the destination vector (inline below: capacity-short
+///   reallocates through FUN_002cec58 with the DAT_003dcb50 selector,
+///   pushes the old buffer onto the free list and updates begin/cap;
+///   otherwise copies elements in place, in the dst_count<src_count
+///   two-segment form or the single copy; end is always begin +
+///   src_count*24; a no-op when src and dst vector addresses coincide).
+///   Then FUN_002d34d0(stack, 0x3f6ac8) interns the name code through
+///   the reg cache and the resulting id is stored at param1+0x3c with
+///   param1+0x40 zeroed (in that order), FUN_0011d2e8(param2)
+///   (= *(param2+0x1c)) is stored at
+///   +0x44 with +0x48 zeroed, and FUN_0011d2e0(param2)
+///   (= *(param2+0x18)) at +0x4c with +0x50 zeroed. Only when
+///   *(param1+0x2c) != *(param1+0x30) and FUN_00126100(DAT_003d8688)
+///   (= *(global+0x260)) == 1 (short-circuit: the getter runs only
+///   when the vector is non-empty) does the key search run: the key
+///   seed is table[3] through *( *(global+0x28) +0x20 ), falling back
+///   to table[0] when it is -1; piVar3 = FUN_0011cf58(param2)
+///   (= FUN_00244c10 table lookup by *(param2+4), plus 8) points at a
+///   16-byte-element vector. While that vector is non-empty, each key
+///   (element word at +4, stride 0x10) advances a cumulative scan
+///   (iVar9/iVar10/iVar11 persist across keys) over the 24-byte
+///   destination elements: the inner do-while moves past every
+///   element whose +8 word is <= key, then at the LAB either returns
+///   when the scan count reaches the 24-byte count (magic24), clears
+///   the +0x14 word of the stopping element when its +4 word is
+///   <= key, and returns once all keys are consumed.
+pub fn w17a_practice_sync_0011b678(mut s: W17aPractice0011b678, param1: i32, param2: i32) {
+    // FUN_003120b0(dst_vec = param1+0x2c, src_vec = param2+0x28).
+    let dst_vec = param1 + 0x2ci32
+    let src_vec = param2 + 0x28i32
+    if src_vec != dst_vec {
+        let src_begin = w17a_practice_get_0011b678(mut s, src_vec)
+        let src_end = w17a_practice_get_0011b678(mut s, src_vec + 4i32)
+        let src_count = w17a_magic24_0011b678(src_end - src_begin)
+        let dst_begin0 = w17a_practice_get_0011b678(mut s, dst_vec)
+        let dst_end0 = w17a_practice_get_0011b678(mut s, dst_vec + 4i32)
+        let cap_end0 = w17a_practice_get_0011b678(mut s, dst_vec + 12i32)
+        let cap_count = w17a_magic24_0011b678(cap_end0 - dst_begin0)
+        let dst_count = w17a_magic24_0011b678(dst_end0 - dst_begin0)
+        if cap_count < src_count {
+            let alloc_name = 0i32
+            if s.dat_cb50_zero {
+                alloc_name = s.stl_alloc_name
+            } else {
+                alloc_name = s.alloc_name_3132d8
+            }
+            // FUN_002cec58(src_count*24, alloc_name): bump allocation;
+            // the name goes in the heap header word before the buffer.
+            let new_begin = 0i32
+            let need = src_count * 24i32
+            if s.alloc_next + need <= s.alloc_end {
+                new_begin = s.alloc_next
+                w17a_practice_set_0011b678(mut s, new_begin - 4i32, alloc_name)
+                s.alloc_next = s.alloc_next + need
+            } else {
+                s.overflow = true
+            }
+            let si = src_begin
+            let di = new_begin
+            while si != src_end {
+                if di != 0i32 {
+                    w17a_practice_copy24_0011b678(mut s, di, si)
+                }
+                si = si + 24i32
+                di = di + 24i32
+            }
+            // The destroy loop over the old elements has an empty body
+            // in the original; the old buffer is then pushed onto the
+            // free list with its capacity size.
+            if s.free_len >= 0i32 && s.free_len < 4i32 {
+                s.free_ptrs[s.free_len.to_u64()] = dst_begin0
+                s.free_sizes[s.free_len.to_u64()] = cap_count * 24i32
+                s.free_len = s.free_len + 1i32
+            }
+            w17a_practice_set_0011b678(mut s, dst_vec, new_begin)
+            w17a_practice_set_0011b678(mut s, dst_vec + 12i32, new_begin + src_count * 24i32)
+        } else if dst_count < src_count {
+            let si = src_begin
+            let di = dst_begin0
+            let mid = dst_begin0 + dst_count * 24i32
+            while di != mid {
+                w17a_practice_copy24_0011b678(mut s, di, si)
+                si = si + 24i32
+                di = di + 24i32
+            }
+            while si != src_end {
+                w17a_practice_copy24_0011b678(mut s, di, si)
+                si = si + 24i32
+                di = di + 24i32
+            }
+        } else {
+            let si = src_begin
+            let di = dst_begin0
+            let left = src_count
+            while left > 0i32 {
+                w17a_practice_copy24_0011b678(mut s, di, si)
+                si = si + 24i32
+                di = di + 24i32
+                left = left - 1i32
+            }
+        }
+        let new_begin_now = w17a_practice_get_0011b678(mut s, dst_vec)
+        w17a_practice_set_0011b678(mut s, dst_vec + 4i32, new_begin_now + src_count * 24i32)
+    }
+    // FUN_002d34d0(auStack_60, 0x3f6ac8): cache lookup in the reg table;
+    // a miss interns the next id and inserts the code. Stores follow
+    // the original order (+0x40 zeroed before +0x3c).
+    let reg_id = 0i32
+    let ri = 0i32
+    while ri < s.reg_len {
+        if s.reg_codes[ri.to_u64()] == 0x3f6ac8i32 { reg_id = s.reg_ids[ri.to_u64()] }
+        ri = ri + 1i32
+    }
+    if reg_id == 0i32 {
+        reg_id = s.next_reg_id
+        s.next_reg_id = s.next_reg_id + 1i32
+        if s.reg_len >= 0i32 && s.reg_len < 4i32 {
+            s.reg_codes[s.reg_len.to_u64()] = 0x3f6ac8i32
+            s.reg_ids[s.reg_len.to_u64()] = reg_id
+            s.reg_len = s.reg_len + 1i32
+        }
+    }
+    w17a_practice_set_0011b678(mut s, param1 + 0x40i32, 0i32)
+    w17a_practice_set_0011b678(mut s, param1 + 0x3ci32, reg_id)
+    let v1c = w17a_practice_get_0011b678(mut s, param2 + 0x1ci32)
+    w17a_practice_set_0011b678(mut s, param1 + 0x48i32, 0i32)
+    w17a_practice_set_0011b678(mut s, param1 + 0x44i32, v1c)
+    let v18 = w17a_practice_get_0011b678(mut s, param2 + 0x18i32)
+    w17a_practice_set_0011b678(mut s, param1 + 0x4ci32, v18)
+    w17a_practice_set_0011b678(mut s, param1 + 0x50i32, 0i32)
+    // Conditional key search.
+    let nonempty = w17a_practice_get_0011b678(mut s, param1 + 0x2ci32) != w17a_practice_get_0011b678(mut s, param1 + 0x30i32)
+    let proceed = false
+    if nonempty {
+        // FUN_00126100(DAT_003d8688) reads *(global+0x260).
+        let pc = w17a_practice_get_0011b678(mut s, s.global_ptr + 0x260i32)
+        if pc == 1i32 { proceed = true }
+    }
+    if !proceed { return }
+    let inner_ptr = w17a_practice_get_0011b678(mut s, s.global_ptr + 0x28i32)
+    let table_ptr = w17a_practice_get_0011b678(mut s, inner_ptr + 0x20i32)
+    let key9 = w17a_practice_get_0011b678(mut s, table_ptr + 12i32)
+    if key9 == -1i32 { key9 = w17a_practice_get_0011b678(mut s, table_ptr) }
+    // FUN_0011cf58(param2): FUN_00244c10 lookup by *(param2+4), plus 8.
+    // (key9 above is the dropped second call argument in the original
+    // call.) A key with no table entry yields no vector and returns.
+    let cf58_key = w17a_practice_get_0011b678(mut s, param2 + 4i32)
+    let vec_obj = 0i32
+    let ci = 0i32
+    while ci < s.cf58_len {
+        if s.cf58_keys[ci.to_u64()] == cf58_key { vec_obj = s.cf58_ptrs[ci.to_u64()] + 8i32 }
+        ci = ci + 1i32
+    }
+    if vec_obj == 0i32 { return }
+    let v16_count = (w17a_practice_get_0011b678(mut s, vec_obj + 4i32) - w17a_practice_get_0011b678(mut s, vec_obj)) >> 4i32
+    if v16_count == 0i32 { return }
+    let i9 = 0i32
+    let i11 = 0i32
+    let i10 = 8i32
+    let uvar8 = 0u32
+    while true {
+        let begin24 = w17a_practice_get_0011b678(mut s, param1 + 0x2ci32)
+        let vec_begin = w17a_practice_get_0011b678(mut s, vec_obj)
+        let key = w17a_practice_get_0011b678(mut s, vec_begin + uvar8.to_i32() * 16i32 + 4i32)
+        let p7 = begin24 + i10
+        // Inner do-while: advance past elements whose +8 word <= key.
+        while true {
+            let end24_inner = w17a_practice_get_0011b678(mut s, param1 + 0x30i32)
+            if key < w17a_practice_get_0011b678(mut s, p7) { break }
+            p7 = p7 + 24i32
+            i11 = i11 + 24i32
+            i9 = i9 + 1i32
+            i10 = i10 + 24i32
+            if i9 == w17a_magic24_0011b678(end24_inner - begin24) { break }
+        }
+        // LAB_0011b7b4:
+        let end24_lab = w17a_practice_get_0011b678(mut s, param1 + 0x30i32)
+        let begin24_lab = w17a_practice_get_0011b678(mut s, param1 + 0x2ci32)
+        if i9 == w17a_magic24_0011b678(end24_lab - begin24_lab) { return }
+        if w17a_practice_get_0011b678(mut s, begin24_lab + i11 + 4i32) <= key {
+            w17a_practice_set_0011b678(mut s, begin24_lab + i11 + 0x14i32, 0i32)
+        }
+        uvar8 = uvar8 + 1u32
+        let cur_count = ((w17a_practice_get_0011b678(mut s, vec_obj + 4i32) - w17a_practice_get_0011b678(mut s, vec_obj)) >> 4i32).to_u32()
+        if cur_count <= uvar8 { return }
+    }
+}
+
+test "FUN_0011b678 assign+stores, cumulative key scan clears, and every early-exit path" {
+    let s = w17a_make_practice_0011b678()
+    w17a_practice_sync_0011b678(mut s, 10000i32, 10256i32)
+    assert s.mem[11] == 10768i32 && s.mem[12] == 10864i32 && s.mem[14] == 10912i32
+    assert s.mem[192] == 1000i32 && s.mem[197] == 0i32 && s.mem[203] == 0i32 && s.mem[209] == 0i32 && s.mem[215] == 0i32
+    assert s.mem[15] == 424242i32 && s.mem[16] == 0i32 && s.mem[17] == 1919i32 && s.mem[18] == 0i32 && s.mem[19] == 1818i32 && s.mem[20] == 0i32
+    assert s.reg_len == 1i32 && s.reg_ids[0] == 424242i32 && s.free_len == 0i32 && !s.overflow
+    // Empty source: assign empties the destination, getter never runs.
+    let t = w17a_make_practice_0011b678()
+    t.mem[75] = t.mem[74]
+    w17a_practice_sync_0011b678(mut t, 10000i32, 10256i32)
+    assert t.mem[12] == 10768i32 && t.mem[15] == 424242i32 && t.mem[197] == 9999i32
+    // Player count != 1: search skipped after the getter.
+    let u = w17a_make_practice_0011b678()
+    u.mem[664] = 2i32
+    w17a_practice_sync_0011b678(mut u, 10000i32, 10256i32)
+    assert u.mem[197] == 111i32
+    // Empty 16-byte key vector: lookup runs, scan does not.
+    let v = w17a_make_practice_0011b678()
+    v.mem[385] = v.mem[384]
+    w17a_practice_sync_0011b678(mut v, 10000i32, 10256i32)
+    assert v.mem[197] == 111i32
+    // First key past every +8 word: inner scan exhausts, LAB returns.
+    let w = w17a_make_practice_0011b678()
+    w.mem[257] = 9999i32
+    w.mem[261] = 9999i32
+    w.mem[265] = 9999i32
+    w.mem[269] = 9999i32
+    w17a_practice_sync_0011b678(mut w, 10000i32, 10256i32)
+    assert w.mem[197] == 111i32 && w.mem[215] == 444i32
+    // Capacity-short assign reallocates, then the scan clears the new buffer.
+    let x = w17a_make_practice_0011b678()
+    x.mem[14] = 10816i32
+    w17a_practice_sync_0011b678(mut x, 10000i32, 10256i32)
+    assert x.free_len == 1i32 && x.free_sizes[0] == 48i32 && x.free_ptrs[0] == 10768i32
+    assert x.alloc_next == 13168i32 && x.mem[767] == 111111i32
+    assert x.mem[11] == 13072i32 && x.mem[14] == 13168i32 && x.mem[12] == 13168i32 && x.mem[215] == 9999i32
+    assert x.mem[768] == 1000i32 && x.mem[773] == 0i32 && x.mem[779] == 0i32 && x.mem[785] == 0i32 && x.mem[791] == 0i32
+    // dst_count < src_count with sufficient capacity: two-segment copy branch.
+    let y = w17a_make_practice_0011b678()
+    y.mem[12] = 10792i32
+    w17a_practice_sync_0011b678(mut y, 10000i32, 10256i32)
+    assert y.mem[12] == 10864i32 && y.mem[197] == 0i32 && y.mem[209] == 0i32 && y.mem[215] == 0i32 && y.free_len == 0i32
+}
+
+// ===========================================================================
+// FUN_002f4348: chunked read loop over FUN_002f44d8
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W17aRead002f4348 {
+    // ram0x003dd1d0 debug level; logging only when > 0.
+    pub debug_level: i32 = 0i32,
+    // DAT_003ded74 gate; zero returns 0 without touching *param_4.
+    pub ded74: i32 = 0i32,
+    // The *param_4 out word (also returned by the owner).
+    pub out_word: i32 = -777i32,
+    pub out_set: bool = false,
+    // FUN_002f44d8 transfer server, keyed by request address: a request
+    // at svc_addrs[i] completes with hi=svc_hi[i] (status) and
+    // lo=min(svc_lo[i], remain) units consumed. While svc_busy > 0 a
+    // request completes with hi=lo=0 and svc_busy ticks down (the
+    // caller waits and retries). An address with no segment completes
+    // hi=1, lo=0.
+    pub svc_addrs: [i32; 8] = [0i32; 8],
+    pub svc_hi: [i32; 8] = [0i32; 8],
+    pub svc_lo: [i32; 8] = [0i32; 8],
+    pub svc_len: i32 = 0i32,
+    pub svc_busy: i32 = 0i32,
+    // End address covered by FUN_002f82c0 cache flushes so far.
+    pub flush_end: i32 = 0i32,
+    // Device clock advanced by FUN_002f6158 waits (600 per wait).
+    pub clock: i32 = 0i32,
+    // FUN_002f7ae8 debug log entries (code plus four argument words).
+    pub log_codes: [i32; 8] = [0i32; 8],
+    pub log_a: [i32; 8] = [0i32; 8],
+    pub log_b: [i32; 8] = [0i32; 8],
+    pub log_c: [i32; 8] = [0i32; 8],
+    pub log_d: [i32; 8] = [0i32; 8],
+    pub log_len: i32 = 0i32,
+}
+
+// FUN_002f44d8(0, remain, addr, 2, 0x525c18): the request is served by
+// the svc segment table (searched by addr) after the busy polls tick
+// down. A request with no segment returns the terminating hi=1/lo=0
+// completion so the retry loop cannot spin forever.
+pub fn w17a_rpc_next_002f4348(mut s: W17aRead002f4348, remain: u32, addr: i32) -> u32 {
+    if s.svc_busy > 0i32 {
+        s.svc_busy = s.svc_busy - 1i32
+        return 0u32
+    }
+    let i = 0i32
+    while i < s.svc_len {
+        if s.svc_addrs[i.to_u64()] == addr {
+            let lo = s.svc_lo[i.to_u64()]
+            let capped = remain.to_i32()
+            if lo > capped { lo = capped }
+            return ((s.svc_hi[i.to_u64()] << 16i32) | lo).to_u32()
+        }
+        i = i + 1i32
+    }
+    0x00010000u32
+}
+
+// Append one FUN_002f7ae8 debug log entry.
+pub fn w17a_read_log_002f4348(mut s: W17aRead002f4348, code: i32, a: i32, b: i32, c: i32, d: i32) {
+    if s.log_len >= 0i32 && s.log_len < 8i32 {
+        s.log_codes[s.log_len.to_u64()] = code
+        s.log_a[s.log_len.to_u64()] = a
+        s.log_b[s.log_len.to_u64()] = b
+        s.log_c[s.log_len.to_u64()] = c
+        s.log_d[s.log_len.to_u64()] = d
+        s.log_len = s.log_len + 1i32
+    }
+}
+
+/// FUN_002f4348(param1, param2, param3, param4):
+///   Logs FUN_002f7ae8(0x4603a8, param1) first when the debug level
+///   (ram0x003dd1d0) is positive. When DAT_003ded74 == 0 the function
+///   returns 0 and *param4 is untouched. Otherwise it flushes
+///   FUN_002f82c0(param2, param1 << 11), then: for param3 == 0 a single
+///   FUN_002f44d8(0, param1, param2, 2, 0x525c18) supplies consumed =
+///   raw & 0xffff and *param4 = raw >> 16. For param3 != 0 it loops:
+///   each chunk calls FUN_002f44d8(0, param1-consumed, param2+offset,
+///   2, 0x525c18) with offset = consumed * 0x800 (updated after every
+///   call), adds the low word to consumed, and either (hi == 0) waits
+///   FUN_002f6158(600) when the low word is also 0 and retries inside
+///   the do-while, or (hi != 0) records hi as the output word, logs
+///   FUN_002f7ae8(0x4603d8, consumed, chunk, param1, hi) when debugging,
+///   and leaves the do-while -- breaking out when chunk == 0, else
+///   continuing the outer loop. Reaching consumed == param1 jumps
+///   straight to the tail: logs FUN_002f7ae8(0x460420) when debugging
+///   and stores the output word (last nonzero hi, initially 0) to
+///   *param4. Returns consumed. The out word lives in out_word
+///   (out_set records whether *param4 was written) and is also returned.
+pub fn w17a_read_chunks_002f4348(mut s: W17aRead002f4348, param1: u32, param2: i32, param3: i32) -> (i32, i32) {
+    if 0i32 < s.debug_level {
+        w17a_read_log_002f4348(mut s, 0x4603a8i32, param1.to_i32(), 0i32, 0i32, 0i32)
+    }
+    let uvar2 = 0i32
+    if s.ded74 == 0i32 { return (0i32, s.out_word) }
+    let uvar5 = 0i32
+    // FUN_002f82c0(param2, param1<<11): flush covers [param2, param2+len).
+    let flush_to = param2 + (param1 << 11u32).to_i32()
+    if flush_to > s.flush_end { s.flush_end = flush_to }
+    if param3 == 0i32 {
+        let raw = w17a_rpc_next_002f4348(mut s, param1, param2)
+        uvar5 = (raw & 0xffffu32).to_i32()
+        s.out_word = (raw >> 16u32).to_i32()
+        s.out_set = true
+        return (uvar5, s.out_word)
+    }
+    let i3 = 0i32
+    let hi = 0i32
+    let lo = 0i32
+    let finished = false
+    while !finished {
+        // Inner do-while(uVar1 == 0).
+        while true {
+            let remain = param1 - uvar5.to_u32()
+            let raw = w17a_rpc_next_002f4348(mut s, remain, param2 + i3)
+            lo = (raw & 0xffffu32).to_i32()
+            hi = (raw >> 16u32).to_i32()
+            uvar5 = uvar5 + lo
+            if hi == 0i32 {
+                if lo == 0i32 {
+                    // FUN_002f6158(600) wait.
+                    s.clock = s.clock + 600i32
+                }
+            } else {
+                uvar2 = hi
+                if 0i32 < s.debug_level {
+                    w17a_read_log_002f4348(mut s, 0x4603d8i32, uvar5, lo, param1.to_i32(), hi)
+                }
+            }
+            if uvar5.to_u32() == param1 {
+                finished = true
+                break
+            }
+            i3 = uvar5 * 0x800i32
+            if hi != 0i32 { break }
+        }
+        if finished { break }
+        if lo == 0i32 {
+            finished = true
+        } else {
+            i3 = uvar5 * 0x800i32
+        }
+    }
+    // LAB_002f445c:
+    if 0i32 < s.debug_level {
+        w17a_read_log_002f4348(mut s, 0x460420i32, 0i32, 0i32, 0i32, 0i32)
+    }
+    s.out_word = uvar2
+    s.out_set = true
+    (uvar5, s.out_word)
+}
+
+test "FUN_002f4348 gated zero, single-shot, wait/retry, hi-break, exact-complete and outer-continue loops" {
+    // Debug log runs, then DAT_003ded74 == 0 returns 0 untouched.
+    let a = W17aRead002f4348 {}
+    a.debug_level = 1i32
+    let ra = w17a_read_chunks_002f4348(mut a, 100u32, 500000i32, 7i32)
+    assert ra == (0i32, -777i32) && !a.out_set && a.out_word == -777i32
+    assert a.log_len == 1i32 && a.log_codes[0] == 0x4603a8i32 && a.log_a[0] == 100i32
+    assert a.flush_end == 0i32 && a.clock == 0i32
+    // param3 == 0 single shot.
+    let b = W17aRead002f4348 {}
+    b.debug_level = 2i32
+    b.ded74 = 1i32
+    b.svc_addrs[0] = 500000i32
+    b.svc_hi[0] = 10i32
+    b.svc_lo[0] = 20i32
+    b.svc_len = 1i32
+    let rb = w17a_read_chunks_002f4348(mut b, 100u32, 500000i32, 0i32)
+    assert rb == (20i32, 10i32) && b.out_word == 10i32 && b.out_set
+    assert b.flush_end == 500000i32 + 204800i32
+    assert b.log_len == 1i32 && b.log_codes[0] == 0x4603a8i32 && b.clock == 0i32
+    // Chunked: hi0/lo0 waits and retries, hi0/lo30 continues the do-while,
+    // hi5/lo0 logs and breaks with consumed=30.
+    let c = W17aRead002f4348 {}
+    c.debug_level = 1i32
+    c.ded74 = 1i32
+    c.svc_busy = 1i32
+    c.svc_addrs[0] = 500000i32
+    c.svc_hi[0] = 0i32
+    c.svc_lo[0] = 30i32
+    c.svc_addrs[1] = 561440i32
+    c.svc_hi[1] = 5i32
+    c.svc_lo[1] = 0i32
+    c.svc_len = 2i32
+    let rc = w17a_read_chunks_002f4348(mut c, 100u32, 500000i32, 7i32)
+    assert rc == (30i32, 5i32) && c.out_word == 5i32 && c.out_set
+    assert c.clock == 600i32 && c.svc_busy == 0i32 && c.flush_end == 500000i32 + 204800i32
+    assert c.log_len == 3i32 && c.log_codes[0] == 0x4603a8i32 && c.log_codes[1] == 0x4603d8i32 && c.log_codes[2] == 0x460420i32
+    assert c.log_a[1] == 30i32 && c.log_b[1] == 0i32 && c.log_c[1] == 100i32 && c.log_d[1] == 5i32
+    // Exact completion jumps to the tail from inside the do-while.
+    let d = W17aRead002f4348 {}
+    d.ded74 = 1i32
+    d.svc_addrs[0] = 500000i32
+    d.svc_hi[0] = 0i32
+    d.svc_lo[0] = 20i32
+    d.svc_addrs[1] = 540960i32
+    d.svc_hi[1] = 3i32
+    d.svc_lo[1] = 30i32
+    d.svc_len = 2i32
+    let rd = w17a_read_chunks_002f4348(mut d, 50u32, 500000i32, 7i32)
+    assert rd == (50i32, 3i32) && d.clock == 0i32 && d.log_len == 0i32
+    assert d.flush_end == 500000i32 + 102400i32
+    // Outer continue: hi!=0 with lo!=0 loops again, hi!=0 lo0 finally breaks.
+    let e = W17aRead002f4348 {}
+    e.ded74 = 9i32
+    e.svc_addrs[0] = 500000i32
+    e.svc_hi[0] = 1i32
+    e.svc_lo[0] = 10i32
+    e.svc_addrs[1] = 520480i32
+    e.svc_hi[1] = 0i32
+    e.svc_lo[1] = 5i32
+    e.svc_addrs[2] = 530720i32
+    e.svc_hi[2] = 4i32
+    e.svc_lo[2] = 0i32
+    e.svc_len = 3i32
+    let re = w17a_read_chunks_002f4348(mut e, 100u32, 500000i32, 1i32)
+    assert re == (15i32, 4i32) && e.clock == 0i32 && e.out_word == 4i32 && e.flush_end == 500000i32 + 204800i32
+}

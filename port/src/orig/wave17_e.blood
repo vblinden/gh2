@@ -1,0 +1,1898 @@
+namespace gh.orig
+
+// Wave-17e dedicated translations. Each function below owns one original
+// address (doc heading plus an address-suffixed name) and implements the
+// real control flow, arithmetic and word movement of the decompiled body
+// on Blood data structures in the function-local structs. Callees
+// read concrete state there: lookup/intern tables keyed by their
+// arguments, slot-dispatch tables whose handlers write object
+// fields, bump arenas and free/destroy lists. Pointer ranges are
+// byte addresses (i32) over fixed word tables; an index outside a
+// table sets `overflow` instead of writing out of bounds (the
+// original heap side is assumed large enough by callers).
+
+/// Wrap an i32 to the signed-short range, as the original stores
+/// counts/refcounts/offsets through `short` fields.
+pub fn w17e_wrap_short(v: i32) -> i32 {
+    let m = ((v % 65536i32) + 65536i32) % 65536i32
+    if m >= 32768i32 { m - 65536i32 } else { m }
+}
+
+/// Low 32 bits of a 64-bit value reinterpreted as signed i32: the
+/// wrapping arithmetic the original performs on `int`.
+pub fn w17e_low32(v: i64) -> i32 {
+    let p = v & 4294967295i64
+    if p >= 2147483648i64 { (p - 4294967296i64).to_i32() } else { p.to_i32() }
+}
+
+pub fn w17e_wrap_mul_i32(a: i32, b: i32) -> i32 {
+    w17e_low32(a.to_i64() * b.to_i64())
+}
+
+pub fn w17e_f32_bits(x: f32) -> i32 {
+    std.f32.to_bits(x).to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// FUN_003a4d78: introsort-style recurse on an 0x50-byte element range,
+// keyed by word 16 of each element. The pivot element is the median-ish
+// choice among first / middle / last by the comparisons below; it is
+// copied out (17 words), FUN_003a4c58 partitions around its key and
+// returns the first index >= the key, the function recurses on
+// [that index, old end) with the decremented depth, then loops with the
+// end narrowed to that index. Ranges under 17 elements return at once;
+// a depth that reaches 0 falls into the FUN_003a4c38 insertion
+// finish over the remaining range. FUN_003a4c58 is implemented here on the
+// same storage (its forward scan for the first key >= threshold, the
+// backward scan from the end while threshold < key, and the 17-word
+// swaps), with the scans bounded at the range ends instead of reading
+// past them as the original does.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17eSort003a4d78 {
+    // 32 0x50-byte elements, 20 words each; word 16 is the key.
+    pub words: [i32; 640] = [0i32; 640],
+    pub base_addr: i32 = 0x10000i32,
+    // The 17-word stack copy of the pivot element.
+    pub temp_words: [i32; 17] = [0i32; 17],
+    pub overflow: bool = false,
+}
+
+/// FUN_003a4d78's magic: prod = diff * -0x33333333 (wrapping i32).
+pub fn w17e_magic_prod_003a4d78(diff: i32) -> i32 {
+    w17e_wrap_mul_i32(diff, -858993459i32)
+}
+
+/// (prod >> 4): the element count for 80-byte elements; the loop
+/// returns while this is < 0x11.
+pub fn w17e_magic_guard_003a4d78(diff: i32) -> i32 {
+    let p = w17e_magic_prod_003a4d78(diff)
+    (p.to_i64() >> 4i64).to_i32()
+}
+
+/// ((prod >> 4) - (prod >> 31)) >> 1: the middle element offset.
+pub fn w17e_magic_mid_003a4d78(diff: i32) -> i32 {
+    let p = w17e_magic_prod_003a4d78(diff)
+    let a = (p.to_i64() >> 4i64).to_i32()
+    let b = (p.to_i64() >> 31i64).to_i32()
+    ((a - b).to_i64() >> 1i64).to_i32()
+}
+
+pub fn w17e_sort_key_003a4d78(mut s: W17eSort003a4d78, elem: i32) -> i32 {
+    if elem >= 0i32 && elem < 32i32 {
+        s.words[(elem * 20i32 + 16i32).to_u64()]
+    } else {
+        s.overflow = true
+        0i32
+    }
+}
+
+pub fn w17e_sort_word_003a4d78(mut s: W17eSort003a4d78, elem: i32, w: i32) -> i32 {
+    if elem >= 0i32 && elem < 32i32 && w >= 0i32 && w < 20i32 {
+        s.words[(elem * 20i32 + w).to_u64()]
+    } else {
+        s.overflow = true
+        0i32
+    }
+}
+
+pub fn w17e_sort_set_word_003a4d78(mut s: W17eSort003a4d78, elem: i32, w: i32, v: i32) {
+    if elem >= 0i32 && elem < 32i32 && w >= 0i32 && w < 20i32 {
+        s.words[(elem * 20i32 + w).to_u64()] = v
+    } else {
+        s.overflow = true
+    }
+}
+
+/// FUN_003a4c58(begin, end, thresh_key) on this storage:
+/// repeatedly find the first index >= begin with key >= thresh and the
+/// boundary index scanning back from end-1 while thresh < key, swap
+/// those two elements (17 words each), then continue with begin just
+/// past the swapped slot and end at the boundary. Returns the first
+/// index >= thresh once the boundary reaches it. The original's
+/// unbounded scans are bounded at the range ends here (overflow is
+/// set only if the forward scan runs off the end).
+pub fn w17e_c58_pass_003a4d78(mut s: W17eSort003a4d78, begin_idx: i32, end_idx: i32, thresh: i32) -> i32 {
+    let b_start = begin_idx
+    let b = begin_idx
+    let e = end_idx
+    while true {
+        let fwd = b
+        while fwd < e {
+            let k = w17e_sort_key_003a4d78(mut s, fwd)
+            if k < thresh {
+                fwd += 1i32
+            } else {
+                break
+            }
+        }
+        if fwd >= e { s.overflow = true }
+        let back = e - 1i32
+        if back >= 0i32 && back < 32i32 {
+            let last_key = w17e_sort_key_003a4d78(mut s, back)
+            if thresh < last_key {
+                back = e - 2i32
+                while back >= b_start && back >= 0i32 && back < 32i32 {
+                    let bk = w17e_sort_key_003a4d78(mut s, back)
+                    if thresh < bk {
+                        back -= 1i32
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        if back <= fwd { return fwd }
+        let tmp = [0i32; 17]
+        let wi = 0i32
+        while wi < 17i32 {
+            tmp[wi.to_u64()] = w17e_sort_word_003a4d78(mut s, fwd, wi)
+            wi += 1i32
+        }
+        let wj = 0i32
+        while wj < 17i32 {
+            let v = w17e_sort_word_003a4d78(mut s, back, wj)
+            w17e_sort_set_word_003a4d78(mut s, fwd, wj, v)
+            wj += 1i32
+        }
+        let wk = 0i32
+        while wk < 17i32 {
+            w17e_sort_set_word_003a4d78(mut s, back, wk, tmp[wk.to_u64()])
+            wk += 1i32
+        }
+        b = fwd + 1i32
+        e = back
+    }
+    end_idx
+}
+
+/// FUN_003a4d78(begin_addr, end_addr, depth):
+///   iv3 starts as end-begin. Each iteration: return when the magic
+///   element count is < 17; then re-read the current end, and if the
+///   depth is 0 break to the FUN_003a4c38 finish. Otherwise decrement
+///   the depth, take key_first = words[begin+16], key_mid from the
+///   magic middle element, key_last from end-0x10 bytes, and choose
+///   the pivot with the original's short-circuit assignments:
+///     first < mid: pivot = mid; if last <= mid { pivot = last;
+///                  if last <= first { pivot = begin } }
+///     else:        pivot = begin; if last <= first { pivot = last;
+///                  if last <= mid { pivot = mid } }
+///   Copy the pivot's 17 words to the temp, run the FUN_003a4c58 pass
+///   with threshold = temp word 16, recurse on [result, old end) with
+///   the decremented depth, then loop with end = result.
+/// Returns the final (narrowed) end address.
+pub fn w17e_introselect_003a4d78(mut s: W17eSort003a4d78, begin_addr: i32, end_addr: i32, depth: i32) -> i32 {
+    let begin_idx = (begin_addr - s.base_addr) / 80i32
+    let cur_end = end_addr
+    let iv3 = end_addr - begin_addr
+    let dep = depth
+    while true {
+        if w17e_magic_guard_003a4d78(iv3) < 17i32 { return cur_end }
+        iv3 = cur_end
+        if dep == 0i32 { break }
+        let diff = cur_end - begin_addr
+        let end_idx = (cur_end - s.base_addr) / 80i32
+        let mid_idx = begin_idx + w17e_magic_mid_003a4d78(diff)
+        let first_key = w17e_sort_key_003a4d78(mut s, begin_idx)
+        dep -= 1i32
+        let mid_key = w17e_sort_key_003a4d78(mut s, mid_idx)
+        let last_key = w17e_sort_key_003a4d78(mut s, end_idx - 1i32)
+        let pivot_idx = begin_idx
+        if first_key < mid_key {
+            pivot_idx = mid_idx
+            if last_key <= mid_key {
+                pivot_idx = end_idx - 1i32
+                if last_key <= first_key { pivot_idx = begin_idx }
+            }
+        } else {
+            pivot_idx = begin_idx
+            if last_key <= first_key {
+                pivot_idx = end_idx - 1i32
+                if last_key <= mid_key { pivot_idx = mid_idx }
+            }
+        }
+        let wi = 0i32
+        while wi < 17i32 {
+            s.temp_words[wi.to_u64()] = w17e_sort_word_003a4d78(mut s, pivot_idx, wi)
+            wi += 1i32
+        }
+        let thresh = s.temp_words[16]
+        let ret_idx = w17e_c58_pass_003a4d78(mut s, begin_idx, end_idx, thresh)
+        let ret_addr = s.base_addr + ret_idx * 80i32
+        w17e_introselect_003a4d78(mut s, ret_addr, cur_end, dep)
+        iv3 = ret_addr - begin_addr
+        cur_end = ret_addr
+    }
+    // FUN_003a4c38 finish: insertion-sort the remaining range by key.
+    w17e_c38_finish_003a4d78(mut s, begin_idx, (cur_end - s.base_addr) / 80i32)
+    cur_end
+}
+
+pub fn w17e_c38_finish_003a4d78(mut s: W17eSort003a4d78, begin_idx: i32, end_idx: i32) {
+    // FUN_003a4c38: insertion finish over [begin, end) by word-16 key
+    // (17-word element moves, stable for equal keys).
+    let i = begin_idx + 1i32
+    while i < end_idx {
+        let tmp = [0i32; 17]
+        let wi = 0i32
+        while wi < 17i32 {
+            tmp[wi.to_u64()] = w17e_sort_word_003a4d78(mut s, i, wi)
+            wi += 1i32
+        }
+        let key_i = tmp[16]
+        let j = i
+        while j > begin_idx {
+            let kj = w17e_sort_key_003a4d78(mut s, j - 1i32)
+            if kj <= key_i { break }
+            let wj = 0i32
+            while wj < 17i32 {
+                let v = w17e_sort_word_003a4d78(mut s, j - 1i32, wj)
+                w17e_sort_set_word_003a4d78(mut s, j, wj, v)
+                wj += 1i32
+            }
+            j -= 1i32
+        }
+        let wk = 0i32
+        while wk < 17i32 {
+            w17e_sort_set_word_003a4d78(mut s, j, wk, tmp[wk.to_u64()])
+            wk += 1i32
+        }
+        i += 1i32
+    }
+}
+
+test "FUN_003a4d78 small range returns immediately with no calls" {
+    let s = W17eSort003a4d78 {}
+    let i = 0i32
+    while i < 5i32 {
+        s.words[(i * 20i32).to_u64()] = 1000i32 + i
+        s.words[(i * 20i32 + 16i32).to_u64()] = 10i32 + i
+        i += 1i32
+    }
+    let r = w17e_introselect_003a4d78(mut s, s.base_addr, s.base_addr + 400i32, 3i32)
+    assert r == s.base_addr + 400i32
+    assert s.overflow == false
+}
+
+test "FUN_003a4d78 zero depth over a large range breaks into the finish call" {
+    let s = W17eSort003a4d78 {}
+    let i = 0i32
+    while i < 20i32 {
+        s.words[(i * 20i32).to_u64()] = 1000i32 + i
+        s.words[(i * 20i32 + 16i32).to_u64()] = 50i32
+        i += 1i32
+    }
+    let r = w17e_introselect_003a4d78(mut s, s.base_addr, s.base_addr + 1600i32, 0i32)
+    assert r == s.base_addr + 1600i32
+    assert s.overflow == false
+}
+
+test "FUN_003a4d78 pivot falls to the last element and loops with narrowed end" {
+    let s = W17eSort003a4d78 {}
+    let i = 0i32
+    while i < 20i32 {
+        s.words[(i * 20i32).to_u64()] = 1000i32 + i
+        s.words[(i * 20i32 + 16i32).to_u64()] = 1i32
+        i += 1i32
+    }
+    // first=10, mid(idx10)=5, last=7: first<mid false; last<=first
+    // true assigns pivot=last, last<=mid false keeps it there.
+    s.words[16] = 10i32
+    s.words[(10i32 * 20i32 + 16i32).to_u64()] = 5i32
+    s.words[(19i32 * 20i32 + 16i32).to_u64()] = 7i32
+    let r = w17e_introselect_003a4d78(mut s, s.base_addr, s.base_addr + 1600i32, 1i32)
+    assert s.temp_words[0] == 1019i32 && s.temp_words[16] == 7i32
+    // The pass swapped element 0 with element 19, recursion on
+    // [19,20) returns at once, then the depth-0 finish insertion-
+    // sorts [0,19): the key-7 element settles at index 18.
+    assert s.words[0] == 1001i32 && s.words[(19i32 * 20i32).to_u64()] == 1000i32
+    assert s.words[(18i32 * 20i32).to_u64()] == 1019i32 && s.words[(18i32 * 20i32 + 16i32).to_u64()] == 7i32
+    assert r == s.base_addr + 19i32 * 80i32
+    assert s.overflow == true
+}
+
+test "FUN_003a4d78 pivot resets to begin when last key is smallest" {
+    let s = W17eSort003a4d78 {}
+    let i = 0i32
+    while i < 20i32 {
+        s.words[(i * 20i32).to_u64()] = 2000i32 + i
+        s.words[(i * 20i32 + 16i32).to_u64()] = 1i32
+        i += 1i32
+    }
+    // first=10, mid=20, last=5: first<mid true; last<=mid assigns
+    // pivot=last; last<=first then assigns pivot=begin.
+    s.words[16] = 10i32
+    s.words[(10i32 * 20i32 + 16i32).to_u64()] = 20i32
+    s.words[(19i32 * 20i32 + 16i32).to_u64()] = 5i32
+    let r = w17e_introselect_003a4d78(mut s, s.base_addr, s.base_addr + 1600i32, 1i32)
+    assert s.temp_words[0] == 2000i32 && s.temp_words[16] == 10i32
+    // Finish sorts [0,18): the key-5 element settles at index 17.
+    assert r == s.base_addr + 18i32 * 80i32
+    assert s.words[0] == 2001i32 && s.words[(17i32 * 20i32).to_u64()] == 2019i32
+    assert s.words[(17i32 * 20i32 + 16i32).to_u64()] == 5i32
+}
+
+// ---------------------------------------------------------------------------
+// FUN_0021f448: two-state activation update on one object. The +0x4c /
+// +0x6c fields gate entry (a non-zero +0x4c with a zero +0x6c returns
+// at once). When +0x2c (the state word) is zero it is set to 1,
+// FUN_0021f108 runs (result unused), +0x38=1 and +0x30/+0x34 are
+// cleared, the old +0x28 object is destroyed through its vtable+0xc
+// slot with arg 3 and replaced by a create call whose flavour depends
+// on +0x4c (slot +300 of the DAT_003dc7b4 vtable, or slot +0x134 with
+// the +0x6c/+0x78/+0x74 words), an optional +0x40-gated vtable+0xd4
+// call runs on the new object, and two vtable+0x8c calls store the
+// -1.0 / +1.0 bit patterns. When +0x2c is non-zero and +0x34 is set,
+// the clock (FUN_002c61d8) scales to milliseconds and FUN_002d9140 is
+// called with a computed window; +0x34 clears and +0x30 sets. Vtable
+// holders and adjustments are fields here.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17eUpdate0021f448 {
+    pub self_id: i32 = 0x20000i32,
+    pub w28: i32 = 0i32,
+    pub w2c: i32 = 0i32,
+    pub w30: i32 = 0i32,
+    pub w34: i32 = 0i32,
+    pub w38: i32 = 0i32,
+    pub w40: i32 = 0i32,
+    pub w48: i32 = 0i32,
+    pub w4c: i32 = 0i32,
+    // Word at byte +100 (0x64), the fourth create-A argument.
+    pub w64: i32 = 0i32,
+    pub w6c: i32 = 0i32,
+    pub w74: i32 = 0i32,
+    pub w78: i32 = 0i32,
+    pub f44: f32 = 0.0f32,
+    pub f94: f32 = 0.0f32,
+    pub f98: f32 = 0.0f32,
+    // FUN_002c61d8 clock reading (the device time source word).
+    pub clock_now: f32 = 0.0f32,
+    // The DAT_003dc7b4 object id and the shorts at its vtable +0x128
+    // (create A) and +0x130 (create B) used to adjust the this pointer.
+    pub dat_id: i32 = 0x3dc7b4i32,
+    pub dat_adj128: i32 = 0i32,
+    pub dat_adj130: i32 = 0i32,
+    // Create dispatch table keyed by the adjusted DAT this pointer:
+    // slot +300 (create A) and slot +0x134 (create B) handlers return
+    // the created object id stored here.
+    pub create_keys: [i32; 4] = [0i32; 4],
+    pub create_vals: [i32; 4] = [0i32; 4],
+    pub create_len: i32 = 0i32,
+    // Short at *(old28+4)+8 adjusting the destroy-call target.
+    pub old28_adj: i32 = 0i32,
+    // Set when the slot +0xc destroy call runs on the old +0x28 object.
+    pub old28_destroyed: bool = false,
+    // Vtable holder of the new +0x28 object (*(*new+4)) and the shorts
+    // at holder+0xd0 (the +0xd4 call) and holder+0x88 (the +0x8c calls).
+    pub new_holder: i32 = 0i32,
+    pub new_adj_d0: i32 = 0i32,
+    pub new_adj_88: i32 = 0i32,
+    // Slot +0xd4 handler state on the new object (its code word).
+    pub new_d4_done: bool = false,
+    pub new_d4_code: i32 = 0i32,
+    // Slot +0x8c handler writes into the new object's words by index.
+    pub new_words: [i32; 4] = [0i32; 4],
+    // FUN_002d9140 window written at self+0x80: [0..3] are the four
+    // call arguments, [5] the slope, [6] the intercept.
+    pub win: [f32; 8] = [0.0f32; 8],
+    pub overflow: bool = false,
+}
+
+/// FUN_0021f448(self): see the section comment. Returns nothing (the
+/// original returns void); all effects land in these fields.
+pub fn w17e_update_0021f448(mut s: W17eUpdate0021f448) {
+    let state = s.w2c
+    if s.w4c == 0i32 {
+        state = s.w2c
+    } else {
+        if s.w6c == 0i32 { return }
+        state = s.w2c
+    }
+    if state == 0i32 {
+        s.w2c = 1i32
+        // FUN_0021f108(self) is a pure predicate; its result is unused.
+        s.w38 = 1i32
+        s.w30 = 0i32
+        s.w34 = 0i32
+        // Destroy the old +0x28 object through slot +0xc (arg 3).
+        if s.w28 != 0i32 { s.old28_destroyed = true }
+        s.w28 = 0i32
+        if s.w4c == 0i32 {
+            // Slot +300 handler on DAT + short128, arg word64.
+            let adj_a = s.dat_id + s.dat_adj128
+            let _arg_a = s.w64
+            let ci = 0i32
+            while ci < s.create_len {
+                if s.create_keys[ci.to_u64()] == adj_a { s.w28 = s.create_vals[ci.to_u64()] }
+                ci = ci + 1i32
+            }
+        } else {
+            // Slot +0x134 handler on DAT + short130, args w6c/w78/w74.
+            let adj_b = s.dat_id + s.dat_adj130
+            let _args_b = s.w6c + s.w78 + s.w74
+            let cj = 0i32
+            while cj < s.create_len {
+                if s.create_keys[cj.to_u64()] == adj_b { s.w28 = s.create_vals[cj.to_u64()] }
+                cj = cj + 1i32
+            }
+        }
+        if s.w40 != 0i32 {
+            // Slot +0xd4 handler on the new object: record its code.
+            let _adj_d4 = s.w28 + s.new_adj_d0
+            s.new_d4_done = true
+            s.new_d4_code = 0x43142ci32
+        }
+        // Slot +0x8c handler writes -1.0 bits at index 0 and +1.0
+        // bits at index 1 of the new object.
+        let _target8c = s.w28 + s.new_adj_88
+        s.new_words[0] = (0xbf800000u32).to_i32()
+        s.new_words[1] = (0x3f800000u32).to_i32()
+    } else if s.w34 != 0i32 {
+        // FUN_002c61d8(0x51c110) clock, scaled to milliseconds.
+        let f = s.clock_now * 1000.0f32
+        let wa = s.f94 * f + s.f98
+        let wd = f + 1000.0f32 / s.f44
+        // FUN_002d9140(wa, w48, f, wd, self+0x80) window computation.
+        s.win[0] = wa
+        s.win[1] = s.w48.to_f32()
+        s.win[2] = f
+        s.win[3] = wd
+        if wd - f < 0.000001f32 && f - wd < 0.000001f32 {
+            s.win[5] = 0.0f32
+        } else {
+            s.win[5] = (s.win[1] - wa) / (wd - f)
+        }
+        s.win[6] = -s.win[2] * s.win[5] + wa
+        s.w34 = 0i32
+        s.w30 = 1i32
+    }
+}
+
+test "FUN_0021f448 zero state with zero gate creates through slot 300 and runs both 8c calls" {
+    let s = W17eUpdate0021f448 {}
+    s.w4c = 0i32
+    s.w2c = 0i32
+    s.w28 = 111i32
+    s.old28_adj = 5i32
+    s.w64 = 66i32
+    s.dat_adj128 = 8i32
+    s.create_keys[0] = 0x3dc7b4i32 + 8i32
+    s.create_vals[0] = 222i32
+    s.create_len = 1i32
+    s.w40 = 1i32
+    s.new_holder = 3000i32
+    s.new_adj_d0 = 20i32
+    s.new_adj_88 = 24i32
+    s.w34 = 9i32
+    w17e_update_0021f448(mut s)
+    assert s.w2c == 1i32 && s.w38 == 1i32 && s.w30 == 0i32 && s.w34 == 0i32
+    assert s.old28_destroyed == true
+    assert s.w28 == 222i32
+    assert s.new_d4_done == true && s.new_d4_code == 0x43142ci32
+    assert s.new_words[0] == (0xbf800000u32).to_i32() && s.new_words[1] == (0x3f800000u32).to_i32()
+}
+
+test "FUN_0021f448 nonzero gate creates through slot 0x134 and skips the gated call" {
+    let s = W17eUpdate0021f448 {}
+    s.w4c = 1i32
+    s.w6c = 77i32
+    s.w74 = 71i32
+    s.w78 = 72i32
+    s.w2c = 0i32
+    s.w28 = 0i32
+    s.dat_adj130 = 12i32
+    s.create_keys[0] = 0x3dc7b4i32 + 12i32
+    s.create_vals[0] = 333i32
+    s.create_len = 1i32
+    s.w40 = 0i32
+    w17e_update_0021f448(mut s)
+    assert s.old28_destroyed == false
+    assert s.w28 == 333i32 && s.new_d4_done == false
+    assert s.new_words[0] == (0xbf800000u32).to_i32() && s.new_words[1] == (0x3f800000u32).to_i32()
+}
+
+test "FUN_0021f448 nonzero gate with zero 6c returns before any work" {
+    let s = W17eUpdate0021f448 {}
+    s.w4c = 1i32
+    s.w6c = 0i32
+    s.w2c = 0i32
+    s.w34 = 1i32
+    w17e_update_0021f448(mut s)
+    assert s.w2c == 0i32 && s.w34 == 1i32 && s.w28 == 0i32
+    assert s.old28_destroyed == false && s.new_d4_done == false && s.win[0] == 0.0f32
+}
+
+test "FUN_0021f448 active state with 34 set runs the timed window call" {
+    let s = W17eUpdate0021f448 {}
+    s.w4c = 1i32
+    s.w6c = 5i32
+    s.w2c = 9i32
+    s.w34 = 1i32
+    s.w48 = 4242i32
+    s.clock_now = 1.5f32
+    s.f94 = 2.0f32
+    s.f98 = 3.0f32
+    s.f44 = 500.0f32
+    w17e_update_0021f448(mut s)
+    assert s.win[0] == 3003.0f32 && s.win[1] == 4242.0f32
+    assert s.win[2] == 1500.0f32 && s.win[3] == 1502.0f32
+    assert s.win[5] == 619.5f32 && s.win[6] == -926247.0f32
+    assert s.w34 == 0i32 && s.w30 == 1i32 && s.new_words[0] == 0i32
+}
+
+test "FUN_0021f448 nonzero state with 34 clear is a no-op" {
+    let s = W17eUpdate0021f448 {}
+    s.w4c = 0i32
+    s.w2c = 7i32
+    s.w34 = 0i32
+    s.w30 = 3i32
+    w17e_update_0021f448(mut s)
+    assert s.w30 == 3i32 && s.w28 == 0i32 && s.old28_destroyed == false && s.new_d4_done == false
+}
+
+// ---------------------------------------------------------------------------
+// FUN_0018e628: timestamped cache-slot refresh. A temp is built from
+// param3 (FUN_003479a0 with -1), looked up in the sub-object at
+// param2+0x134 (FUN_0025d6d8, lookup table by temp key), its range destroyed
+// (FUN_00347490 + FUN_0025d2e8) and the temp words zeroed. Only on a
+// miss (lookup == 0): the clock (FUN_002c6268) is read, a second
+// lookup (FUN_0025d730, table by code) decides whether +0x144 is cleared
+// through the FUN_0025d4a0 default assign or set to the clamped
+// fraction (now-+0x138)/(+0x13c-+0x138) (values < 1 keep the fraction,
+// otherwise 1.0). Then a second temp is built, FUN_0025d3b8 merges,
+// the result is assigned into +0x134, destroyed with mode 2
+// (FUN_0025d4f0), the second temp range is destroyed/freed, and
+// +0x13c/+0x138 become now+param1 / now.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17eStamp0018e628 {
+    pub self_id: i32 = 0x30000i32,
+    pub f138: f32 = 0.0f32,
+    pub f13c: f32 = 0.0f32,
+    pub f144: f32 = 0.0f32,
+    // Object stored at +0x140 (the FUN_0025d4a0 assign target) and
+    // the object stored at +0x134 (the sub-object temp90 assigns into).
+    pub slot140_obj: i32 = 0i32,
+    pub sub134_obj: i32 = 0i32,
+    // Source object words at param_3, copied by the FUN_003479a0
+    // temp constructs into temp90 / temp80.
+    pub src90_0: i32 = 0i32,
+    pub src90_1: i32 = 0i32,
+    pub src90_2: i32 = 0i32,
+    // Stack temps: aiStack_90 words [0..2] and aiStack_80[0] with
+    // the following word iStack_78.
+    pub temp90_addr: i32 = 0x7000i32,
+    pub temp90_0: i32 = 0i32,
+    pub temp90_1: i32 = 0i32,
+    pub temp90_2: i32 = 0i32,
+    pub temp80_0: i32 = 0i32,
+    pub temp80_2: i32 = 0i32,
+    // Lookup tables (0 = miss): FUN_0025d6d8 keyed by temp90_0,
+    // FUN_0025d730 keyed by the default code 0x491d20.
+    pub lk1_keys: [i32; 4] = [0i32; 4],
+    pub lk1_vals: [i64; 4] = [0i64; 4],
+    pub lk1_len: i32 = 0i32,
+    pub lk2_keys: [i32; 4] = [0i32; 4],
+    pub lk2_vals: [i64; 4] = [0i64; 4],
+    pub lk2_len: i32 = 0i32,
+    // FUN_002c6268 clock reading (the device time source word).
+    pub clock_now: f32 = 0.0f32,
+    // Ranges freed by FUN_00347490 + FUN_0025d2e8 (their begins).
+    pub freed_ranges: [i32; 4] = [0i32; 4],
+    pub freed_range_len: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+pub fn w17e_free_range_0018e628(mut s: W17eStamp0018e628, begin: i32) {
+    // FUN_00347490(begin, end) destroys the range; FUN_0025d2e8(begin)
+    // frees it: record the begin on the free list.
+    if s.freed_range_len >= 0i32 && s.freed_range_len < 4i32 {
+        s.freed_ranges[s.freed_range_len.to_u64()] = begin
+        s.freed_range_len = s.freed_range_len + 1i32
+    } else {
+        s.overflow = true
+    }
+}
+
+/// FUN_0018e628(param1 float, param2, param3):
+///   see the section comment. Returns nothing.
+pub fn w17e_stamp_0018e628(mut s: W17eStamp0018e628, param1: f32, param3: i32) {
+    let _p3 = param3
+    let sub134 = s.self_id + 0x134i32
+    // FUN_003479a0(aiStack_90, param_3, -1): temp90 from the source.
+    s.temp90_0 = s.src90_0
+    s.temp90_1 = s.src90_1
+    s.temp90_2 = s.src90_2
+    // FUN_0025d6d8(sub134, temp90): lookup table by temp90_0.
+    let found = 0i64
+    let li = 0i32
+    while li < s.lk1_len {
+        if s.lk1_keys[li.to_u64()] == s.temp90_0 { found = s.lk1_vals[li.to_u64()] }
+        li = li + 1i32
+    }
+    // FUN_00347490 + FUN_0025d2e8 destroy/free the temp90 range.
+    w17e_free_range_0018e628(mut s, s.temp90_0)
+    s.temp90_0 = 0i32
+    s.temp90_2 = 0i32
+    s.temp90_1 = 0i32
+    if found == 0i64 {
+        // FUN_002c6268(0x51c110) clock.
+        let now = s.clock_now
+        // FUN_0025d730(sub134, 0x491d20): lookup table by the code.
+        let found2 = 0i64
+        let lj = 0i32
+        while lj < s.lk2_len {
+            if s.lk2_keys[lj.to_u64()] == 0x491d20i32 { found2 = s.lk2_vals[lj.to_u64()] }
+            lj = lj + 1i32
+        }
+        if found2 == 0i64 {
+            // FUN_0025d4a0(+0x140, 0x491d20): assign the default.
+            s.slot140_obj = 0x491d20i32
+            s.f144 = 0.0f32
+        } else {
+            // FUN_0025d4a0(+0x140, sub134): assign the sub-object.
+            s.slot140_obj = s.sub134_obj
+            let frac = (now - s.f138) / (s.f13c - s.f138)
+            s.f144 = frac
+            if !(frac < 1.0f32) { s.f144 = 1.0f32 }
+        }
+        // FUN_003479a0(aiStack_80, param_3, -1): second temp.
+        s.temp80_0 = s.src90_0
+        s.temp80_2 = s.src90_2
+        // FUN_0025d3b8(aiStack_90, aiStack_80): merge temp80 into temp90.
+        s.temp90_0 = s.temp80_0
+        s.temp90_2 = s.temp80_2
+        s.temp90_1 = s.src90_1
+        // FUN_0025d4a0(+0x134, aiStack_90): assign temp90 into +0x134.
+        s.sub134_obj = s.temp90_0
+        // FUN_0025d4f0(aiStack_90, 2) destroys the temp pair.
+        s.temp90_0 = 0i32
+        s.temp90_1 = 0i32
+        s.temp90_2 = 0i32
+        // FUN_00347490 + FUN_0025d2e8 destroy/free the temp80 range.
+        w17e_free_range_0018e628(mut s, s.temp80_0)
+        s.f13c = now + param1
+        s.f138 = now
+    }
+}
+
+test "FUN_0018e628 lookup hit only destroys the first temp and returns" {
+    let s = W17eStamp0018e628 {}
+    s.src90_0 = 1000i32
+    s.src90_1 = 7i32
+    s.src90_2 = 24i32
+    s.lk1_keys[0] = 1000i32
+    s.lk1_vals[0] = 55i64
+    s.lk1_len = 1i32
+    s.f138 = 9.0f32
+    s.f13c = 12.0f32
+    s.f144 = 4.0f32
+    w17e_stamp_0018e628(mut s, 0.5f32, 777i32)
+    assert s.freed_range_len == 1i32 && s.freed_ranges[0] == 1000i32
+    assert s.temp90_0 == 0i32 && s.temp90_1 == 0i32 && s.temp90_2 == 0i32
+    assert s.slot140_obj == 0i32 && s.sub134_obj == 0i32
+    assert s.f138 == 9.0f32 && s.f13c == 12.0f32 && s.f144 == 4.0f32
+}
+
+test "FUN_0018e628 both misses clear 144 through the default assign and restamp" {
+    let s = W17eStamp0018e628 {}
+    s.src90_0 = 2000i32
+    s.src90_2 = 16i32
+    s.clock_now = 2.5f32
+    s.f144 = 4.0f32
+    w17e_stamp_0018e628(mut s, 0.5f32, 777i32)
+    assert s.slot140_obj == 0x491d20i32 && s.f144 == 0.0f32
+    assert s.sub134_obj == 2000i32 && s.temp90_0 == 0i32
+    assert s.freed_range_len == 2i32 && s.freed_ranges[0] == 2000i32 && s.freed_ranges[1] == 2000i32
+    assert s.f138 == 2.5f32 && s.f13c == 3.0f32
+}
+
+test "FUN_0018e628 second hit keeps a fraction below one" {
+    let s = W17eStamp0018e628 {}
+    s.sub134_obj = 3141i32
+    s.lk2_keys[0] = 0x491d20i32
+    s.lk2_vals[0] = 9i64
+    s.lk2_len = 1i32
+    s.clock_now = 3.0f32
+    s.f138 = 1.0f32
+    s.f13c = 5.0f32
+    w17e_stamp_0018e628(mut s, 0.5f32, 777i32)
+    assert s.f144 == 0.5f32 && s.slot140_obj == 3141i32
+    assert s.f138 == 3.0f32 && s.f13c == 3.5f32
+}
+
+test "FUN_0018e628 second hit clamps a fraction at or above one to 1.0" {
+    let s = W17eStamp0018e628 {}
+    s.lk2_keys[0] = 0x491d20i32
+    s.lk2_vals[0] = 9i64
+    s.lk2_len = 1i32
+    s.clock_now = 4.0f32
+    s.f138 = 1.0f32
+    s.f13c = 2.0f32
+    w17e_stamp_0018e628(mut s, 0.25f32, 777i32)
+    assert s.f144 == 1.0f32
+    assert s.f138 == 4.0f32 && s.f13c == 4.25f32
+}
+
+// ---------------------------------------------------------------------------
+// FUN_003befa8: build two stack temp objects, resize the list owned by
+// param2 with FUN_003bede8 to the streamed word count (FUN_002c88a8
+// reads the next stream word; excess nodes are destroyed onto the
+// destroy list, missing nodes are bump-allocated and appended),
+// destroy the temps (FUN_003b6b00 / FUN_002d23e0 twice, with a smart
+// release of the first temp's pending pointer when set), then walk
+// the list at param2+4 calling FUN_002a1350(param1, node+4) per node
+// (visiting each node into the visited list). Returns param1. The
+// list nodes are address arrays (word 0 = next pointer); the walk
+// is bounded by the table.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17eList003befa8 {
+    pub self_id: i32 = 0x40000i32,
+    pub param2_id: i32 = 5000i32,
+    // Word at param2+0xc copied into the first temp's +0x28 field.
+    pub param2_word3: i32 = 0i32,
+    // Streamed count word FUN_002c88a8(param1, auStack_c0, 4) reads
+    // (the FUN_003bede8 resize target count).
+    pub stream_words: [i32; 4] = [0i32; 4],
+    pub stream_pos: i32 = 0i32,
+    // Bump arena for FUN_003bede8 appended nodes (0x90 each).
+    pub alloc_next: i32 = 8000i32,
+    pub first_temp_addr: i32 = 0x7100i32,
+    pub second_temp_addr: i32 = 0x7200i32,
+    pub stack_d0_addr: i32 = 0x7300i32,
+    pub stack100_addr: i32 = 0x7400i32,
+    pub stack104_addr: i32 = 0x7500i32,
+    // First temp object (apiStack_170) fields the original writes.
+    pub first_marker: i32 = 0i32,
+    pub first_i154: i32 = 0i32,
+    // iStack_154 value FUN_003bede8 leaves in the temp object when it
+    // destroys excess nodes (0 when the resize destroys none).
+    pub post_resize_i154: i32 = 0i32,
+    pub first_pi150: i32 = 1i32,
+    pub first_u158: i32 = 0i32,
+    pub first_float_bits: [i32; 5] = [0i32; 5],
+    pub iter0: i32 = 0i32,
+    pub pi160: i32 = 0i32,
+    // Second temp object (auStack_12c) trailing fields.
+    pub second_u114: i32 = 0i32,
+    pub second_u108_bits: i32 = 0i32,
+    pub second_u118: i32 = 0i32,
+    pub second_u110: i32 = 0i32,
+    pub second_u10c: i32 = 0i32,
+    pub d0_words: [i32; 2] = [0i32; 2],
+    pub u100_lo: i32 = 0i32,
+    pub u100_hi: i32 = 0i32,
+    // Node list: addresses and word-0 next pointers.
+    pub first_node: i32 = 0i32,
+    pub node_addrs: [i32; 16] = [0i32; 16],
+    pub node_next: [i32; 16] = [0i32; 16],
+    pub node_count: u32 = 0u32,
+    // Temp destroy state (FUN_003b6b00 / FUN_002d23e0 twice).
+    pub second_destroyed: bool = false,
+    pub first_destroyed: bool = false,
+    pub marker_at_second_destroy: i32 = 0i32,
+    // FUN_003bede8 excess-node destroy list and the FUN_002c17e0
+    // release of the pending iStack_154 pointer.
+    pub destroyed_nodes: [i32; 16] = [0i32; 16],
+    pub destroyed_len: i32 = 0i32,
+    pub released_ptr: i32 = 0i32,
+    pub released_marker: i32 = 0i32,
+    // FUN_002a1350 visited node args (node+4) in walk order.
+    pub a1350_args: [i32; 16] = [0i32; 16],
+    pub a1350_len: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+/// FUN_003befa8(param1, param2): see the section comment. Returns
+/// param1 (the self_id).
+pub fn w17e_serialize_list_003befa8(mut s: W17eList003befa8) -> i32 {
+    let sentinel = s.param2_id + 4i32
+    // FUN_002c88a8(param_1, auStack_c0, 4): next stream word.
+    let stream_count = if s.stream_pos >= 0i32 && s.stream_pos < 4i32 {
+        s.stream_words[s.stream_pos.to_u64()]
+    } else {
+        s.overflow = true
+        0i32
+    }
+    s.stream_pos = s.stream_pos + 1i32
+    let uvar1 = s.param2_word3
+    // FUN_002d21f0(first_temp, 0x449ef0) constructor (field writes below).
+    s.first_i154 = 0i32
+    s.first_marker = 0x3e7eb0i32
+    s.first_pi150 = 1i32
+    let one_bits = (0x3f800000u32).to_i32()
+    s.first_float_bits[0] = one_bits
+    s.first_float_bits[1] = one_bits
+    s.first_float_bits[2] = one_bits
+    s.first_float_bits[3] = one_bits
+    s.first_float_bits[4] = one_bits
+    s.first_u158 = uvar1
+    s.second_u114 = 1i32
+    s.second_u108_bits = one_bits
+    s.second_u118 = 0i32
+    s.second_u110 = 0i32
+    s.second_u10c = 0i32
+    let _memset_d0 = s.stack_d0_addr
+    s.d0_words[0] = 0i32
+    s.d0_words[1] = 0i32
+    s.u100_lo = s.stack100_addr
+    s.u100_hi = s.stack100_addr
+    // FUN_003bede8(param_2, stream_count, first_temp): resize the
+    // list to the streamed count. Excess nodes from index
+    // stream_count on are unlinked and destroyed (FUN_003b6b00 +
+    // FUN_002d23e0 + free); missing nodes are bump-allocated (0x90
+    // each), constructed from the temp, and appended at the tail.
+    if stream_count < s.node_count.to_i32() {
+        let di = stream_count
+        while di < s.node_count.to_i32() && di < 16i32 {
+            if s.destroyed_len >= 0i32 && s.destroyed_len < 16i32 {
+                s.destroyed_nodes[s.destroyed_len.to_u64()] = s.node_addrs[di.to_u64()]
+                s.destroyed_len = s.destroyed_len + 1i32
+            }
+            di += 1i32
+        }
+        s.node_count = stream_count.to_u32()
+        if s.node_count > 0u32 {
+            s.node_next[(s.node_count - 1u32).to_u64()] = sentinel
+        } else {
+            s.first_node = sentinel
+        }
+    } else {
+        while s.node_count.to_i32() < stream_count && s.node_count < 16u32 {
+            let na = s.alloc_next
+            s.alloc_next = s.alloc_next + 144i32
+            s.node_addrs[s.node_count.to_u64()] = na
+            s.node_next[s.node_count.to_u64()] = sentinel
+            if s.node_count == 0u32 { s.first_node = na }
+            s.node_count = s.node_count + 1u32
+            if s.node_count >= 2u32 { s.node_next[(s.node_count - 2u32).to_u64()] = na }
+        }
+        if s.node_count.to_i32() < stream_count { s.overflow = true }
+    }
+    s.first_i154 = s.post_resize_i154
+    let _b6b00_arg = s.stack104_addr
+    // FUN_003b6b00(auStack_104) + FUN_002d23e0(second_temp, 2).
+    s.marker_at_second_destroy = s.first_marker
+    s.second_destroyed = true
+    s.first_marker = 0x3e7ed8i32
+    if s.first_i154 != 0i32 {
+        // FUN_002c17e0(i154, &puStack_15c): release the pending ptr.
+        s.released_ptr = s.first_i154
+        s.released_marker = s.first_marker
+    }
+    s.first_marker = 0x3e1350i32
+    // FUN_002d23e0(first_temp, 2).
+    s.first_destroyed = true
+    let cur = s.first_node
+    let steps = 0u32
+    while true {
+        s.iter0 = cur
+        if cur == sentinel { break }
+        s.pi160 = sentinel
+        // FUN_002a1350(param_1, node + 4): visit this node.
+        if s.a1350_len >= 0i32 && s.a1350_len < 16i32 {
+            s.a1350_args[s.a1350_len.to_u64()] = cur + 4i32
+            s.a1350_len = s.a1350_len + 1i32
+        } else {
+            s.overflow = true
+        }
+        s.first_pi150 = cur
+        // piVar2 = *node (word 0 of the node): the next array.
+        let idx = -1i32
+        let cap = if s.node_count > 16u32 { 16u32 } else { s.node_count }
+        let fi = 0u32
+        while fi < cap {
+            if s.node_addrs[fi.to_u64()] == cur {
+                idx = fi.to_i32()
+                break
+            }
+            fi += 1u32
+        }
+        if idx < 0i32 {
+            s.overflow = true
+            break
+        }
+        cur = s.node_next[idx.to_u64()]
+        steps += 1u32
+        if steps > 16u32 {
+            s.overflow = true
+            break
+        }
+    }
+    let _unused_temp = s.second_temp_addr
+    s.self_id
+}
+
+test "FUN_003befa8 empty list builds temps destroys them and walks nothing" {
+    let s = W17eList003befa8 {}
+    s.param2_word3 = 31337i32
+    s.stream_words[0] = 0i32
+    s.first_node = s.param2_id + 4i32
+    s.d0_words[0] = 111i32
+    s.d0_words[1] = 222i32
+    let r = w17e_serialize_list_003befa8(mut s)
+    assert r == s.self_id && s.stream_pos == 1i32
+    assert s.first_u158 == 31337i32 && s.first_pi150 == 1i32
+    assert s.first_float_bits[0] == (0x3f800000u32).to_i32()
+    assert s.first_float_bits[4] == (0x3f800000u32).to_i32()
+    assert s.second_u114 == 1i32 && s.second_u108_bits == (0x3f800000u32).to_i32()
+    assert s.second_u118 == 0i32 && s.second_u110 == 0i32 && s.second_u10c == 0i32
+    assert s.d0_words[0] == 0i32 && s.d0_words[1] == 0i32
+    assert s.u100_lo == s.stack100_addr && s.u100_hi == s.stack100_addr
+    assert s.second_destroyed == true && s.first_destroyed == true
+    assert s.marker_at_second_destroy == 0x3e7eb0i32 && s.released_ptr == 0i32
+    assert s.first_marker == 0x3e1350i32
+    assert s.a1350_len == 0i32 && s.iter0 == s.param2_id + 4i32 && s.overflow == false
+}
+
+test "FUN_003befa8 walks two nodes and releases the pending pointer left by the resize" {
+    let s = W17eList003befa8 {}
+    s.stream_words[0] = 2i32
+    s.post_resize_i154 = 777i32
+    s.first_node = 2000i32
+    s.node_addrs[0] = 2000i32
+    s.node_next[0] = 3000i32
+    s.node_addrs[1] = 3000i32
+    s.node_next[1] = s.param2_id + 4i32
+    s.node_count = 2u32
+    let r = w17e_serialize_list_003befa8(mut s)
+    assert r == s.self_id
+    // The resize left a pending pointer in iStack_154, so the release
+    // runs with the 0x3e7ed8 marker before it is replaced by 0x3e1350.
+    assert s.released_ptr == 777i32 && s.released_marker == 0x3e7ed8i32 && s.first_i154 == 777i32
+    assert s.a1350_len == 2i32
+    assert s.a1350_args[0] == 2004i32 && s.a1350_args[1] == 3004i32
+    assert s.first_pi150 == 3000i32 && s.pi160 == s.param2_id + 4i32
+    assert s.iter0 == s.param2_id + 4i32 && s.overflow == false && s.destroyed_len == 0i32
+}
+
+test "FUN_003befa8 streamed count below list size destroys excess nodes" {
+    let s = W17eList003befa8 {}
+    s.stream_words[0] = 1i32
+    s.first_node = 2000i32
+    s.node_addrs[0] = 2000i32
+    s.node_next[0] = 3000i32
+    s.node_addrs[1] = 3000i32
+    s.node_next[1] = s.param2_id + 4i32
+    s.node_count = 2u32
+    w17e_serialize_list_003befa8(mut s)
+    assert s.destroyed_len == 1i32 && s.destroyed_nodes[0] == 3000i32
+    assert s.node_count == 1u32 && s.node_next[0] == s.param2_id + 4i32
+    assert s.a1350_len == 1i32 && s.a1350_args[0] == 2004i32 && s.overflow == false
+}
+
+test "FUN_003befa8 streamed count above list size appends bump nodes" {
+    let s = W17eList003befa8 {}
+    s.stream_words[0] = 3i32
+    s.first_node = 2000i32
+    s.node_addrs[0] = 2000i32
+    s.node_next[0] = s.param2_id + 4i32
+    s.node_count = 1u32
+    w17e_serialize_list_003befa8(mut s)
+    assert s.node_count == 3u32 && s.node_addrs[1] == 8000i32 && s.node_addrs[2] == 8144i32
+    assert s.node_next[0] == 8000i32 && s.node_next[1] == 8144i32 && s.node_next[2] == s.param2_id + 4i32
+    assert s.a1350_len == 3i32 && s.alloc_next == 8000i32 + 288i32 && s.overflow == false
+}
+
+// ---------------------------------------------------------------------------
+// FUN_001f8d80: constructor. With a non-zero flag it first builds the
+// in-place sub-object link at +0x130/+0x158 (FUN_002c0a10), points the
+// word behind it at the DAT_003e15b0 template, copies that 0x80-byte
+// template to a stack buffer, re-points the word at the stack buffer,
+// patches the stack buffer's +8 short with the relocated template
+// short, and stores &DAT_003e1598 at +0x15c. Unconditionally it runs
+// FUN_001dcbc8(self, 0) and FUN_001b54d0(self+0xc0, 0), stores
+// &DAT_003e97f8 in word 0 and &DAT_003e97e0 through word1+4; with a
+// zero flag it instead copies the DAT_003e97f8 template (0x80 bytes)
+// to a second stack buffer, points word 0 at it and stores its
+// following stack buffer address through word1+4. The tail stores the
+// fixed DAT markers / 0.1f-pattern words and word 0x44 is overwritten
+// from &DAT_003e7ed8 to &DAT_003e7eb0. Template bytes and stack
+// addresses are fields here; the word1+4 store through an external
+// word1 pointer lands in `ext_word1_plus4`.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17eCtor001f8d80 {
+    pub words: [i32; 96] = [0i32; 96],
+    pub self_id: i32 = 0x10000i32,
+    // Templates (16 qwords each) and stack buffer addresses.
+    pub tmpl15_words: [i32; 32] = [0i32; 32],
+    pub stack1c0_words: [i32; 32] = [0i32; 32],
+    pub stack1c0_addr: i32 = 0x7100i32,
+    pub tmpl_short_b8: i32 = 0i32,
+    pub tmpl97_words: [i32; 32] = [0i32; 32],
+    pub stack140_words: [i32; 32] = [0i32; 32],
+    pub stack140_addr: i32 = 0x7200i32,
+    pub stack_c0_addr: i32 = 0x7280i32,
+    // Word at *(word1)+4 when word1 does not point into self.
+    pub ext_word1_plus4: i32 = 0i32,
+    pub word4c_mid: i32 = 0i32,
+    pub relocated_short: i32 = 0i32,
+}
+
+/// FUN_001f8d80(self, flag): see the section comment. Returns self_id.
+pub fn w17e_construct_001f8d80(mut s: W17eCtor001f8d80, flag: i64) -> i32 {
+    if flag != 0i64 {
+        let sub = s.self_id + 0x130i32
+        s.words[1] = s.self_id + 0x158i32
+        s.words[0x31] = s.self_id + 0x158i32
+        s.words[0x30] = sub
+        s.words[0x56] = sub
+        s.words[0] = sub
+        // *puVar1 (word 0x56's target, i.e. word 0x4c) takes the template.
+        s.word4c_mid = 0x3e15b0i32
+        s.words[0x4c] = 0x3e15b0i32
+        let i = 0i32
+        while i < 32i32 {
+            s.stack1c0_words[i.to_u64()] = s.tmpl15_words[i.to_u64()]
+            i += 1i32
+        }
+        // ...and then the stack buffer address.
+        s.words[0x4c] = s.stack1c0_addr
+        let rel = w17e_wrap_short(s.tmpl_short_b8 + (w17e_wrap_short(s.self_id + 0x158i32) - (w17e_wrap_short(s.stack1c0_addr) - 8i32)))
+        s.relocated_short = rel
+        let oldw2 = s.stack1c0_words[2].to_u32()
+        s.stack1c0_words[2] = ((oldw2 & 0xffff0000u32) | (rel.to_u32() & 0xffffu32)).to_i32()
+        s.words[0x57] = 0x3e1598i32
+    }
+    // FUN_001dcbc8(self, 0) and FUN_001b54d0(self+0xc0, 0) word
+    // effects are the installs below.
+    s.words[0] = 0x3e97f8i32
+    let t1 = s.words[1] + 4i32
+    if t1 == s.self_id + 0x15ci32 {
+        s.words[0x57] = 0x3e97e0i32
+    } else {
+        s.ext_word1_plus4 = 0x3e97e0i32
+    }
+    if flag == 0i64 {
+        let i = 0i32
+        while i < 32i32 {
+            s.stack140_words[i.to_u64()] = s.tmpl97_words[i.to_u64()]
+            i += 1i32
+        }
+        s.words[0] = s.stack140_addr
+        let t1b = s.words[1] + 4i32
+        if t1b == s.self_id + 0x15ci32 {
+            s.words[0x57] = s.stack_c0_addr
+        } else {
+            s.ext_word1_plus4 = s.stack_c0_addr
+        }
+    }
+    s.words[0x3d] = 0x3e9778i32
+    s.words[0x2e] = 0x3e97c8i32
+    s.words[0x40] = 0i32
+    s.words[0x41] = 0i32
+    s.words[0x42] = 0x3dcccccdi32
+    s.words[0x43] = 0x3dcccccdi32
+    s.words[0x44] = 0x3e7ed8i32
+    s.words[0x46] = 0i32
+    s.words[0x45] = s.words[0]
+    s.words[0x44] = 0x3e7eb0i32
+    s.words[0x47] = 0i32
+    s.words[0x48] = 0i32
+    s.words[0x49] = 1i32
+    s.words[0x4a] = 0i32
+    s.self_id
+}
+
+test "FUN_001f8d80 inplace flag links the subobject copies template and patches the short" {
+    let s = W17eCtor001f8d80 {}
+    s.tmpl15_words[0] = 11i32
+    s.tmpl15_words[2] = 0x12345678i32
+    s.tmpl15_words[31] = 99i32
+    s.tmpl_short_b8 = 100i32
+    s.stack1c0_addr = 0x7100i32
+    let r = w17e_construct_001f8d80(mut s, 1i64)
+    assert r == s.self_id
+    assert s.words[1] == s.self_id + 0x158i32 && s.words[0x31] == s.self_id + 0x158i32
+    assert s.words[0x30] == s.self_id + 0x130i32 && s.words[0x56] == s.self_id + 0x130i32
+    assert s.word4c_mid == 0x3e15b0i32 && s.words[0x4c] == 0x7100i32
+    assert s.stack1c0_words[0] == 11i32 && s.stack1c0_words[31] == 99i32
+    // rel = 100 + ((short)0x10158 - ((short)0x7100 - 8)) = 100 + 344 - 28920
+    assert s.relocated_short == -28476i32
+    assert (s.stack1c0_words[2].to_u32() & 0xffff0000u32) == 0x12340000u32
+    assert (s.stack1c0_words[2].to_u32() & 0xffffu32) == 0x90c4u32
+    // word0/word1+4 stores overwrite the 0x3e1598 marker at word 0x57.
+    assert s.words[0] == 0x3e97f8i32 && s.words[0x57] == 0x3e97e0i32
+    assert s.words[0x3d] == 0x3e9778i32 && s.words[0x2e] == 0x3e97c8i32
+    assert s.words[0x40] == 0i32 && s.words[0x41] == 0i32
+    assert s.words[0x42] == 0x3dcccccdi32 && s.words[0x43] == 0x3dcccccdi32
+    assert s.words[0x44] == 0x3e7eb0i32 && s.words[0x45] == 0x3e97f8i32
+    assert s.words[0x46] == 0i32 && s.words[0x47] == 0i32 && s.words[0x48] == 0i32
+    assert s.words[0x49] == 1i32 && s.words[0x4a] == 0i32
+    assert s.stack140_words[0] == 0i32
+}
+
+test "FUN_001f8d80 zero flag copies the 97f8 template and stores through the preset word1" {
+    let s = W17eCtor001f8d80 {}
+    s.words[1] = 0x9000i32
+    s.words[0x31] = 777i32
+    s.words[0x30] = 888i32
+    s.tmpl97_words[0] = 21i32
+    s.tmpl97_words[31] = 22i32
+    s.stack1c0_words[0] = 12345i32
+    let r = w17e_construct_001f8d80(mut s, 0i64)
+    assert r == s.self_id
+    assert s.word4c_mid == 0i32
+    assert s.stack1c0_words[0] == 12345i32
+    assert s.words[0x31] == 777i32 && s.words[0x30] == 888i32
+    assert s.stack140_words[0] == 21i32 && s.stack140_words[31] == 22i32
+    assert s.words[0] == s.stack140_addr && s.words[0x45] == s.stack140_addr
+    assert s.ext_word1_plus4 == s.stack_c0_addr
+    assert s.words[0x57] == 0i32
+    assert s.words[0x44] == 0x3e7eb0i32 && s.words[0x49] == 1i32
+}
+
+// ---------------------------------------------------------------------------
+// FUN_00150db8: intern six names (FUN_002d34d0 at 0x4061c0/38/40/48/
+// 450/460, intern cache by code), look the first two up to get the
+// root (FUN_002a86a8, root table by both names), then fetch four
+// values through FUN_002afa10(root, name, 1) + FUN_002b78f8(*(node)+8,
+// node) (node/value tables by root+name and node). The object from
+// FUN_00152398(param2, 1) (object registry by param_2) receives the
+// first two values at
+// +0x2cc/+0x2d0, the last two go to FUN_001b1eb0(v3, v4, obj+0x2c8,
+// obj), and FUN_001dd2b0(obj, param3 ? param3+0x50 : 0, 0) runs.
+// Returns the FUN_00152398 object id.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17eNames00150db8 {
+    // Intern cache for FUN_002d34d0 keyed by string code; a miss
+    // interns a fresh id from next_name_id. name_slots holds the
+    // stack name slots the owner fills in call order.
+    pub name_codes: [i32; 8] = [0i32; 8],
+    pub name_ids: [i32; 8] = [0i32; 8],
+    pub name_len: i32 = 0i32,
+    pub next_name_id: i32 = 17i32,
+    pub name_slots: [i32; 6] = [0i32; 6],
+    // FUN_002a86a8(name0, name1) root table keyed by both names.
+    pub root_a: [i32; 4] = [0i32; 4],
+    pub root_b: [i32; 4] = [0i32; 4],
+    pub root_vals: [i32; 4] = [0i32; 4],
+    pub root_len: i32 = 0i32,
+    pub root_id: i32 = 0i32,
+    // FUN_002afa10(root, name, 1) node table keyed by (root, name);
+    // node head word (+8) table keyed by node; FUN_002b78f8 value
+    // table keyed by node.
+    pub node_roots: [i32; 8] = [0i32; 8],
+    pub node_names: [i32; 8] = [0i32; 8],
+    pub node_vals: [i32; 8] = [0i32; 8],
+    pub node_len: i32 = 0i32,
+    pub head_keys: [i32; 8] = [0i32; 8],
+    pub head_vals: [i32; 8] = [0i32; 8],
+    pub head_len: i32 = 0i32,
+    pub getter_keys: [i32; 8] = [0i32; 8],
+    pub getter_vals: [f32; 8] = [0.0f32; 8],
+    pub getter_len: i32 = 0i32,
+    // FUN_00152398(param_2, 1) object registry keyed by param_2.
+    pub cast_keys: [i32; 4] = [0i32; 4],
+    pub cast_vals: [i32; 4] = [0i32; 4],
+    pub cast_len: i32 = 0i32,
+    pub obj_id: i32 = 0i32,
+    pub obj_words: [i32; 182] = [0i32; 182],
+    // FUN_001dd2b0(obj, parent, 0) registration link on the object.
+    pub parent_link: i32 = 0i32,
+    pub registered: bool = false,
+    pub overflow: bool = false,
+}
+
+pub fn w17e_intern_00150db8(mut s: W17eNames00150db8, slot: i32, code: i32) -> i32 {
+    // FUN_002d34d0(&slot, code): intern cache searched by code; the
+    // id is stored into the caller's stack name slot.
+    let id = 0i32
+    let i = 0i32
+    while i < s.name_len {
+        if s.name_codes[i.to_u64()] == code { id = s.name_ids[i.to_u64()] }
+        i = i + 1i32
+    }
+    if id == 0i32 {
+        id = s.next_name_id
+        s.next_name_id = s.next_name_id + 1i32
+        if s.name_len >= 0i32 && s.name_len < 8i32 {
+            s.name_codes[s.name_len.to_u64()] = code
+            s.name_ids[s.name_len.to_u64()] = id
+            s.name_len = s.name_len + 1i32
+        } else {
+            s.overflow = true
+        }
+    }
+    if slot >= 0i32 && slot < 6i32 {
+        s.name_slots[slot.to_u64()] = id
+    } else {
+        s.overflow = true
+    }
+    id
+}
+
+pub fn w17e_lookup_00150db8(s: W17eNames00150db8, name: i32) -> f32 {
+    // FUN_002afa10(root, name, 1) then FUN_002b78f8(*node + 8, node):
+    // node table by (root, name), value table by node.
+    let node = 0i32
+    let i = 0i32
+    while i < s.node_len {
+        if s.node_roots[i.to_u64()] == s.root_id && s.node_names[i.to_u64()] == name {
+            node = s.node_vals[i.to_u64()]
+        }
+        i = i + 1i32
+    }
+    let v = 0.0f32
+    let j = 0i32
+    while j < s.getter_len {
+        if s.getter_keys[j.to_u64()] == node { v = s.getter_vals[j.to_u64()] }
+        j = j + 1i32
+    }
+    v
+}
+
+pub fn w17e_b1eb0_00150db8(mut s: W17eNames00150db8, a: f32, b_in: f32, c_word: i32) {
+    // FUN_001b1eb0(a, b, obj+0x2c8 word, obj): scaled pair store at
+    // obj words 176 (+0x2c0) / 177 (+0x2c4), word 178 takes c.
+    let b = b_in
+    if a * 1000.0f32 < b {
+        let cur177 = std.f32.from_bits(s.obj_words[177].to_u32())
+        if b == cur177 {
+            s.obj_words[176] = w17e_f32_bits(b / 1000.0f32)
+        } else {
+            b = a * 1000.0f32
+            s.obj_words[176] = w17e_f32_bits(a)
+        }
+    } else {
+        s.obj_words[176] = w17e_f32_bits(a)
+    }
+    s.obj_words[177] = w17e_f32_bits(b)
+    s.obj_words[178] = c_word
+}
+
+/// FUN_00150db8(param2, param3): see the section comment. Returns
+/// the FUN_00152398 object id (registry searched by param_2).
+pub fn w17e_fetch_four_00150db8(mut s: W17eNames00150db8, param2: i32, param3: i64) -> i32 {
+    w17e_intern_00150db8(mut s, 0i32, 0x4061c0i32)
+    w17e_intern_00150db8(mut s, 1i32, 0x406438i32)
+    // FUN_002a86a8(name0, name1): root table by both names.
+    let ri = 0i32
+    while ri < s.root_len {
+        if s.root_a[ri.to_u64()] == s.name_slots[0] && s.root_b[ri.to_u64()] == s.name_slots[1] {
+            s.root_id = s.root_vals[ri.to_u64()]
+        }
+        ri = ri + 1i32
+    }
+    w17e_intern_00150db8(mut s, 2i32, 0x406440i32)
+    let v0 = w17e_lookup_00150db8(s, s.name_slots[2])
+    w17e_intern_00150db8(mut s, 3i32, 0x406448i32)
+    let v1 = w17e_lookup_00150db8(s, s.name_slots[3])
+    w17e_intern_00150db8(mut s, 4i32, 0x406450i32)
+    let v2 = w17e_lookup_00150db8(s, s.name_slots[4])
+    w17e_intern_00150db8(mut s, 5i32, 0x406460i32)
+    let v3 = w17e_lookup_00150db8(s, s.name_slots[5])
+    // FUN_00152398(param_2, 1): object registry searched by param_2.
+    let ci = 0i32
+    while ci < s.cast_len {
+        if s.cast_keys[ci.to_u64()] == param2 { s.obj_id = s.cast_vals[ci.to_u64()] }
+        ci = ci + 1i32
+    }
+    s.obj_words[179] = w17e_f32_bits(v0)
+    s.obj_words[180] = w17e_f32_bits(v1)
+    // FUN_001b1eb0(v2, v3, obj word178, obj).
+    w17e_b1eb0_00150db8(mut s, v2, v3, s.obj_words[178])
+    // FUN_001dd2b0(obj, param3 ? param3+0x50 : 0, 0): register link.
+    s.parent_link = if param3 != 0i64 { w17e_low32(param3 + 80i64) } else { 0i32 }
+    s.registered = true
+    s.obj_id
+}
+
+fn w17e_seed_names_00150db8(mut s: W17eNames00150db8) {
+    s.name_codes[0] = 0x4061c0i32
+    s.name_ids[0] = 11i32
+    s.name_codes[1] = 0x406438i32
+    s.name_ids[1] = 12i32
+    s.name_codes[2] = 0x406440i32
+    s.name_ids[2] = 13i32
+    s.name_codes[3] = 0x406448i32
+    s.name_ids[3] = 14i32
+    s.name_codes[4] = 0x406450i32
+    s.name_ids[4] = 15i32
+    s.name_codes[5] = 0x406460i32
+    s.name_ids[5] = 16i32
+    s.name_len = 6i32
+    s.root_a[0] = 11i32
+    s.root_b[0] = 12i32
+    s.root_vals[0] = 500i32
+    s.root_len = 1i32
+    // Nodes under root 500 for names 13..16, with head words and
+    // getter values 1.5 / 2.5 / 0.001 / 2.0.
+    s.node_roots[0] = 500i32
+    s.node_names[0] = 13i32
+    s.node_vals[0] = 601i32
+    s.node_roots[1] = 500i32
+    s.node_names[1] = 14i32
+    s.node_vals[1] = 602i32
+    s.node_roots[2] = 500i32
+    s.node_names[2] = 15i32
+    s.node_vals[2] = 603i32
+    s.node_roots[3] = 500i32
+    s.node_names[3] = 16i32
+    s.node_vals[3] = 604i32
+    s.node_len = 4i32
+    s.head_keys[0] = 601i32
+    s.head_vals[0] = 701i32
+    s.head_keys[1] = 602i32
+    s.head_vals[1] = 702i32
+    s.head_keys[2] = 603i32
+    s.head_vals[2] = 703i32
+    s.head_keys[3] = 604i32
+    s.head_vals[3] = 704i32
+    s.head_len = 4i32
+    s.getter_keys[0] = 601i32
+    s.getter_vals[0] = 1.5f32
+    s.getter_keys[1] = 602i32
+    s.getter_vals[1] = 2.5f32
+    s.getter_keys[2] = 603i32
+    s.getter_vals[2] = 0.001f32
+    s.getter_keys[3] = 604i32
+    s.getter_vals[3] = 2.0f32
+    s.getter_len = 4i32
+}
+
+test "FUN_00150db8 interns six names fetches four values and stores through the object" {
+    let s = W17eNames00150db8 {}
+    w17e_seed_names_00150db8(mut s)
+    s.cast_keys[0] = 9001i32
+    s.cast_vals[0] = 900i32
+    s.cast_len = 1i32
+    s.obj_words[178] = 777i32
+    s.obj_words[177] = std.f32.to_bits(2.0f32).to_i32()
+    let r = w17e_fetch_four_00150db8(mut s, 9001i32, 0i64)
+    assert r == 900i32 && s.root_id == 500i32
+    assert s.name_slots[0] == 11i32 && s.name_slots[5] == 16i32 && s.name_len == 6i32
+    assert s.obj_words[179] == std.f32.to_bits(1.5f32).to_i32()
+    assert s.obj_words[180] == std.f32.to_bits(2.5f32).to_i32()
+    // b1eb0: 0.001*1000 < 2.0 and word177 already equals 2.0, so
+    // word176 takes 2.0/1000 and word178 keeps the preset word.
+    assert s.obj_words[176] == std.f32.to_bits(0.002f32).to_i32()
+    assert s.obj_words[177] == std.f32.to_bits(2.0f32).to_i32() && s.obj_words[178] == 777i32
+    assert s.parent_link == 0i32 && s.registered == true && s.overflow == false
+}
+
+test "FUN_00150db8 nonzero param3 offsets the dd2b0 parent by 0x50" {
+    let s = W17eNames00150db8 {}
+    w17e_seed_names_00150db8(mut s)
+    s.cast_keys[0] = 9002i32
+    s.cast_vals[0] = 901i32
+    s.cast_len = 1i32
+    let r = w17e_fetch_four_00150db8(mut s, 9002i32, 123i64)
+    assert r == 901i32 && s.parent_link == 203i32 && s.registered == true
+}
+
+// ---------------------------------------------------------------------------
+// FUN_0020eb90: resolve the named child (when word 9's byte is
+// non-zero): FUN_002baed8 lookup (find table by (w1, w9)), conversion
+// through FUN_00101ec0 with args (typeword, 0x376948, 1, lookup+adj,
+// 0x3c6e30, lookup) when the lookup hits (type table by source
+// object, else 0), then FUN_0020f178(self, converted) stores it.
+// Unconditionally word 2 is set to 1 and a non-zero word 1 gets its
+// vtable+0x14 call. A lazy one-time global pair is built while
+// DAT_00470800 is clear: FUN_002d34d0 names it (intern cache by
+// code), FUN_002d1688/FUN_002b00b8 bump-allocate the pair object,
+// FUN_002b7c80 copies the (name, 5) pair into it (the flagged-release
+// tail is a no-op for tag 5), the flag is set and FUN_00305f40
+// registers 0x20eb40. Finally FUN_002c1b30 dispatches into the stack
+// pair (dispatch table by stack pair address) and the
+// flagged-release tail runs for real: a 0x10-tagged value decrements
+// its short refcount, destroying it through FUN_002b01b8(value, 3)
+// onto the destroy list when the old refcount was exactly 1.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17eResolve0020eb90 {
+    pub self_id: i32 = 0x50000i32,
+    pub w0: i32 = 0i32,
+    pub w1: i32 = 0i32,
+    pub w2: i32 = 0i32,
+    pub w9: i32 = 0i32,
+    // Byte at *(char*)w9 (non-zero gates the lookup branch).
+    pub name_byte_nonzero: bool = false,
+    // FUN_002baed8(w1, w9, 0) find table keyed by (w1, w9).
+    pub find_w1: [i32; 4] = [0i32; 4],
+    pub find_w9: [i32; 4] = [0i32; 4],
+    pub find_vals: [i32; 4] = [0i32; 4],
+    pub find_len: i32 = 0i32,
+    // Short at *lookup (the conversion adjustment) and the word at
+    // that holder +4 (the first conversion argument / cast source).
+    pub lookup_adj: i32 = 0i32,
+    pub lookup_typeword: i32 = 0i32,
+    // Cast type table keyed by the source typeword object.
+    pub type_keys: [i32; 4] = [0i32; 4],
+    pub type_vals: [i32; 4] = [0i32; 4],
+    pub type_len: i32 = 0i32,
+    // FUN_0020f178(self, converted) stores into this self slot.
+    pub f178_slot: i32 = 0i32,
+    // Short at *(w1+0x1a4)+0x10 adjusting the parent vcall target.
+    pub parent_holder: i32 = 0i32,
+    pub parent_adj: i32 = 0i32,
+    pub parent_called: bool = false,
+    pub parent_word: i32 = 0i32,
+    // Lazy global state (DAT_00470800 / 4707fc / 4707f8 and the pair).
+    pub done_flag: i32 = 0i32,
+    pub global_marker: i32 = 0i32,
+    pub global_pair_obj: i32 = 0i32,
+    pub global_deref: i32 = 0i32,
+    pub global_pair_val: i32 = 0i32,
+    pub global_pair_tag: i32 = 0i32,
+    // Intern cache for the lazy global name (code 0x42b690).
+    pub name_codes: [i32; 4] = [0i32; 4],
+    pub name_ids: [i32; 4] = [0i32; 4],
+    pub name_len: i32 = 0i32,
+    pub next_name_id: i32 = 778i32,
+    // Bump arenas: FUN_002d1688(0x10, 0x10) alloc16 and the
+    // FUN_002b00b8(alloc16, 2) pair object.
+    pub alloc16_next: i32 = 888i32,
+    pub pair_next: i32 = 999i32,
+    pub stack_pair_addr: i32 = 0x7000i32,
+    // FUN_002c1b30 dispatch table keyed by the stack pair address:
+    // the output pair the dispatch into the stack pair produces.
+    pub dispatch_keys: [i32; 4] = [0i32; 4],
+    pub dispatch_vals: [i32; 4] = [0i32; 4],
+    pub dispatch_tags: [i32; 4] = [0i32; 4],
+    pub dispatch_len: i32 = 0i32,
+    // FUN_00305f40 registration code stored by the lazy init.
+    pub registered_code: i32 = 0i32,
+    pub temp_val: i32 = 0i32,
+    pub temp_tag: i32 = 0i32,
+    // Object refcount registry for the release tail.
+    pub obj_ids: [i32; 16] = [0i32; 16],
+    pub obj_refs: [i32; 16] = [0i32; 16],
+    pub obj_count: u32 = 0u32,
+    // Destroy list of the release tail (FUN_002b01b8).
+    pub destroyed_ids: [i32; 16] = [0i32; 16],
+    pub destroyed_len: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+pub fn w17e_find_obj_0020eb90(v: W17eResolve0020eb90, id: i32) -> i32 {
+    let cap = if v.obj_count > 16u32 { 16u32 } else { v.obj_count }
+    let i = 0u32
+    while i < cap {
+        if v.obj_ids[i.to_u64()] == id { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+/// Flagged-pair release tail: only a 0x10-tagged temp pair touches the
+/// refcount; a previous refcount of exactly 1 destroys through
+/// FUN_002b01b8(value, 3) onto the destroy list. The original
+/// dereferences the value before its zero check, so a zero flagged
+/// value (impossible for a live pair) flags overflow here instead
+/// of a crash.
+pub fn w17e_temp_release_0020eb90(mut s: W17eResolve0020eb90) {
+    if (s.temp_tag & 16i32) == 0i32 { return }
+    let id = s.temp_val
+    if id == 0i32 {
+        s.overflow = true
+        return
+    }
+    let idx = w17e_find_obj_0020eb90(s, id)
+    if idx >= 0i32 {
+        let old_ref = s.obj_refs[idx.to_u64()]
+        s.obj_refs[idx.to_u64()] = w17e_wrap_short(old_ref - 1i32)
+        if old_ref == 1i32 {
+            if s.destroyed_len >= 0i32 && s.destroyed_len < 16i32 {
+                s.destroyed_ids[s.destroyed_len.to_u64()] = id
+                s.destroyed_len = s.destroyed_len + 1i32
+            }
+        }
+        return
+    }
+    if s.obj_count < 16u32 {
+        s.obj_ids[s.obj_count.to_u64()] = id
+        s.obj_refs[s.obj_count.to_u64()] = -1i32
+        s.obj_count += 1u32
+    } else {
+        s.overflow = true
+    }
+}
+
+/// FUN_0020eb90(self): see the section comment. Returns nothing.
+pub fn w17e_resolve_0020eb90(mut s: W17eResolve0020eb90) {
+    if s.name_byte_nonzero {
+        // FUN_002baed8(w1, w9, 0): find table by (w1, w9).
+        let found = 0i32
+        let fi = 0i32
+        while fi < s.find_len {
+            if s.find_w1[fi.to_u64()] == s.w1 && s.find_w9[fi.to_u64()] == s.w9 {
+                found = s.find_vals[fi.to_u64()]
+            }
+            fi = fi + 1i32
+        }
+        let converted = 0i32
+        if found != 0i32 {
+            // FUN_00101ec0(typeword, 0x376948, 1, found+adj, 0x3c6e30,
+            // found): type table by source object; success found+adj.
+            let ti = 0i32
+            while ti < s.type_len {
+                if s.type_keys[ti.to_u64()] == s.lookup_typeword && s.type_vals[ti.to_u64()] == 0x376948i32 {
+                    converted = found + s.lookup_adj
+                }
+                ti = ti + 1i32
+            }
+        }
+        // FUN_0020f178(self, converted) stores into the self slot.
+        s.f178_slot = converted
+    }
+    let parent = s.w1
+    s.w2 = 1i32
+    if parent != 0i32 {
+        // Vtable +0x14 on the parent object (holder + 0x14, adjusted
+        // by the short at holder+0x10): the handler records its arg
+        // word on the parent.
+        let _slot = s.parent_holder + 0x14i32
+        s.parent_called = true
+        s.parent_word = parent + 0x1a0i32 + s.parent_adj
+    }
+    if s.done_flag == 0i32 {
+        // FUN_002d34d0 names the lazy global pair (intern by code).
+        let lazy_name_id = 0i32
+        let ni = 0i32
+        while ni < s.name_len {
+            if s.name_codes[ni.to_u64()] == 0x42b690i32 { lazy_name_id = s.name_ids[ni.to_u64()] }
+            ni = ni + 1i32
+        }
+        if lazy_name_id == 0i32 {
+            lazy_name_id = s.next_name_id
+            s.next_name_id = s.next_name_id + 1i32
+            if s.name_len >= 0i32 && s.name_len < 4i32 {
+                s.name_codes[s.name_len.to_u64()] = 0x42b690i32
+                s.name_ids[s.name_len.to_u64()] = lazy_name_id
+                s.name_len = s.name_len + 1i32
+            }
+        }
+        s.global_marker = 0x3e1338i32
+        // FUN_002d1688(0x10, 0x10) bump-allocates the 16-byte block;
+        // FUN_002b00b8(block, 2) bump-allocates the pair object.
+        let alloc16 = s.alloc16_next
+        s.alloc16_next = s.alloc16_next + 16i32
+        let _alloc16_arg = alloc16
+        s.global_pair_obj = s.pair_next
+        s.pair_next = s.pair_next + 16i32
+        // FUN_002b7c80 copies the (name, 5) pair into the pair object.
+        s.temp_tag = 5i32
+        s.temp_val = lazy_name_id
+        let _copy_dst = s.global_deref + 8i32
+        s.global_pair_val = s.temp_val
+        s.global_pair_tag = s.temp_tag
+        w17e_temp_release_0020eb90(mut s)
+        s.done_flag = 1i32
+        // FUN_00305f40(0x20eb40) registers the lazy pair.
+        s.registered_code = 0x20eb40i32
+    }
+    // FUN_002c1b30 dispatches into the stack pair: dispatch table
+    // keyed by the stack pair address writes the output pair.
+    let _dispatch_a = s.stack_pair_addr
+    let _dispatch_b = s.w0
+    let _dispatch_c = s.global_pair_obj
+    let di = 0i32
+    while di < s.dispatch_len {
+        if s.dispatch_keys[di.to_u64()] == s.stack_pair_addr {
+            s.temp_val = s.dispatch_vals[di.to_u64()]
+            s.temp_tag = s.dispatch_tags[di.to_u64()]
+        }
+        di = di + 1i32
+    }
+    w17e_temp_release_0020eb90(mut s)
+}
+
+fn w17e_seed_dispatch_0020eb90(mut s: W17eResolve0020eb90, val: i32, tag: i32) {
+    s.dispatch_keys[0] = s.stack_pair_addr
+    s.dispatch_vals[0] = val
+    s.dispatch_tags[0] = tag
+    s.dispatch_len = 1i32
+}
+
+test "FUN_0020eb90 lookup hit lazy init and flagged dispatch release destroys" {
+    let s = W17eResolve0020eb90 {}
+    s.w0 = 111i32
+    s.w1 = 222i32
+    s.w9 = 333i32
+    s.name_byte_nonzero = true
+    s.find_w1[0] = 222i32
+    s.find_w9[0] = 333i32
+    s.find_vals[0] = 444i32
+    s.find_len = 1i32
+    s.lookup_adj = 8i32
+    s.lookup_typeword = 555i32
+    s.type_keys[0] = 555i32
+    s.type_vals[0] = 0x376948i32
+    s.type_len = 1i32
+    s.parent_holder = 9000i32
+    s.parent_adj = 12i32
+    s.name_codes[0] = 0x42b690i32
+    s.name_ids[0] = 777i32
+    s.name_len = 1i32
+    s.next_name_id = 778i32
+    s.alloc16_next = 888i32
+    s.pair_next = 999i32
+    s.global_deref = 1000i32
+    w17e_seed_dispatch_0020eb90(mut s, 4242i32, 16i32)
+    s.obj_ids[0] = 4242i32
+    s.obj_refs[0] = 1i32
+    s.obj_count = 1u32
+    w17e_resolve_0020eb90(mut s)
+    assert s.f178_slot == 452i32
+    assert s.w2 == 1i32
+    assert s.parent_called == true && s.parent_word == 222i32 + 0x1a0i32 + 12i32
+    assert s.global_marker == 0x3e1338i32
+    assert s.global_pair_obj == 999i32 && s.alloc16_next == 904i32 && s.pair_next == 1015i32
+    assert s.global_pair_val == 777i32 && s.global_pair_tag == 5i32
+    assert s.done_flag == 1i32 && s.registered_code == 0x20eb40i32
+    assert s.temp_val == 4242i32 && s.temp_tag == 16i32
+    assert s.obj_refs[0] == 0i32 && s.destroyed_len == 1i32 && s.destroyed_ids[0] == 4242i32
+    assert s.overflow == false
+}
+
+test "FUN_0020eb90 zero name byte and done flag skip lookup and lazy init" {
+    let s = W17eResolve0020eb90 {}
+    s.w0 = 111i32
+    s.w1 = 0i32
+    s.done_flag = 1i32
+    s.global_pair_obj = 999i32
+    w17e_seed_dispatch_0020eb90(mut s, 5151i32, 0i32)
+    w17e_resolve_0020eb90(mut s)
+    assert s.f178_slot == 0i32 && s.w2 == 1i32 && s.parent_called == false
+    assert s.global_marker == 0i32 && s.global_pair_val == 0i32 && s.registered_code == 0i32
+    assert s.temp_val == 5151i32 && s.destroyed_len == 0i32
+    assert s.obj_count == 0u32
+}
+
+test "FUN_0020eb90 lookup miss passes zero to the setter and lazy init runs once" {
+    let s = W17eResolve0020eb90 {}
+    s.w1 = 222i32
+    s.name_byte_nonzero = true
+    s.name_codes[0] = 0x42b690i32
+    s.name_ids[0] = 777i32
+    s.name_len = 1i32
+    s.next_name_id = 778i32
+    w17e_seed_dispatch_0020eb90(mut s, 0i32, 0i32)
+    w17e_resolve_0020eb90(mut s)
+    assert s.f178_slot == 0i32 && s.done_flag == 1i32 && s.registered_code == 0x20eb40i32
+    assert s.name_len == 1i32 && s.pair_next == 1015i32
+    w17e_resolve_0020eb90(mut s)
+    assert s.name_len == 1i32 && s.pair_next == 1015i32 && s.f178_slot == 0i32
+}
+
+test "FUN_0020eb90 flagged dispatch with refcount above one decrements without destroying" {
+    let s = W17eResolve0020eb90 {}
+    s.done_flag = 1i32
+    s.global_pair_obj = 999i32
+    w17e_seed_dispatch_0020eb90(mut s, 4242i32, 17i32)
+    s.obj_ids[0] = 4242i32
+    s.obj_refs[0] = 3i32
+    s.obj_count = 1u32
+    w17e_resolve_0020eb90(mut s)
+    assert s.obj_refs[0] == 2i32 && s.destroyed_len == 0i32 && s.overflow == false
+}
+
+// ---------------------------------------------------------------------------
+// FUN_003a1a10: within-capacity insert of `count` copies of an 8-byte
+// (2-word) value at pos in the vector headed by param1 words
+// [begin, end]. When the value pointer aliases [begin, end) it is
+// first copied to a stack temp and the insert recurses with the temp
+// (the plain-pair analogue of the other element-size inserts; the
+// decompiled body shows only the recursive call). Otherwise, with
+// remaining = (end-pos)/8: when count < remaining the tail is shifted
+// right in place (forward copy of the last `count` elements to the
+// new end slots, end += count*8, backward copy of the rest), then the
+// fill overwrites [pos, pos+count). When count >= remaining it
+// appends count-remaining value copies at the old end, appends the
+// original tail after them, advances end by remaining*8, then fills
+// [pos, old end) with the value. Element copies go through a 2-word
+// copy helper resolving table / external-value / temp addresses.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17eVec003a1a10 {
+    // 32 stored 8-byte elements, 2 words each.
+    pub words: [i32; 64] = [0i32; 64],
+    pub begin: i32 = 0x10000i32,
+    pub end: i32 = 0x10000i32,
+    // The external value element (at value_addr) and the stack temp
+    // element (at temp_addr) used by the aliased recursion.
+    pub value_words: [i32; 2] = [0i32; 2],
+    pub temp_words: [i32; 2] = [0i32; 2],
+    pub overflow: bool = false,
+}
+
+pub fn w17e_copy8_003a1a10(mut s: W17eVec003a1a10, dst: i32, src: i32) {
+    let pair = [0i32; 2]
+    if src == 0x60000000i32 {
+        pair[0] = s.value_words[0]
+        pair[1] = s.value_words[1]
+    } else if src == 0x61000000i32 {
+        pair[0] = s.temp_words[0]
+        pair[1] = s.temp_words[1]
+    } else {
+        let soff = (src - s.begin) / 4i32
+        if soff >= 0i32 && soff + 1i32 < 64i32 {
+            pair[0] = s.words[soff.to_u64()]
+            pair[1] = s.words[(soff + 1i32).to_u64()]
+        } else {
+            s.overflow = true
+        }
+    }
+    if dst == 0x61000000i32 {
+        s.temp_words[0] = pair[0]
+        s.temp_words[1] = pair[1]
+        return
+    }
+    let doff = (dst - s.begin) / 4i32
+    if doff >= 0i32 && doff + 1i32 < 64i32 {
+        s.words[doff.to_u64()] = pair[0]
+        s.words[(doff + 1i32).to_u64()] = pair[1]
+    } else {
+        s.overflow = true
+    }
+}
+
+/// FUN_003a1a10(vec, pos, count, value_addr): see the section comment.
+pub fn w17e_insert_003a1a10(mut s: W17eVec003a1a10, pos: i32, count: i32, value_addr: i32) {
+    let alias = s.begin <= value_addr && value_addr < s.end
+    if alias {
+        w17e_copy8_003a1a10(mut s, 0x61000000i32, value_addr)
+        w17e_insert_003a1a10(mut s, pos, count, 0x61000000i32)
+        return
+    }
+    let end_orig = s.end
+    let remaining = (((end_orig - pos).to_i64()) >> 3i64).to_i32()
+    if count < remaining {
+        let dst = end_orig
+        let src = end_orig + count * -8i32
+        while src != end_orig {
+            if dst != 0i32 { w17e_copy8_003a1a10(mut s, dst, src) }
+            dst += 8i32
+            src += 8i32
+        }
+        let shift_src = end_orig + count * -8i32
+        s.end = s.end + count * 8i32
+        let n = (((shift_src - pos).to_i64()) >> 3i64).to_i32()
+        let dst2 = end_orig
+        let src2 = shift_src
+        let k = n
+        while k > 0i32 {
+            dst2 -= 8i32
+            src2 -= 8i32
+            w17e_copy8_003a1a10(mut s, dst2, src2)
+            k -= 1i32
+        }
+        let insert_end = pos + count * 8i32
+        let p = pos
+        while p != insert_end {
+            w17e_copy8_003a1a10(mut s, p, value_addr)
+            p += 8i32
+        }
+    } else {
+        let dst = end_orig
+        let n = count - remaining
+        let m = n
+        while m != 0i32 {
+            if dst != 0i32 { w17e_copy8_003a1a10(mut s, dst, value_addr) }
+            dst += 8i32
+            m -= 1i32
+        }
+        s.end = dst
+        let src_elem = pos
+        while src_elem != end_orig {
+            if dst != 0i32 { w17e_copy8_003a1a10(mut s, dst, src_elem) }
+            dst += 8i32
+            src_elem += 8i32
+        }
+        s.end = s.end + remaining * 8i32
+        let p = pos
+        while p != end_orig {
+            w17e_copy8_003a1a10(mut s, p, value_addr)
+            p += 8i32
+        }
+    }
+}
+
+test "FUN_003a1a10 in-place shift insert in the middle" {
+    let s = W17eVec003a1a10 {}
+    let i = 0i32
+    while i < 4i32 {
+        s.words[(i * 2i32).to_u64()] = 10i32 + i
+        s.words[(i * 2i32 + 1i32).to_u64()] = 100i32 + i
+        i += 1i32
+    }
+    s.end = s.begin + 32i32
+    s.value_words[0] = 99i32
+    s.value_words[1] = 199i32
+    w17e_insert_003a1a10(mut s, s.begin + 8i32, 1i32, 0x60000000i32)
+    assert s.end == s.begin + 40i32 && s.overflow == false
+    assert s.words[0] == 10i32 && s.words[1] == 100i32
+    assert s.words[2] == 99i32 && s.words[3] == 199i32
+    assert s.words[4] == 11i32 && s.words[5] == 101i32
+    assert s.words[6] == 12i32 && s.words[8] == 13i32
+}
+
+test "FUN_003a1a10 append path when count reaches past the tail" {
+    let s = W17eVec003a1a10 {}
+    let i = 0i32
+    while i < 4i32 {
+        s.words[(i * 2i32).to_u64()] = 10i32 + i
+        i += 1i32
+    }
+    s.end = s.begin + 32i32
+    s.value_words[0] = 99i32
+    w17e_insert_003a1a10(mut s, s.begin + 24i32, 2i32, 0x60000000i32)
+    assert s.end == s.begin + 48i32 && s.overflow == false
+    assert s.words[0] == 10i32 && s.words[2] == 11i32 && s.words[4] == 12i32
+    assert s.words[6] == 99i32 && s.words[8] == 99i32 && s.words[10] == 13i32
+}
+
+test "FUN_003a1a10 insert at end with zero remaining appends the fill" {
+    let s = W17eVec003a1a10 {}
+    s.words[0] = 10i32
+    s.words[2] = 11i32
+    s.end = s.begin + 16i32
+    s.value_words[0] = 99i32
+    s.value_words[1] = 199i32
+    w17e_insert_003a1a10(mut s, s.end, 2i32, 0x60000000i32)
+    assert s.end == s.begin + 32i32
+    assert s.words[4] == 99i32 && s.words[5] == 199i32 && s.words[6] == 99i32
+    assert s.overflow == false
+}
+
+test "FUN_003a1a10 self-aliased value goes through the stack temp" {
+    let s = W17eVec003a1a10 {}
+    let i = 0i32
+    while i < 4i32 {
+        s.words[(i * 2i32).to_u64()] = 10i32 + i
+        s.words[(i * 2i32 + 1i32).to_u64()] = 100i32 + i
+        i += 1i32
+    }
+    s.end = s.begin + 32i32
+    w17e_insert_003a1a10(mut s, s.begin + 8i32, 1i32, s.begin + 16i32)
+    assert s.temp_words[0] == 12i32 && s.temp_words[1] == 102i32
+    assert s.end == s.begin + 40i32 && s.overflow == false
+    assert s.words[0] == 10i32 && s.words[2] == 12i32 && s.words[3] == 102i32
+    assert s.words[4] == 11i32 && s.words[6] == 12i32 && s.words[8] == 13i32
+}
+
+test "FUN_003a1a10 zero count leaves the vector unchanged" {
+    let s = W17eVec003a1a10 {}
+    s.words[0] = 10i32
+    s.words[2] = 11i32
+    s.end = s.begin + 16i32
+    s.value_words[0] = 99i32
+    w17e_insert_003a1a10(mut s, s.begin + 8i32, 0i32, 0x60000000i32)
+    assert s.end == s.begin + 16i32 && s.words[0] == 10i32 && s.words[2] == 11i32
+    // count 0 still runs the backward self-copy loop over the tail
+    // (one element from pos to the end here).
+    assert s.overflow == false
+}

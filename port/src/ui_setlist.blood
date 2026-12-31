@@ -1,0 +1,618 @@
+namespace gh.ui_setlist
+
+// Song list ("setlist") screen for phase 1 (plan §6): venue header rows
+// (art_meta.VENUE_HEADER career / "Bonus Tracks"), per-row title + star
+// review + best score + completion checkmark, and a side panel with the
+// selected song's outfit photo (gh.visuals.draw_photo, art_meta.SONG_PHOTO),
+// band logo for bonus songs (generic poster for career songs), title,
+// artist, venue and progress. Header rows count in the 8-row scroll window;
+// selection always lands on songs. Difficulty is NOT chosen here any more
+// (separate difficulty screen, ui_flow); CONTINUE either plays the song
+// (career flow, difficulty already picked) or advances to the quickplay
+// difficulty screen.
+//
+// Art pass (gh.miloart): when milo_art is loaded the screen sits on the
+// sel_song_amp leather texture, the side panel and song rows are the
+// pale sel_song_setlist1/2 lined-paper textures (career uses setlist1
+// for the rows, quickplay setlist2, side panel the other sheet) with
+// dark ink text for readability, gold-star and checkmark sprites come
+// from list_song.milo, and quickplay adds sel_song_quickplay doodles
+// (white on the dark amp header, dark-tinted pen on the paper). All
+// hit rects, row geometry and keyboard flow are unchanged; without
+// milo_art the previous flat dark styling is drawn instead.
+
+// Row-space model. Career tab rows: header, 5 songs, header, 5 songs, ...
+// (48 rows). Bonus tab rows: one "Bonus Tracks" header + 24 songs (25).
+pub const ROWS_VISIBLE: u32 = 8u32
+
+pub fn row_count(tab: u8) -> u32 {
+    if tab == 0u8 { 48u32 } else { 25u32 }
+}
+
+pub fn row_is_header(tab: u8, row: u32) -> bool {
+    if tab == 0u8 { row % 6u32 == 0u32 } else { row == 0u32 }
+}
+
+/// Venue index (career header row) for a header row; bonus header is 0.
+pub fn row_header_venue(tab: u8, row: u32) -> u32 {
+    if tab == 0u8 { row / 6u32 } else { 0u32 }
+}
+
+/// Song cursor (index inside the tab) for a song row. Header rows return
+/// the next song's cursor; callers check row_is_header first.
+pub fn row_cursor(tab: u8, row: u32) -> u32 {
+    if tab == 0u8 {
+        let v = row / 6u32
+        let off = row % 6u32
+        if off == 0u32 { v * 5u32 } else { v * 5u32 + (off - 1u32) }
+    } else if row == 0u32 { 0u32 } else { row - 1u32 }
+}
+
+/// Row holding song cursor `cursor` (index inside the tab).
+pub fn cursor_row(tab: u8, cursor: u32) -> u32 {
+    if tab == 0u8 { cursor + cursor / 5u32 + 1u32 } else { cursor + 1u32 }
+}
+
+/// First visible row for a cursor: the old list_start rule (keep the
+/// selected row 3 rows from the top) applied in row space, clamped so the
+/// window never runs past the end. 8 rows (headers included) are visible.
+pub fn list_start_row(tab: u8, cursor: u32) -> u32 {
+    let rows = row_count(tab)
+    let maxs = if rows > ROWS_VISIBLE { rows - ROWS_VISIBLE } else { 0u32 }
+    let r = cursor_row(tab, cursor)
+    if r > 3u32 {
+        let s = r - 3u32
+        if s > maxs { maxs } else { s }
+    } else { 0u32 }
+}
+
+/// Decoded setlist paper scroll (sel_song.milo ss_songlist.tnm ->
+/// ss_setlist.view): trans (0,0,0)@0 -> (0,0,2800)@70, i.e. 40 world
+/// units of paper per list row over frames 0..70. career.dtb drives it
+/// with `(sel_song.view set_frame frame)`,
+/// frame = selected_pos + num_headers(pos) -- exactly `cursor_row`.
+pub const SS_PAPER_END_FRAME: u32 = 70u32
+pub const SS_PAPER_UNITS_PER_ROW: u32 = 40u32
+
+/// ss_songlist.tnm frame for the selected song (row index incl.
+/// headers, per the career.dtb set_frame formula above).
+pub fn paper_frame(tab: u8, cursor: u32) -> u32 { cursor_row(tab, cursor) }
+
+/// Paper translation in world units at `frame` (40/row, clamped to
+/// the 70-frame key end = 2800 units).
+pub fn paper_trans_units(frame: u32) -> u32 {
+    let f = if frame > SS_PAPER_END_FRAME { SS_PAPER_END_FRAME } else { frame }
+    f * SS_PAPER_UNITS_PER_ROW
+}
+
+/// UIList scroll_time candidate from the ss_song.lst tail (int 75
+/// among the tail fields; docs/milo_animation_format.md section 7
+/// leaves the order unknown): the runtime list scrolls to its new
+/// window over ~75ms while the paper set_frame jumps. The port
+/// tweens the visible row window over the same 75ms.
+pub const LIST_SCROLL_MS: u32 = 75u32
+
+/// Fractional first-visible-row during the scroll tween from
+/// `from_start` to `to_start` (linear, clamped at both ends).
+pub fn scroll_start_at(from_start: u32, to_start: u32, elapsed_ms: u32) -> f32 {
+    if elapsed_ms >= LIST_SCROLL_MS { return to_start.to_f32() }
+    from_start.to_f32() + (to_start.to_f32() - from_start.to_f32()) * (elapsed_ms.to_f32() / LIST_SCROLL_MS.to_f32())
+}
+
+pub fn clamped_cursor(tab: u8, cursor: u32) -> u32 {
+    let count = if tab == 0u8 { 40u32 } else { 24u32 }
+    if cursor >= count { count - 1u32 } else { cursor }
+}
+
+/// Move the song cursor by one song (headers skipped by construction).
+pub fn move_cursor(tab: u8, cursor: u32, up: bool, down: bool) -> u32 {
+    let c = clamped_cursor(tab, cursor)
+    if up && c > 0u32 { return c - 1u32 }
+    let count = if tab == 0u8 { 40u32 } else { 24u32 }
+    if down && c + 1u32 < count { return c + 1u32 }
+    c
+}
+
+/// Jump to the first song of the previous/next venue (LEFT/RIGHT).
+/// Bonus has one group: LEFT goes to the first song, RIGHT to the last.
+pub fn venue_jump(tab: u8, cursor: u32, dir_right: bool) -> u32 {
+    if tab != 0u8 {
+        if dir_right { 23u32 } else { 0u32 }
+    } else {
+        let v = clamped_cursor(tab, cursor) / 5u32
+        if dir_right {
+            if v >= 7u32 { 39u32 } else { (v + 1u32) * 5u32 }
+        } else if v == 0u32 { 0u32 } else { (v - 1u32) * 5u32 }
+    }
+}
+
+/// Quickplay doodle texture id for n in 1..12 (cycles).
+pub fn doodle_id(n: u32) -> str {
+    let m = n % 12u32
+    if m == 1u32 { return "sel_song_quickplay_setlist_doodle1_gw" }
+    if m == 2u32 { return "sel_song_quickplay_setlist_doodle2_gw" }
+    if m == 3u32 { return "sel_song_quickplay_setlist_doodle3_gw" }
+    if m == 4u32 { return "sel_song_quickplay_setlist_doodle4_gw" }
+    if m == 5u32 { return "sel_song_quickplay_setlist_doodle5_gw" }
+    if m == 6u32 { return "sel_song_quickplay_setlist_doodle6_gw" }
+    if m == 7u32 { return "sel_song_quickplay_setlist_doodle7_gw" }
+    if m == 8u32 { return "sel_song_quickplay_setlist_doodle8_gw" }
+    if m == 9u32 { return "sel_song_quickplay_setlist_doodle9_gw" }
+    if m == 10u32 { return "sel_song_quickplay_setlist_doodle10_gw" }
+    if m == 11u32 { return "sel_song_quickplay_setlist_doodle11_gw" }
+    "sel_song_quickplay_setlist_doodle12_gw"
+}
+
+/// Row text in the authored list_song face (dyingmarker, record
+/// list.txt SIZE_X/SIZE_Y in ui_layout_meta TEXTREC scene 11),
+/// fit-scaled into `maxw` so long titles never overflow the row
+/// (the port's row layout is narrower than the original list
+/// template). `y_top` is the ink top; returns the ink bottom.
+fn draw_marker_fit(mut g: gh.Game, s: str, x: i32, y_top: i32, maxw: i32, c: u32) {
+    let face = gh.font_art.FACE_DYINGMARKER
+    let sx0 = 35
+    let sy0 = 26
+    let w = gh.font_art.text_width_px(face, s, sx0)
+    let scale = if w > maxw && w > 0 { maxw * 1000 / w } else { 1000 }
+    let sx = sx0 * scale / 1000
+    let sy = sy0 * scale / 1000
+    let baseline = y_top + gh.font_art.cell_height_px(face, sy) - 5
+    gh.font_art.draw_face_px_xy(mut g, face, s, x, baseline, sx, sy, c)
+}
+
+/// Right-aligned marker text (best-score column) via draw_marker_fit.
+fn draw_marker_fit_right(mut g: gh.Game, s: str, rx: i32, y_top: i32, maxw: i32, c: u32) {
+    let face = gh.font_art.FACE_DYINGMARKER
+    let w = gh.font_art.text_width_px(face, s, 35)
+    let scale = if w > maxw && w > 0 { maxw * 1000 / w } else { 1000 }
+    let weff = w * scale / 1000
+    draw_marker_fit(mut g, s, rx - weff, y_top, maxw, c)
+}
+
+fn draw_check(mut g: gh.Game, cx: i32, cy: i32, c: u32) {
+    if g.milo_art_loaded != 0u8 {
+        // Original list_song checkmark sprite (red tick).
+        gh.miloart.draw_tex(mut g, gh.ui_flow.tex_idx("list_song_song_checkmark"), cx - 11, cy - 9, 22, 22, 255u32)
+        return
+    }
+    // Red completion checkmark (checkmark.mat) as two short strokes.
+    let i = 0i64
+    while i < 7i64 {
+        gh.draw.fill_rect(mut g, cx - 7 + i.to_i32(), cy + i.to_i32(), 3, 3, c)
+        i += 1i64
+    }
+    let j = 0i64
+    while j < 12i64 {
+        gh.draw.fill_rect(mut g, cx - 1 + j.to_i32(), cy + 5 - j.to_i32(), 3, 3, c)
+        j += 1i64
+    }
+}
+
+fn draw_stars_row(mut g: gh.Game, stars: u32, cx: i32, cy: i32) {
+    if g.milo_art_loaded != 0u8 && stars >= 3u32 {
+        // Original gold-star sprites (list_song goldstars / _3 / _4);
+        // remaining slots stay grey procedural stars.
+        let id = if stars >= 5u32 {
+            "list_song_goldstars"
+        } else if stars == 4u32 {
+            "list_song_goldstars_4"
+        } else {
+            "list_song_goldstars_3"
+        }
+        let w = stars.to_i32() * 17
+        gh.miloart.draw_tex(mut g, gh.ui_flow.tex_idx(id), cx - 8, cy - 10, w, 20, 255u32)
+        let i = stars
+        while i < 5u32 {
+            gh.draw.fill_star(mut g, cx + i.to_i32() * 17, cy, 8, gh.draw.rgb(122u32, 112u32, 104u32))
+            i += 1u32
+        }
+        return
+    }
+    // Procedural stars; on the pale paper the gold is deepened so the
+    // review still reads.
+    let gold_c = if g.milo_art_loaded != 0u8 { gh.draw.rgb(232u32, 160u32, 16u32) } else { gh.draw.rgb(255u32, 196u32, 72u32) }
+    let grey_c = if g.milo_art_loaded != 0u8 { gh.draw.rgb(122u32, 112u32, 104u32) } else { gh.draw.rgb(96u32, 88u32, 88u32) }
+    let i = 0u32
+    while i < 5u32 {
+        let x = cx + i.to_i32() * 17
+        if i < stars {
+            gh.draw.fill_star(mut g, x, cy, 8, gold_c)
+        } else {
+            gh.draw.fill_star(mut g, x, cy, 8, grey_c)
+        }
+        i += 1u32
+    }
+}
+
+/// Screen-transition helper shared with ui_flow: CONTINUE on a song.
+/// Career flow plays immediately (difficulty was picked before the hub);
+/// quickplay flow advances to its difficulty screen.
+fn continue_from_setlist(mut g: gh.Game, charts: [u8]) {
+    // HARD lockout: locked career songs (venue gating) and unpurchased
+    // bonus songs reject CONTINUE with the error cue + explanation.
+    // Practice is entered separately (P key) and bypasses the gate;
+    // multiplayer uses the 2P select path and plays any song freely.
+    if g.multi_active == 0u8 && !gh.ui_progress.song_playable(g, g.sel_song.to_u32()) {
+        g.menu_msg = 2u8
+        g.menu_msg_until_ms = g.anim_ms + 3500u32
+        gh.ui_flow.sfx_error(mut g)
+        return
+    }
+    // Multiplayer setup uses the quickplay path (menu_mode 0). With
+    // per-player difficulties already picked on the 2P select screen
+    // (multi_diff_set) the setlist goes straight into the run; the
+    // legacy flow still routes through the joint difficulty screen.
+    if g.multi_active != 0u8 && g.multi_diff_set != 0u8 {
+        gh.game.menu_to_multiplayer(mut g, charts)
+        return
+    }
+    if g.menu_mode == 1u8 && g.multi_active == 0u8 {
+        // menu_to_play fires SFX_SONG_START after the chart reset.
+        gh.game.menu_to_play(mut g, charts)
+    } else {
+        g.menu_focus = g.diff
+        g.menu_screen = gh.ui_flow.SCREEN_DIFF
+        gh.ui_flow.sfx_confirm(mut g)
+    }
+}
+
+pub fn update_setlist(mut g: gh.Game, charts: [u8], input: u32, mx: i32, my: i32) {
+    // P = Practice setup for the selected song (discoverable hint below);
+    // inert while a multiplayer run is being set up (joint difficulty next).
+    if g.multi_active == 0u8 && (input & gh.ui_flow.IN_P) != 0u32 {
+        gh.ui_practice.enter_practice_setup(mut g, gh.ui_flow.SCREEN_SETLIST, charts, 0u8)
+        return
+    }
+    let clicked = (input & gh.ui_flow.IN_CLICK) != 0u32
+    if clicked {
+        // The tab hint right of the sheet.
+        if mx >= 850 && my >= 500 {
+            g.tab = if g.tab == 0u8 { 1u8 } else { 0u8 }
+            g.cursor = 0u16
+            gh.game.update_selection(mut g)
+            gh.ui_flow.sfx_move(mut g)
+        } else if mx >= SHEET_X && mx <= SHEET_X + SHEET_W {
+            let pick_row = row_at(g, my)
+            if pick_row < row_count(g.tab) && !row_is_header(g.tab, pick_row) {
+                let pick = row_cursor(g.tab, pick_row).to_u16()
+                if pick == g.cursor {
+                    // Clicking the already-focused row is CONTINUE.
+                    continue_from_setlist(mut g, charts)
+                    return
+                }
+                g.cursor = pick
+                gh.game.update_selection(mut g)
+                gh.ui_flow.sfx_move(mut g)
+            }
+        }
+    }
+    if gh.ui_flow.want_back(input) {
+        gh.ui_flow.sfx_back(mut g)
+        if g.menu_mode == 1u8 {
+            // Career setlist returns to venue select; refocus chosen venue.
+            g.menu_focus = g.career_venue
+            g.menu_screen = gh.ui_flow.SCREEN_VENUE
+        } else {
+            // Leaving the setlist abandons a multiplayer setup too.
+            g.multi_active = 0u8
+            g.menu_focus = 1u8
+            g.menu_screen = gh.ui_flow.SCREEN_MAIN
+        }
+        return
+    }
+    let before = g.cursor.to_u32()
+    let moved = move_cursor(g.tab, before, gh.ui_flow.want_up(input), gh.ui_flow.want_down(input))
+    if moved != before {
+        g.cursor = moved.to_u16()
+        gh.game.update_selection(mut g)
+        gh.ui_flow.sfx_move(mut g)
+    }
+    if (input & gh.ui_flow.IN_LEFT) != 0u32 {
+        let before_jump = g.cursor.to_u32()
+        g.cursor = venue_jump(g.tab, g.cursor.to_u32(), false).to_u16()
+        gh.game.update_selection(mut g)
+        if g.cursor.to_u32() != before_jump { gh.ui_flow.sfx_move(mut g) }
+    }
+    if (input & gh.ui_flow.IN_RIGHT) != 0u32 {
+        let before_jump = g.cursor.to_u32()
+        g.cursor = venue_jump(g.tab, g.cursor.to_u32(), true).to_u16()
+        gh.game.update_selection(mut g)
+        if g.cursor.to_u32() != before_jump { gh.ui_flow.sfx_move(mut g) }
+    }
+    if (input & gh.ui_flow.IN_TAB) != 0u32 {
+        g.tab = if g.tab == 0u8 { 1u8 } else { 0u8 }
+        g.cursor = 0u16
+        gh.game.update_selection(mut g)
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    if gh.ui_flow.want_continue(input) {
+        continue_from_setlist(mut g, charts)
+    }
+}
+
+// The original is one long sheet of paper centred on black leather: the
+// "Setlist" title, then the tiers in marker capitals, with the focused song
+// held at the same height while the sheet scrolls under it.
+pub const SHEET_X: i32 = 142
+pub const SHEET_W: i32 = 675
+const ROW_H: i32 = 44
+/// Screen y of the first tier heading before the sheet has scrolled.
+const ROW_TOP: i32 = 238
+/// Room for the "songs to continue" note under the current tier.
+const NOTE_H: i32 = 32
+/// setlist_top.mesh and the first lined page (ss_paper.view).
+const TITLE_Y: i32 = -103
+const TITLE_H: i32 = 338
+const PAGE_Y: i32 = 233
+const PAGE_H: i32 = 675
+
+/// The sheet scrolls so the row above the focused song stays put.
+pub fn sheet_start(tab: u8, cursor: u32) -> u32 {
+    let row = cursor_row(tab, cursor)
+    if row > 0u32 { row - 1u32 } else { 0u32 }
+}
+
+/// First row below the note (none on the bonus tab).
+fn note_row(g: gh.Game) -> u32 {
+    if g.tab != 0u8 || g.menu_mode != 1u8 { return 1000u32 }
+    gh.ui_progress.latest_unlocked_venue(g) * 6u32 + 5u32
+}
+
+/// Screen y of the top of `row` when the sheet is scrolled `start_f` rows.
+pub fn row_y(row: u32, note: u32, start_f: f32) -> i32 {
+    let gap = if row >= note { NOTE_H } else { 0 }
+    ROW_TOP + ((row.to_f32() - start_f) * ROW_H.to_f32()).to_i32() + gap
+}
+
+/// Whether a row at screen y `y` clears the helpbar (its ink ends about
+/// 34 px down); the sheet ends above the buttons instead of under them.
+pub fn row_shown(y: i32) -> bool { y + 34 <= gh.ui_helpbar.HELPBAR_Y }
+
+/// The row under screen y `my`, or 1000.
+fn row_at(g: gh.Game, my: i32) -> u32 {
+    let start = sheet_start(g.tab, g.cursor.to_u32())
+    let note = note_row(g)
+    let row = 0u32
+    while row < row_count(g.tab) {
+        let y = row_y(row, note, start.to_f32())
+        if row_shown(y) && my >= y && my < y + ROW_H { return row }
+        row += 1u32
+    }
+    1000u32
+}
+
+fn draw_marker(mut g: gh.Game, s: str, x: i32, baseline: i32, maxw: i32, size: i32, c: u32) {
+    let face = gh.font_art.FACE_DYINGMARKER
+    let w = gh.ui_mesh_text.caps_width(face, s, size)
+    let sx = if w > maxw && w > 0 { size * maxw / w } else { size }
+    gh.ui_mesh_text.draw_caps(mut g, face, s, x, baseline, sx, size * 3 / 4, c)
+}
+
+pub fn draw_setlist(mut g: gh.Game, mx: i32, my: i32) {
+    let art = gh.ui_flow.art_loaded(g)
+    let scene_idx = if g.menu_mode == 1u8 { 5u32 } else { 6u32 }
+    if !gh.scene_render.draw_ui_wall_g(mut g, scene_idx, "ss_bigwall.mesh") {
+        gh.draw.fill_rect(mut g, 0, 0, 960, 540, gh.draw.rgb(12u32, 8u32, 12u32))
+    }
+    let start = sheet_start(g.tab, g.cursor.to_u32())
+    // The UIList window tweens over LIST_SCROLL_MS when the target moves.
+    if start != g.setlist_seen_start {
+        g.setlist_from_start = g.setlist_seen_start
+        g.setlist_seen_start = start
+        g.setlist_change_ms = g.anim_ms
+    }
+    let scroll_elapsed = if g.anim_ms >= g.setlist_change_ms { g.anim_ms - g.setlist_change_ms } else { LIST_SCROLL_MS }
+    let start_f = scroll_start_at(g.setlist_from_start, start, scroll_elapsed)
+    let scroll = (start_f * ROW_H.to_f32()).to_i32()
+
+    let ink = gh.draw.rgb(30u32, 24u32, 28u32)
+    let red = gh.draw.rgb(146u32, 24u32, 26u32)
+    let blue = gh.draw.rgb(34u32, 38u32, 176u32)
+    let grey = gh.draw.rgb(128u32, 118u32, 112u32)
+    if art {
+        let py = PAGE_Y - scroll
+        let page = if g.menu_mode == 1u8 { "sel_song_setlist1" } else { "sel_song_setlist2" }
+        let k = 0i32
+        while k < 5 {
+            let y = py + k * PAGE_H
+            if y < 540 && y + PAGE_H > 0 {
+                gh.miloart.draw_tex(mut g, gh.ui_flow.tex_idx(page), SHEET_X, y, SHEET_W, PAGE_H, 255u32)
+            }
+            k += 1
+        }
+        if TITLE_Y - scroll + TITLE_H > 0 {
+            gh.miloart.draw_tex(mut g, gh.ui_flow.tex_idx(gh.ui_options.lang_word_art_id(g.lang.to_u32(), gh.ui_options.LANG_ART_SETLIST_TOP)), SHEET_X, TITLE_Y - scroll, SHEET_W, TITLE_H, 255u32)
+        }
+    } else {
+        gh.draw.fill_rect(mut g, SHEET_X, 0, SHEET_W, 540, gh.draw.rgb(232u32, 228u32, 220u32))
+    }
+
+    let note = note_row(g)
+    let rows = row_count(g.tab)
+    let row = 0u32
+    while row < rows {
+        let y = row_y(row, note, start_f)
+        if y > -ROW_H && row_shown(y) {
+            if row_is_header(g.tab, row) {
+                let hv = row_header_venue(g.tab, row)
+                let htext = if g.tab == 0u8 { art_meta.VENUE_HEADER[hv.to_u64()] } else { "Bonus Tracks" }
+                draw_marker(mut g, htext, 176, y + 30, 600, 36, red)
+            } else {
+                let cur = row_cursor(g.tab, row)
+                let sgi = gh.game.song_in_tab(g.tab, cur.to_u16()).to_u64()
+                let locked = gh.ui_progress.blurb_kind(g, sgi.to_u32()) != gh.ui_progress.BLURB_NONE
+                let col = if cur == g.cursor.to_u32() { blue } else if locked { grey } else { ink }
+                draw_marker(mut g, songs.TITLES[sgi], 210, y + 30, 420, 34, col)
+                let stars = gh.ui_progress.stars_display(g, sgi.to_u32())
+                if stars > 0u32 { draw_stars_row(mut g, stars, 650, y + 20) }
+                let best = gh.ui_progress.best_display(g, sgi.to_u32())
+                if best > 0u32 { draw_marker_fit_right(mut g, "${best}", 790, y + 8, 70, col) }
+                if gh.ui_progress.beaten_display(g, sgi.to_u32()) != 0u8 { draw_check(mut g, 190, y + 18, red) }
+            }
+        }
+        row += 1u32
+    }
+
+    // The note under the current tier, or why a song is locked.
+    let blurb = gh.ui_progress.blurb_kind(g, g.sel_song.to_u32())
+    if note < 1000u32 {
+        let y = row_y(note, note, start_f) - NOTE_H
+        if y > -NOTE_H && row_shown(y - 8) {
+            let latest = gh.ui_progress.latest_unlocked_venue(g)
+            let need = gh.ui_progress.required_songs(gh.ui_progress.gating_diff(g), latest)
+            let line = "BEAT ${gh.ui_progress.venue_beaten_count(g, latest)}/${need} SONGS TO CONTINUE"
+            draw_marker(mut g, line, 232, y + 22, 560, 25, ink)
+        }
+    }
+    let why = if blurb == gh.ui_progress.BLURB_ENCORE {
+        "Encore: Play Career Mode to unlock"
+    } else if blurb == gh.ui_progress.BLURB_STORE {
+        "Buy this song in the Store"
+    } else if blurb == gh.ui_progress.BLURB_QUICKPLAY {
+        "Play Career Mode to get more songs"
+    } else if blurb == gh.ui_progress.BLURB_OLD_VENUE {
+        "Play in the latest venue to continue your career"
+    } else if g.menu_msg == 2u8 && g.anim_ms < g.menu_msg_until_ms {
+        "Locked"
+    } else {
+        ""
+    }
+    if why.len() > 0u64 {
+        gh.draw.fill_rect_a(mut g, SHEET_X, 446, SHEET_W, 30, gh.draw.rgb(232u32, 228u32, 220u32), 230u32)
+        draw_marker(mut g, why, 176, 468, 620, 26, red)
+    }
+
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_FULL)
+    // Keyboard extras the pad never had, out of the way beside the picture.
+    let dim = gh.draw.rgb(150u32, 138u32, 132u32)
+    let diffs: [str; 4] = ["EASY", "MEDIUM", "HARD", "EXPERT"]
+    gh.draw.draw_text_center(mut g, diffs[g.diff.to_u64()], 60, 470, 0u32, dim)
+    gh.draw.draw_text_center(mut g, "TAB ${if g.tab == 0u8 { "BONUS" } else { "CAREER" }}", 900, 512, 0u32, dim)
+    if g.multi_active != 0u8 {
+        gh.draw.draw_text_center(mut g, gh.ui_practice.multi_label(g.multi_sel.to_u32()), 60, 512, 0u32, dim)
+    } else {
+        gh.draw.draw_text_center(mut g, "P PRACTICE", 60, 512, 0u32, dim)
+    }
+}
+
+test "ui_setlist row model includes headers in scroll count" {
+    // Career: 8 headers + 40 songs.
+    assert row_count(0u8) == 48u32
+    assert row_count(1u8) == 25u32
+    assert row_is_header(0u8, 0u32)
+    assert !row_is_header(0u8, 1u32)
+    assert row_is_header(0u8, 6u32)
+    assert row_header_venue(0u8, 42u32) == 7u32
+    assert row_is_header(1u8, 0u32)
+    assert !row_is_header(1u8, 1u32)
+    // Song<->row mapping round-trips at group boundaries.
+    assert cursor_row(0u8, 0u32) == 1u32
+    assert cursor_row(0u8, 4u32) == 5u32
+    assert cursor_row(0u8, 5u32) == 7u32
+    assert cursor_row(0u8, 39u32) == 47u32
+    assert row_cursor(0u8, 7u32) == 5u32
+    assert row_cursor(0u8, 47u32) == 39u32
+    assert cursor_row(1u8, 23u32) == 24u32
+    assert row_cursor(1u8, 24u32) == 23u32
+    // Scroll window: 8 rows, selected row kept, clamped at both ends.
+    assert list_start_row(0u8, 0u32) == 0u32
+    assert list_start_row(0u8, 39u32) == 40u32
+    assert list_start_row(1u8, 23u32) == 17u32
+    let c = 0u32
+    while c < 40u32 {
+        let s = list_start_row(0u8, c)
+        let r = cursor_row(0u8, c)
+        assert r >= s && r < s + ROWS_VISIBLE
+        c += 1u32
+    }
+}
+
+test "ui_setlist cursor movement skips headers and jumps venues" {
+    assert move_cursor(0u8, 0u32, true, false) == 0u32
+    assert move_cursor(0u8, 4u32, false, true) == 5u32
+    assert move_cursor(0u8, 39u32, false, true) == 39u32
+    assert move_cursor(1u8, 0u32, false, true) == 1u32
+    assert venue_jump(0u8, 7u32, true) == 10u32
+    assert venue_jump(0u8, 7u32, false) == 0u32
+    assert venue_jump(0u8, 39u32, true) == 39u32
+    assert venue_jump(1u8, 3u32, true) == 23u32
+    assert venue_jump(1u8, 3u32, false) == 0u32
+    assert clamped_cursor(0u8, 99u32) == 39u32
+    assert clamped_cursor(1u8, 99u32) == 23u32
+}
+
+test "ui_setlist art ids resolve: paper amp stars checkmark doodles" {
+    assert gh.miloart.tex_index("sel_song_setlist1") >= 0i32
+    assert gh.miloart.tex_index("sel_song_setlist2") >= 0i32
+    assert gh.miloart.tex_index("sel_song_amp") >= 0i32
+    assert gh.miloart.tex_index("sel_song_light1_gw") >= 0i32
+    assert gh.miloart.tex_index("list_song_goldstars") >= 0i32
+    assert gh.miloart.tex_index("list_song_goldstars_3") >= 0i32
+    assert gh.miloart.tex_index("list_song_goldstars_4") >= 0i32
+    assert gh.miloart.tex_index("list_song_song_checkmark") >= 0i32
+    // Localized eng setlist_top word sheet + soldtag sticker.
+    assert gh.miloart.tex_index("xloc_setlist_top_setlist_top") >= 0i32
+    assert gh.miloart.tex_width(gh.miloart.tex_index("xloc_setlist_top_setlist_top").to_u32()) == 512u32
+    assert gh.miloart.tex_height(gh.miloart.tex_index("xloc_setlist_top_setlist_top").to_u32()) == 256u32
+    assert gh.miloart.tex_index("xloc_soldtag_soldsticker_01") >= 0i32
+    assert gh.miloart.tex_width(gh.miloart.tex_index("xloc_soldtag_soldsticker_01").to_u32()) == 128u32
+    assert gh.miloart.tex_height(gh.miloart.tex_index("xloc_soldtag_soldsticker_01").to_u32()) == 64u32
+    assert doodle_id(1u32) == "sel_song_quickplay_setlist_doodle1_gw"
+    assert doodle_id(12u32) == "sel_song_quickplay_setlist_doodle12_gw"
+    let n = 1u32
+    while n <= 12u32 {
+        assert gh.miloart.tex_index(doodle_id(n)) >= 0i32
+        n += 1u32
+    }
+}
+
+test "ui_setlist dyingmarker row face metrics fit the title box" {
+    // list.txt record (scene ui/list_song=11): dyingmarker 35x26.
+    let rec = gh.ui_mesh_text.find_record(11u32, "list.txt")
+    assert rec >= 0i32
+    assert gh.ui_mesh_text.record_face(rec) == gh.font_art.FACE_DYINGMARKER.to_i32()
+    assert ui_layout_meta.TEXTREC_SIZE_X[rec.to_u64()] == 35
+    assert ui_layout_meta.TEXTREC_SIZE_Y[rec.to_u64()] == 26
+    // The longest title overflows the 266px row box at record size
+    // (hence fit-scaling in draw_marker_fit); short titles fit raw.
+    assert gh.font_art.text_width_px(gh.font_art.FACE_DYINGMARKER, "Tonight I'm Gonna Rock You Tonight", 35i32) > 266i32
+    assert gh.font_art.text_width_px(gh.font_art.FACE_DYINGMARKER, "Mother", 35i32) < 266i32
+    // The template score also needs fit-scaling into its column.
+    assert gh.font_art.text_width_px(gh.font_art.FACE_DYINGMARKER, "1555555", 35i32) > 140i32
+}
+
+test "ui_setlist one centred sheet with the focused song held still" {
+    // setlist1/setlist_top X[-300,300] in the 4:3 picture.
+    assert SHEET_X == gh.ui_mesh_text.ui_x(ui_layout_meta.SETLIST_PAGE1_X) && SHEET_X + SHEET_W <= 840
+    assert SHEET_W == gh.ui_mesh_text.ui_w(ui_layout_meta.SETLIST_PAGE1_W)
+    assert sheet_start(0u8, 0u32) == 0u32
+    let c = 0u32
+    while c < 40u32 {
+        assert row_y(cursor_row(0u8, c), 1000u32, sheet_start(0u8, c).to_f32()) == row_y(1u32, 1000u32, 0.0)
+        c += 1u32
+    }
+    // Nothing is drawn or clickable under the helpbar.
+    assert row_shown(440) && !row_shown(458)
+    // The note opens a gap under the tier it belongs to.
+    assert row_y(6u32, 6u32, 0.0) - row_y(5u32, 6u32, 0.0) == 76
+}
+
+test "ui_setlist decoded paper scroll frame and list tween" {
+    // ss_songlist.tnm: trans 0@0 -> 2800@70 (40 units/row); script
+    // frame = selected_pos + num_headers(pos) = cursor_row.
+    assert SS_PAPER_END_FRAME == 70u32
+    assert paper_frame(0u8, 0u32) == 1u32
+    assert paper_frame(0u8, 39u32) == 47u32
+    assert paper_frame(1u8, 23u32) == 24u32
+    assert paper_trans_units(0u32) == 0u32
+    assert paper_trans_units(1u32) == 40u32
+    assert paper_trans_units(70u32) == 2800u32
+    assert paper_trans_units(999u32) == 2800u32
+    // UIList scroll tween over LIST_SCROLL_MS (75ms candidate).
+    assert LIST_SCROLL_MS == 75u32
+    assert scroll_start_at(0u32, 8u32, 0u32) == 0.0
+    assert scroll_start_at(0u32, 8u32, 75u32) == 8.0
+    assert scroll_start_at(0u32, 8u32, 9999u32) == 8.0
+    assert scroll_start_at(2u32, 4u32, 37u32) > 2.9 && scroll_start_at(2u32, 4u32, 37u32) < 3.1
+}

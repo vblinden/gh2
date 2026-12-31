@@ -1,0 +1,1661 @@
+namespace gh.hudart
+
+// Original Milo art blitters + layout helpers for gameplay (track gems /
+// receptors / tails) and the gameplay HUD (rock meter, star-power tube,
+// score/streak). Wraps gh.miloart textures, which are mostly UV atlases
+// for the original 3D meshes rather than flat sprites, so alongside the
+// whole-texture blits in gh.miloart this file provides:
+//   * sub-rectangle blits (crop the usable sprite region out of an
+//     atlas, e.g. the gem disc inside track_gem_<colour>, the ROCK word
+//     inside hud_rock_meter_2d_rock, a digit strip inside
+//     hud_score_num_frame),
+//   * black-key blits (many track textures are opaque with a black
+//     background around the artwork: gem discs, smasher/spade art),
+//   * alpha-mask blits (score digits and the VU needle are pure black
+//     alpha shapes in the original; the mesh material tinted them, so
+//     here the texel alpha is the coverage and the colour is supplied),
+//   * ellipse-clipped blits (flat receptor art clipped to the
+//     perspective ellipse of a smasher).
+// All blitters are no-ops when the milo_art section is not loaded
+// (g.milo_art_loaded == 0); callers keep their procedural fallbacks.
+// Sampling is nearest-neighbour like gh.miloart, clipped to 960x540.
+//
+// Pure layout helpers (slide-in offset, digit slots, lightning frame,
+// streak tiers) live here too so they can be unit-tested without a
+// Game value.
+
+/// Canonical texture index of `id`, or -1 when unknown.
+pub fn idx(id: str) -> i32 {
+    gh.miloart.tex_index(id)
+}
+
+/// Index of `id` safe to pass to the blitters (out-of-range draws nothing).
+pub fn idx_or(id: str, fallback: u32) -> u32 {
+    gh.miloart.tex_index_or(id, fallback)
+}
+
+fn blit(mut g: gh.Game, idxi: u32, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, alpha: u32, tint: u32, additive: bool, mask_solid: bool, key_thresh: i32, ellipse: bool) {
+    if g.milo_art_loaded == 0u8 { return }
+    if w <= 0 || h <= 0 || alpha == 0u32 { return }
+    if sx < 0 || sy < 0 || sw <= 0 || sh <= 0 { return }
+    let tw = gh.miloart.tex_width(idxi).to_i32()
+    let th = gh.miloart.tex_height(idxi).to_i32()
+    if tw <= 0 || th <= 0 { return }
+    if sx >= tw || sy >= th { return }
+    let sxc = sx
+    let syc = sy
+    let swc = if sxc + sw > tw { tw - sxc } else { sw }
+    let shc = if syc + sh > th { th - syc } else { sh }
+    if swc <= 0 || shc <= 0 { return }
+    let a = if alpha > 255u32 { 255u32 } else { alpha }
+    let tr = tint & 255u32
+    let tg = (tint >> 8u32) & 255u32
+    let tb = (tint >> 16u32) & 255u32
+    let wl = w.to_i64()
+    let hl = h.to_i64()
+    for dy in 0..h {
+        let py = y + dy
+        if py < 0 || py >= 540 { continue }
+        let v = syc + (dy * shc) / h
+        let row = (py * 960).to_u64()
+        let ny = (2i64 * dy.to_i64() - hl + 1i64)
+        for dx in 0..w {
+            let px_x = x + dx
+            if px_x < 0 || px_x >= 960 { continue }
+            if ellipse {
+                let nx = (2i64 * dx.to_i64() - wl + 1i64)
+                let lhs = nx * nx * hl * hl + ny * ny * wl * wl
+                let rhs = wl * wl * hl * hl
+                if lhs > rhs { continue }
+            }
+            let u = sxc + (dx * swc) / w
+            let texel = gh.miloart.tex_rgba_in(g.milo_art, idxi, u.to_u32(), v.to_u32())
+            let ta = (texel >> 24u32) & 255u32
+            if ta == 0u32 { continue }
+            let r = texel & 255u32
+            let gc = (texel >> 8u32) & 255u32
+            let bc = (texel >> 16u32) & 255u32
+            if key_thresh >= 0i32 {
+                let kt = key_thresh.to_u32()
+                if r <= kt && gc <= kt && bc <= kt { continue }
+            }
+            let eff = (ta * a) / 255u32
+            if eff == 0u32 { continue }
+            let sr = if mask_solid { if additive { (tr * eff) / 255u32 } else { tr } } else { (r * tr) / 255u32 }
+            let sg = if mask_solid { if additive { (tg * eff) / 255u32 } else { tg } } else { (gc * tg) / 255u32 }
+            let sb = if mask_solid { if additive { (tb * eff) / 255u32 } else { tb } } else { (bc * tb) / 255u32 }
+            let pi = row + px_x.to_u64()
+            if additive {
+                let dr = (g.fb[pi] & 255u32) + sr
+                let dg = ((g.fb[pi] >> 8u32) & 255u32) + sg
+                let db = ((g.fb[pi] >> 16u32) & 255u32) + sb
+                let cdr = if dr > 255u32 { 255u32 } else { dr }
+                let cdg = if dg > 255u32 { 255u32 } else { dg }
+                let cdb = if db > 255u32 { 255u32 } else { db }
+                g.fb[pi] = 0xff000000u32 | (cdb << 16u32) | (cdg << 8u32) | cdr
+            } else {
+                let src = gh.draw.rgb(sr, sg, sb)
+                g.fb[pi] = gh.draw.blend_px(g.fb[pi], src, eff)
+            }
+        }
+    }
+}
+
+/// Alpha-blended sub-rectangle blit: source rect (sx, sy, sw, sh) of
+/// texture `idxi` scaled into destination rect (x, y, w, h).
+pub fn draw_sub(mut g: gh.Game, idxi: u32, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, alpha: u32) {
+    blit(mut g, idxi, x, y, w, h, sx, sy, sw, sh, alpha, 0xffffffffu32, false, false, -1i32, false)
+}
+
+/// Tint-multiplied sub-rectangle blit (texel channels * tint channels).
+pub fn draw_sub_tint(mut g: gh.Game, idxi: u32, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, alpha: u32, tint: u32) {
+    blit(mut g, idxi, x, y, w, h, sx, sy, sw, sh, alpha, tint, false, false, -1i32, false)
+}
+
+/// Additive sub-rectangle blit (glows/flares on black backgrounds).
+pub fn draw_sub_add(mut g: gh.Game, idxi: u32, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, alpha: u32) {
+    blit(mut g, idxi, x, y, w, h, sx, sy, sw, sh, alpha, 0xffffffffu32, true, false, -1i32, false)
+}
+
+/// Additive tint-multiplied sub-rectangle blit.
+pub fn draw_sub_add_tint(mut g: gh.Game, idxi: u32, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, alpha: u32, tint: u32) {
+    blit(mut g, idxi, x, y, w, h, sx, sy, sw, sh, alpha, tint, true, false, -1i32, false)
+}
+
+/// Black-key sub-rectangle blit: texels with all channels <= 14 are
+/// transparent (opaque-black backgrounds around discs/spades in the
+/// track textures).
+pub fn draw_sub_key(mut g: gh.Game, idxi: u32, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, alpha: u32) {
+    blit(mut g, idxi, x, y, w, h, sx, sy, sw, sh, alpha, 0xffffffffu32, false, false, 14i32, false)
+}
+
+/// Alpha-mask blit: texel alpha is the coverage, the fill colour is
+/// `color` (score digits, VU needle: black alpha shapes in milo_art).
+pub fn draw_mask(mut g: gh.Game, idxi: u32, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, color: u32, alpha: u32) {
+    blit(mut g, idxi, x, y, w, h, sx, sy, sw, sh, alpha, color, false, true, -1i32, false)
+}
+
+/// Sub-rectangle blit clipped to the ellipse inscribed in the
+/// destination rect, optionally black-keyed (key_thresh >= 0; receptors).
+pub fn draw_sub_ellipse(mut g: gh.Game, idxi: u32, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, alpha: u32, key_thresh: i32) {
+    blit(mut g, idxi, x, y, w, h, sx, sy, sw, sh, alpha, 0xffffffffu32, false, false, key_thresh, true)
+}
+
+fn whole_w(idxi: u32) -> i32 { gh.miloart.tex_width(idxi).to_i32() }
+fn whole_h(idxi: u32) -> i32 { gh.miloart.tex_height(idxi).to_i32() }
+
+/// Whole-texture alpha-blended blit by texture index.
+pub fn draw_whole(mut g: gh.Game, idxi: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    draw_sub(mut g, idxi, x, y, w, h, 0, 0, whole_w(idxi), whole_h(idxi), alpha)
+}
+
+/// Whole-texture additive blit by texture index.
+pub fn draw_whole_add(mut g: gh.Game, idxi: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    draw_sub_add(mut g, idxi, x, y, w, h, 0, 0, whole_w(idxi), whole_h(idxi), alpha)
+}
+
+/// Whole-texture tint-multiplied blit by texture index.
+pub fn draw_whole_tint(mut g: gh.Game, idxi: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32, tint: u32) {
+    draw_sub_tint(mut g, idxi, x, y, w, h, 0, 0, whole_w(idxi), whole_h(idxi), alpha, tint)
+}
+
+/// Whole-texture additive tint-multiplied blit by texture index.
+pub fn draw_whole_add_tint(mut g: gh.Game, idxi: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32, tint: u32) {
+    draw_sub_add_tint(mut g, idxi, x, y, w, h, 0, 0, whole_w(idxi), whole_h(idxi), alpha, tint)
+}
+
+// ---------------------------------------------------------------------------
+// Pure layout helpers (unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// HUD meter slide-in duration (hud_panel.dtb METER_END_FRAME=480,
+/// meters_slide_in period 0.5s; port ticks at ~60fps wall clock, so the
+/// slide is keyed to song time in ms).
+pub const HUD_SLIDE_MS: u32 = 500u32
+/// Maximum slide-out offset in px at song start.
+pub const HUD_SLIDE_MAX_PX: i32 = 70
+/// Decoded slide-in timeline end frame (hud_panel.dtb METER_END_FRAME=480;
+/// docs/milo_animation_format.md HUD section). The 0.5s period maps
+/// timeline frames 0..480 to song_ms 0..500 in the port.
+pub const METER_END_FRAME: u32 = 480u32
+/// Crowd-meter abstract frame range (rock_needle.tnm keys 0..100).
+pub const CROWD_FRAME_MAX: u32 = 100u32
+
+/// Song time (ms) at which slide_meter_in fires: game.dtb extend_track
+/// delays 1.8s then calls slide_meter_in (hud_panel.dtb animates
+/// meters_slide_in.view over 0.5s); intro_end follows at 2.0s. Before
+/// 1.8s the meters are hidden at frame 0 (intro_start_msg set_frame 0 +
+/// set_meters_showing FALSE), so the slide keys map onto
+/// song_ms 1800..2300 in the port's song clock.
+pub const HUD_SLIDE_START_MS: u32 = 1800u32
+
+/// Slide-in timeline frame (0..480) at `song_ms` into the song: the
+/// meters_slide_in group animate (period 0.5s, kTaskSeconds) maps the
+/// 0..480 key timeline onto song_ms HUD_SLIDE_START_MS..+500 (game.dtb
+/// slide_meter_in at 1.8s into the extend sequence).
+pub fn hud_slide_frame(song_ms: u32) -> f32 {
+    if song_ms < HUD_SLIDE_START_MS { return 0.0 }
+    let f = (song_ms - HUD_SLIDE_START_MS).to_f32() / HUD_SLIDE_MS.to_f32() * METER_END_FRAME.to_f32()
+    if f < 0.0 { 0.0 } else if f > 480.0 { 480.0 } else { f }
+}
+
+/// Slide offset with the practice/tutorial intro-skip: game.dtb
+/// intro_skip jumps straight to METER_END_FRAME (meters shown), and the
+/// practice/training panels run no extend sequence, so callers pass
+/// skip=1 there for a zero offset at every song time.
+pub fn hud_slide_offset_mode(song_ms: u32, skip: bool) -> i32 {
+    if skip { return 0i32 }
+    hud_slide_offset(song_ms)
+}
+
+/// Meter slide offset with the same intro-skip (see
+/// hud_slide_offset_mode).
+pub fn hud_meter_slide_offset_mode(song_ms: u32, skip: bool) -> i32 {
+    if skip { return 0i32 }
+    hud_meter_slide_offset(song_ms)
+}
+
+/// Normalised slide-in progress t = frame/480 (0 = fully out, 1 = rest).
+pub fn hud_slide_t(song_ms: u32) -> f32 { hud_slide_frame(song_ms) / 480.0 }
+
+/// Piecewise-linear slide factor through the decoded overshoot keys:
+/// (frame, factor) = (0,1) -> (220,a) -> (260,b) -> (480,0), clamped
+/// outside. `a`/`b` are the remaining-offset fractions at 220/260 from
+/// the hud1 score/meter TransAnim keys (docs/milo_animation_format.md):
+/// score_slide_in.tnm trans x -340@0, -241.795@220, -260@260, rest
+/// -236.769@480 (deltas from rest -103.23/-5.03/-23.23/0, i.e.
+/// a=0.049, b=0.225); meter_slide_in.tnm x 360@0, 232@220, 250@260,
+/// rest 235@480 (deltas +125/-3/+15/0, i.e. a=-0.024, b=0.12 — the
+/// meter overshoots past rest at 220, hence the negative factor).
+fn slide_factor(frame: f32, a220: f32, b260: f32) -> f32 {
+    if frame <= 0.0 { return 1.0 }
+    if frame < 220.0 { return 1.0 + (a220 - 1.0) * (frame / 220.0) }
+    if frame < 260.0 { return a220 + (b260 - a220) * ((frame - 220.0) / 40.0) }
+    if frame < 480.0 { return b260 * (1.0 - (frame - 260.0) / 220.0) }
+    0.0
+}
+
+/// Score-panel slide factor (hud1 score keys above); magnitude 1 at
+/// frame 0, ~0.05 at 220 (nearly home), back out to 0.225 at 260
+/// (overshoot), settling to rest at 480.
+pub fn hud_score_slide_factor(song_ms: u32) -> f32 { slide_factor(hud_slide_frame(song_ms), 0.049, 0.225) }
+
+/// Rock-meter slide factor (hud1 meter keys above); overshoots slightly
+/// past rest at frame 220 (factor -0.024) before settling at 480.
+pub fn hud_meter_slide_factor(song_ms: u32) -> f32 { slide_factor(hud_slide_frame(song_ms), -0.024, 0.12) }
+
+/// Slide-in magnitude in px for the (right) score panel at `song_ms`:
+/// HUD_SLIDE_MAX_PX scaled by the decoded score-slide factor. Left
+/// panels subtract it, right panels add it (compat wrapper).
+pub fn hud_slide_offset(song_ms: u32) -> i32 {
+    (HUD_SLIDE_MAX_PX.to_f32() * hud_score_slide_factor(song_ms)).to_i32()
+}
+
+/// Slide-in magnitude in px for the (left) rock-meter panel at
+/// `song_ms`, scaled by the decoded meter-slide factor (may go
+/// slightly negative at the frame-220 overshoot).
+pub fn hud_meter_slide_offset(song_ms: u32) -> i32 {
+    (HUD_SLIDE_MAX_PX.to_f32() * hud_meter_slide_factor(song_ms)).to_i32()
+}
+
+/// Digit at `from_right` (0 = units) of `value` within a field of
+/// `digits` cells, or -1 for a leading blank (the original score
+/// display fills right-to-left with blank leading digit meshes).
+pub fn digit_at(value: u32, from_right: u32, digits: u32) -> i32 {
+    if digits == 0u32 || from_right >= digits { return -1i32 }
+    let div = 1u32
+    let i = 0u32
+    while i < from_right {
+        div *= 10u32
+        i += 1u32
+    }
+    if value / div == 0u32 && from_right > 0u32 {
+        // Leading zero: blank unless the value is exactly 0 and this is
+        // the units cell (handled below: from_right == 0 keeps "0").
+        let higher = value / (div * 10u32)
+        if higher == 0u32 && value != 0u32 { return -1i32 }
+        if value == 0u32 && from_right > 0u32 { return -1i32 }
+    }
+    ((value / div) % 10u32).to_i32()
+}
+
+/// Score/streak digit texture id for digit 0..9 (clamped).
+pub fn digit_tex_id(d: i32) -> str {
+    if d <= 0 { return "hud_score_0" }
+    if d == 1 { return "hud_score_1" }
+    if d == 2 { return "hud_score_2" }
+    if d == 3 { return "hud_score_3" }
+    if d == 4 { return "hud_score_4" }
+    if d == 5 { return "hud_score_5" }
+    if d == 6 { return "hud_score_6" }
+    if d == 7 { return "hud_score_7" }
+    if d == 8 { return "hud_score_8" }
+    "hud_score_9"
+}
+
+/// Lightning animation frame 0..3 for the star-power tube: cycles every
+/// 120ms while ready (hud_lightning_01_*), faster (60ms) while active
+/// (hud_lightning_02_*).
+pub fn lightning_frame(anim_ms: u32, active: bool) -> u32 {
+    let step = if active { 60u32 } else { 120u32 }
+    (anim_ms / step) % 4u32
+}
+
+/// Lightning texture id for frame 0..3 (01 = ready set, 02 = active set).
+pub fn lightning_tex_id(frame: u32, active: bool) -> str {
+    let c = if frame > 3u32 { 3u32 } else { frame }
+    if active {
+        if c == 0u32 { return "hud_lightning_02_01" }
+        if c == 1u32 { return "hud_lightning_02_02" }
+        if c == 2u32 { return "hud_lightning_02_03" }
+        return "hud_lightning_02_04"
+    }
+    if c == 0u32 { return "hud_lightning_01_01" }
+    if c == 1u32 { return "hud_lightning_01_02" }
+    if c == 2u32 { return "hud_lightning_01_03" }
+    "hud_lightning_01_04"
+}
+
+/// Streak LED glow tier for a base (pre-star-power) multiplier:
+/// 0 = no streak glow, 1..4 = hud_score_streak_glow_1..4 colours.
+pub fn streak_glow_tier(mult: u32) -> u32 {
+    if mult > 4u32 { 4u32 } else { mult }
+}
+
+/// Streak LED glow texture id for a tier (see streak_glow_tier); tier 0
+/// uses the neutral white glow, higher tiers the coloured glows.
+pub fn streak_glow_tex_id(tier: u32) -> str {
+    if tier == 1u32 { return "hud_score_streak_glow_1" }
+    if tier == 2u32 { return "hud_score_streak_glow_2" }
+    if tier == 3u32 { return "hud_score_streak_glow_3" }
+    if tier == 4u32 { return "hud_score_streak_glow_4" }
+    "hud_score_streak_glow"
+}
+
+/// Rock meter tint colour for a crowd level in permille (0..1000),
+/// following the ui_hud_extras zone thresholds (warning 150, green 600).
+pub fn rock_tint(health: i32) -> u32 {
+    gh.ui_hud_extras.rock_zone_color(gh.ui_hud_extras.rock_zone(health))
+}
+
+/// Track gem disc texture id per lane (green, red, yellow, blue, orange).
+pub fn gem_tex_id(lane: u32) -> str {
+    if lane == 0u32 { return "track_gem_green" }
+    if lane == 1u32 { return "track_gem_red" }
+    if lane == 2u32 { return "track_gem_yellow" }
+    if lane == 3u32 { return "track_gem_blue" }
+    "track_gem_orange"
+}
+
+/// Source rect of the gem disc inside track_gem_<colour> (64x64 texture,
+/// disc spans texels 15..50 x 14..49 on an opaque black background).
+pub fn gem_disc_src() -> (i32, i32, i32, i32) {
+    (15, 14, 35, 35)
+}
+
+/// Receptor spade texture id per lane.
+pub fn spade_tex_id(lane: u32) -> str {
+    if lane == 0u32 { return "track_spade_green" }
+    if lane == 1u32 { return "track_spade_red" }
+    if lane == 2u32 { return "track_spade_yellow" }
+    if lane == 3u32 { return "track_spade_blue" }
+    "track_spade_orange"
+}
+
+/// Additive now-ring texture id per lane (held/flash ring glow).
+pub fn now_add_tex_id(lane: u32) -> str {
+    if lane == 0u32 { return "track_now_green_add" }
+    if lane == 1u32 { return "track_now_red_add" }
+    if lane == 2u32 { return "track_now_yellow_add" }
+    if lane == 3u32 { return "track_now_blue_add" }
+    "track_now_orange_add"
+}
+
+/// Star-gem tint texture id per lane (track_star_<colour> inlay art).
+pub fn star_tex_id(lane: u32) -> str {
+    if lane == 0u32 { return "track_star_green" }
+    if lane == 1u32 { return "track_star_red" }
+    if lane == 2u32 { return "track_star_yellow" }
+    if lane == 3u32 { return "track_star_blue" }
+    "track_star_orange"
+}
+
+/// Crowd-meter abstract frame (0..100) for a permille health value:
+/// C++ sets frame = excitement*100 (docs/milo_animation_format.md
+/// crowd_meter section), so permille/10.
+pub fn crowd_frame(health: i32) -> u32 {
+    let h = if health < 0 { 0 } else if health > 1000 { 1000 } else { health }
+    (h / 10).to_u32()
+}
+
+/// Traffic-light lamp lit at `health`: 0 = red (frame <33), 1 = yellow
+/// (33..66), 2 = green (>=66). The rock_light*.manim MatAnims step
+/// brightness at exactly frames 33 and 66 (keys at 32.99/33.0 and
+/// 65.99/66.0 hold/jump pairs).
+pub fn light_zone(health: i32) -> u32 {
+    let f = crowd_frame(health)
+    if f < 33u32 { 0u32 } else if f < 66u32 { 1u32 } else { 2u32 }
+}
+
+/// Key frame of the lit traffic-light lamp for `health` (0, 33 or 66).
+pub fn light_zone_frame(health: i32) -> u32 {
+    let z = light_zone(health)
+    if z == 0u32 { 0u32 } else if z == 1u32 { 33u32 } else { 66u32 }
+}
+
+/// Bright traffic-lamp colour (lamp 0 red, 1 yellow, 2 green) from the
+/// rock_light*.manim keys: red (0.9,0,0), yellow (0.65,0.65,0),
+/// green (0,0.9,0) — scaled to 0..255.
+pub fn rock_light_bright_color(lamp: u32) -> u32 {
+    if lamp == 0u32 { return gh.draw.rgb(230u32, 0u32, 0u32) }
+    if lamp == 1u32 { return gh.draw.rgb(166u32, 166u32, 0u32) }
+    gh.draw.rgb(0u32, 230u32, 0u32)
+}
+
+/// Dim traffic-lamp colour from the same MatAnim keys: red (0.65,0,0),
+/// yellow (0.35,0.35,0), green (0,0.65,0).
+pub fn rock_light_dim_color(lamp: u32) -> u32 {
+    if lamp == 0u32 { return gh.draw.rgb(166u32, 0u32, 0u32) }
+    if lamp == 1u32 { return gh.draw.rgb(89u32, 89u32, 0u32) }
+    gh.draw.rgb(0u32, 166u32, 0u32)
+}
+
+/// Colour of traffic lamp `lamp` at crowd `health`: bright when it is
+/// the lit zone (`light_zone`), dim otherwise (rock_light*.manim).
+pub fn rock_light_color(health: i32, lamp: u32) -> u32 {
+    if lamp == light_zone(health) { rock_light_bright_color(lamp) } else { rock_light_dim_color(lamp) }
+}
+
+/// Glow over lamp `lamp`, or over the whole face (3), at crowd `health`;
+/// black when that lamp is off (rock_light*_front.manim).
+pub fn rock_glow_color(health: i32, lamp: u32) -> u32 {
+    let zone = light_zone(health)
+    if lamp == 3u32 {
+        return if zone == 0u32 { gh.draw.rgb(77u32, 0u32, 0u32) } else if zone == 1u32 { gh.draw.rgb(38u32, 38u32, 0u32) } else { gh.draw.rgb(0u32, 51u32, 0u32) }
+    }
+    if lamp != zone { return 0xff000000u32 }
+    if zone == 0u32 { return gh.draw.rgb(77u32, 0u32, 0u32) }
+    if zone == 2u32 { return gh.draw.rgb(0u32, 128u32, 0u32) }
+    let t = (std.f32.min(crowd_frame(health).to_f32(), 66.0) - 33.0) / 33.0
+    gh.draw.rgb((150.0 - 22.0 * t).to_u32(), (230.0 - 102.0 * t).to_u32(), 0u32)
+}
+
+/// Colour of the ROCK word (rock_light.manim).
+pub fn rock_sign_color(health: i32) -> u32 {
+    let zone = light_zone(health)
+    if zone == 0u32 { gh.draw.rgb(64u32, 38u32, 38u32) } else if zone == 1u32 { gh.draw.rgb(166u32, 166u32, 0u32) } else { gh.draw.rgb(0u32, 102u32, 0u32) }
+}
+
+test "the meter's glow follows the crowd" {
+    assert rock_glow_color(0i32, 0u32) != 0xff000000u32 && rock_glow_color(0i32, 1u32) == 0xff000000u32
+    assert rock_glow_color(500i32, 1u32) != 0xff000000u32 && rock_glow_color(500i32, 2u32) == 0xff000000u32
+    assert rock_glow_color(1000i32, 2u32) == gh.draw.rgb(0u32, 128u32, 0u32)
+}
+
+/// Crowd-meter needle angle in degrees from vertical (0 = straight up,
+/// positive = toward green/right) at permille `health`, piecewise
+/// linear through the decoded rock_needle.tnm keys (quat about Y):
+/// frame 0 ~= -38deg, 33 ~= -14.5deg, 66 ~= +16.2deg, 100 ~= +36deg
+/// (docs/milo_animation_format.md crowd_meter section; quats
+/// (0,-0.326,0,0.946)@0, (0,-0.126,0,0.992)@33, (0,0.141,0,0.990)@66,
+/// (0,0.309,0,0.951)@100). This replaces the port's old -62..+62 sweep.
+pub fn needle_angle_deg(health: i32) -> f32 {
+    let f = crowd_frame(health).to_f32()
+    if f < 33.0 { -38.0 + 23.5 * (f / 33.0) } else if f < 66.0 { -14.5 + 30.7 * ((f - 33.0) / 33.0) } else { 16.2 + 19.8 * ((f - 66.0) / 34.0) }
+}
+
+/// Crowd-meter needle angle in radians from vertical (see
+/// `needle_angle_deg` for the decoded keyframe sweep).
+pub fn needle_angle_rad(health: i32) -> f32 { needle_angle_deg(health) * 0.0174532925 }
+
+/// HUD message scale pop (hud1_message0.tnm scale keys, target the
+/// message Text): 0.001@frame0 -> 2.0@6 -> 1.5@8, then clamped at the
+/// rest scale 1.5. At the UI 30fps rate frames 6/8 land at 200/267ms;
+/// `elapsed_ms` is measured from the message/feedback spawn.
+pub fn message_pop_scale(elapsed_ms: u32) -> f32 {
+    if elapsed_ms >= 267u32 { return 1.5 }
+    if elapsed_ms >= 200u32 { return 2.0 - 0.5 * ((elapsed_ms - 200u32).to_f32() / 67.0) }
+    0.001 + 1.999 * (elapsed_ms.to_f32() / 200.0)
+}
+
+/// Track star spin angle in degrees (star.tnm/star_base.tnm on
+/// star_base.mesh: spin 0->360deg about Z over frames 0..100, star.filt
+/// scale 1 end 100 loop). At the 30fps UI rate the 100-frame loop is
+/// 3.333s; the port's star gems/inlays rotate by this angle.
+pub fn star_spin_angle_deg(anim_ms: u32) -> f32 {
+    let frame = ((anim_ms.to_u64() * 30u64) / 1000u64) % 100u64
+    frame.to_f32() * 3.6
+}
+
+/// Gem-smasher pop height (gem_smasher.tnm: local z 0.0014@0 ->
+/// 0.71@1 -> 0.0014@5, sentinel key @100 = loop end; the hit variant
+/// gem_smasher_hit.tnm peaks at 0.35). `elapsed_ms` is measured from
+/// the flash start at the 30fps UI rate (frame = ms*30/1000).
+pub fn smasher_pop_z(elapsed_ms: u32, hit: bool) -> f32 {
+    let peak = if hit { 0.35 } else { 0.71 }
+    let f = elapsed_ms.to_f32() * 0.03
+    if f < 1.0 { 0.0014 + (peak - 0.0014) * f } else if f < 5.0 { peak + (0.0014 - peak) * ((f - 1.0) / 4.0) } else { 0.0014 }
+}
+
+// ---------------------------------------------------------------------------
+// Decoded MatAnim/TransAnim envelopes (goal-anim): star-meter lightning
+// texture swaps, track lightning, smash flame/combo-lightning, gem
+// sparkles, burn castlight, surface flashes, and the track-extend
+// timeline. Keyframes are from tools/milo_anim.py dumps of
+// hud/gen/star_meter.milo_ps2 and track/gen/track.milo_ps2 (see
+// docs/milo_animation_format.md sections 4/8); anim frames run at the
+// 30fps UI/gem rate (frame = ms*30/1000) unless a script period says
+// otherwise. All helpers are pure and unit-tested below.
+// ---------------------------------------------------------------------------
+
+/// Decoded star-meter lightning texture sequence (star_meter.milo
+/// lightning_top_01_0.mnm, filter end 18 loop @30fps): lightning_final
+/// frames 0..5, lightning_01_01 @6, _01_02 @9, _02_03 @12, _02_04 @15,
+/// back to final @18. (The other three quads run the same pattern at
+/// phase offsets 0/3/9 frames; the port blits one bolt, using this
+/// quad's cadence.) Returns the packed milo_art texture id.
+pub fn star_meter_lightning_tex_id(anim_ms: u32) -> str {
+    let f = ((anim_ms.to_u64() * 30u64) / 1000u64) % 18u64
+    if f < 6u64 { return "hud_lightning_final" }
+    if f < 9u64 { return "hud_lightning_01_01" }
+    if f < 12u64 { return "hud_lightning_01_02" }
+    if f < 15u64 { return "hud_lightning_02_03" }
+    "hud_lightning_02_04"
+}
+
+/// amp_tube_glow.mnm alpha envelope (star_meter.milo): 1.0@0 -> 0.5@15,
+/// filter end 15 loop @30fps, so a 500ms sawtooth between full and half
+/// tube-glow alpha.
+pub fn amp_tube_glow_env(anim_ms: u32) -> f32 {
+    let f = ((anim_ms.to_u64() * 30u64) / 1000u64) % 15u64
+    1.0 - 0.5 * (f.to_f32() / 15.0)
+}
+
+/// Track lightning texture id (track.milo lightning_1/2.mnm): tex swaps
+/// lightningB_01..08 at frames 0,3,...,21 with filter end 24 loop;
+/// quad 2 runs the same cycle offset by 12 frames (lightning_2.filt
+/// start 12). `second` selects the offset quad.
+pub fn track_lightning_tex_id(anim_ms: u32, second: bool) -> str {
+    let f = ((anim_ms.to_u64() * 30u64) / 1000u64) % 24u64
+    if second { f = (f + 12u64) % 24u64 }
+    let step = f / 3u64
+    if step == 0u64 { return "track_lightningb_01" }
+    if step == 1u64 { return "track_lightningb_02" }
+    if step == 2u64 { return "track_lightningb_03" }
+    if step == 3u64 { return "track_lightningb_04" }
+    if step == 4u64 { return "track_lightningb_05" }
+    if step == 5u64 { return "track_lightningb_06" }
+    if step == 6u64 { return "track_lightningb_07" }
+    "track_lightningb_08"
+}
+
+/// SP big-lightning texture id (track_sp_biglightning01..03 packed
+/// art): cycles one texture per 3-frame MatAnim step (100ms) while
+/// star power burns, matching the lightningB cadence above.
+pub fn sp_biglightning_tex_id(anim_ms: u32) -> str {
+    let step = (((anim_ms.to_u64() * 30u64) / 1000u64) / 3u64) % 3u64
+    if step == 0u64 { return "track_sp_biglightning01" }
+    if step == 1u64 { return "track_sp_biglightning02" }
+    "track_sp_biglightning03"
+}
+
+/// smash_flamelight_normal.tnm scale keys (frame:scale):
+/// 0.3@0, 1.0@1, 1.2@4, 1.0@7, 0.302917@8 (clamped after).
+pub fn flamelight_scale_at(frame: f32) -> f32 {
+    if frame <= 0.0 { return 0.3 }
+    if frame < 1.0 { return 0.3 + 0.7 * frame }
+    if frame < 4.0 { return 1.0 + 0.2 * ((frame - 1.0) / 3.0) }
+    if frame < 7.0 { return 1.2 - 0.2 * ((frame - 4.0) / 3.0) }
+    if frame < 8.0 { return 1.0 - 0.697083 * (frame - 7.0) }
+    0.302917
+}
+
+/// smash_flamelight_normal.tnm rotation: 90deg about Z every 2 frames
+/// (quat keys @0,2,4,6,8 = 0/90/180/270/360deg), i.e. 45deg/frame.
+pub fn flamelight_spin_deg_at(frame: f32) -> f32 {
+    let f = if frame < 0.0 { 0.0 } else if frame > 8.0 { 8.0 } else { frame }
+    45.0 * f
+}
+
+/// smash_flamelight_normal.mnm colour keys (frame -> RGB): black@0,
+/// (1,1,0.1)@1, (1,0.5,0.1)@3, (1,0.2,0.1)@5, black@8. Returns the
+/// packed RGB tint for the flame quad.
+pub fn flamelight_color_at(frame: f32) -> u32 {
+    let r: f32 = 0.0
+    let gc: f32 = 0.0
+    let b: f32 = 0.0
+    if frame <= 0.0 {
+        r = 0.0; gc = 0.0; b = 0.0
+    } else if frame < 1.0 {
+        r = frame; gc = frame; b = 0.1 * frame
+    } else if frame < 3.0 {
+        let t = (frame - 1.0) / 2.0
+        r = 1.0; gc = 1.0 - 0.5 * t; b = 0.1
+    } else if frame < 5.0 {
+        let t = (frame - 3.0) / 2.0
+        r = 1.0; gc = 0.5 - 0.3 * t; b = 0.1
+    } else if frame < 8.0 {
+        let t = (frame - 5.0) / 3.0
+        r = 1.0 - t; gc = 0.2 * (1.0 - t); b = 0.1 * (1.0 - t)
+    } else {
+        r = 0.0; gc = 0.0; b = 0.0
+    }
+    gh.draw.rgb((r * 255.0 + 0.5).to_u32(), (gc * 255.0 + 0.5).to_u32(), (b * 255.0 + 0.5).to_u32())
+}
+
+/// smash_flamelight brightness (red channel of the colour envelope):
+/// 0@0 -> 1@1..5 -> 0@8. Used to fade the flame quad with its MatAnim.
+pub fn flamelight_bright_at(frame: f32) -> f32 {
+    if frame <= 0.0 { return 0.0 }
+    if frame < 1.0 { return frame }
+    if frame < 5.0 { return 1.0 }
+    if frame < 8.0 { return 1.0 - (frame - 5.0) / 3.0 }
+    0.0
+}
+
+/// smash_combo_lightning alpha envelope for bolt variant 0..2 at anim
+/// `frame` (30fps group frame; filters loop 0..10 for variants 0/1,
+/// variant 2's tnm runs to 15). Decoded .mnm alpha keys:
+/// 01: 0@-1, 1@0, 1@1, 0@2. 02: 0@1, 1@2, 0@3, 1@4, 0@5.
+/// 03: 0@2, 1@3, 0@4. Piecewise linear, 0 outside the key range.
+pub fn combo_lightning_alpha_at(variant: u32, frame: f32) -> f32 {
+    if variant == 0u32 {
+        if frame < 0.0 { return 0.0 }
+        if frame < 1.0 { return 1.0 }
+        if frame < 2.0 { return 2.0 - frame }
+        return 0.0
+    }
+    if variant == 1u32 {
+        if frame < 1.0 { return 0.0 }
+        if frame < 2.0 { return frame - 1.0 }
+        if frame < 3.0 { return 3.0 - frame }
+        if frame < 4.0 { return frame - 3.0 }
+        if frame < 5.0 { return 5.0 - frame }
+        return 0.0
+    }
+    if frame < 2.0 { return 0.0 }
+    if frame < 3.0 { return frame - 2.0 }
+    if frame < 4.0 { return 4.0 - frame }
+    0.0
+}
+
+/// gem_bonus spark alpha envelopes (gem_bonus_spark1/2.mnm alpha
+/// channels): spark1 keys 0@0, 1@2, 1@10, 0@13 (loop ~20f with its
+/// tnm); spark2 keys 0@0, 1@2, 1@9, 0@11. `variant` 0 = spark1,
+/// anything else = spark2. Frame at 30fps from `anim_ms`.
+pub fn gem_bonus_spark_alpha_at(anim_ms: u32, variant: u32) -> f32 {
+    let f = (anim_ms.to_u64() * 30u64) / 1000u64
+    if variant == 0u32 {
+        let fr = (f % 20u64).to_f32()
+        if fr < 2.0 { return fr / 2.0 }
+        if fr < 10.0 { return 1.0 }
+        if fr < 13.0 { return 1.0 - (fr - 10.0) / 3.0 }
+        return 0.0
+    }
+    let fr = (f % 15u64).to_f32()
+    if fr < 2.0 { return fr / 2.0 }
+    if fr < 9.0 { return 1.0 }
+    if fr < 11.0 { return 1.0 - (fr - 9.0) / 2.0 }
+    0.0
+}
+
+/// gem_sparkle.tnm scale keys (frame:scale): 0.091@0, 1.413@5,
+/// 1.321@10, 1.022@17, 0.793@24, 2.0@30, 1.284@33, 2.0@37, 0.091@60.
+pub fn gem_sparkle_scale_at(frame: f32) -> f32 {
+    if frame <= 0.0 { return 0.091095 }
+    if frame < 5.0 { return 0.091095 + 1.322103 * (frame / 5.0) }
+    if frame < 10.0 { return 1.413198 - 0.091465 * ((frame - 5.0) / 5.0) }
+    if frame < 17.0 { return 1.320733 - 0.298717 * ((frame - 10.0) / 7.0) }
+    if frame < 24.0 { return 1.022216 - 0.228841 * ((frame - 17.0) / 7.0) }
+    if frame < 30.0 { return 0.793375 + 1.206625 * ((frame - 24.0) / 6.0) }
+    if frame < 33.0 { return 2.0 - 0.716277 * ((frame - 30.0) / 3.0) }
+    if frame < 37.0 { return 1.283723 + 0.716277 * ((frame - 33.0) / 4.0) }
+    if frame < 60.0 { return 2.0 - 1.908905 * ((frame - 37.0) / 23.0) }
+    0.091095
+}
+
+/// burn_castlight.tnm scale flicker (frame:scale): 0.8@0, 1.0@1,
+/// 0.6@4, 1.2@7, 0.8@10, filter end 10 loop (burn_castlight.filt).
+pub fn burn_castlight_scale_at(frame: f32) -> f32 {
+    let f = frame - (frame / 10.0).to_i32().to_f32() * 10.0
+    if f < 0.0 { return 0.8 }
+    if f < 1.0 { return 0.8 + 0.2 * f }
+    if f < 4.0 { return 1.0 - 0.4 * ((f - 1.0) / 3.0) }
+    if f < 7.0 { return 0.6 + 0.6 * ((f - 4.0) / 3.0) }
+    if f < 10.0 { return 1.2 - 0.4 * ((f - 7.0) / 3.0) }
+    0.8
+}
+
+/// surface_flash tint value (0..1 grey) for multiplier tier `mult`
+/// 2/3/4 at anim `frame`: surface_flash_2x/3x/4x.mnm colour keys
+/// white@0 -> 0.66/0.33/0.0 @5 -> white@15 (the surface dims by tier
+/// on milestone hits). Other tiers return 1 (no dim).
+pub fn surface_flash_tint_at(mult: u32, frame: f32) -> f32 {
+    let dip = if mult == 2u32 { 0.66 } else if mult == 3u32 { 0.33 } else if mult == 4u32 { 0.0 } else { return 1.0 }
+    if frame <= 0.0 { return 1.0 }
+    if frame < 5.0 { return 1.0 - (1.0 - dip) * (frame / 5.0) }
+    if frame < 15.0 { return dip + (1.0 - dip) * ((frame - 5.0) / 10.0) }
+    1.0
+}
+
+/// Track-extend timeline (track_panel.dtb TRACK_END_FRAME=1920,
+/// animate_track_out plays 0->1920 over 1.0s kTaskSeconds):
+/// timeline frame at `song_ms` (clamped to 1920).
+pub const TRACK_END_FRAME: u32 = 1920u32
+pub fn extend_frame_at(song_ms: u32) -> f32 {
+    let f = song_ms.to_f32() * 1.92
+    if f > 1920.0 { 1920.0 } else { f }
+}
+
+/// extend_track_normal.tnm camera Y (milo units): 64@0 -> -63.218@1440
+/// (rest pose), clamped after. The cam pulls from ahead of the
+/// nowbar back to its rest pose over the first 1440 timeline frames
+/// (750ms of the 1s extend); the port's fixed pinhole uses this to
+/// gate the visible track window (see gh.game extend_reveal_y).
+pub fn extend_cam_y_at(frame: f32) -> f32 {
+    if frame <= 0.0 { return 64.0 }
+    if frame < 1440.0 { return 64.0 - 127.218 * (frame / 1440.0) }
+    -63.218
+}
+
+/// Fraction (0..1) of the rest camera pull completed at `song_ms`:
+/// cam Y reaches rest at timeline frame 1440 (=750ms), so the track
+/// window is fully revealed by 750ms into the song.
+pub fn extend_reveal_t(song_ms: u32) -> f32 {
+    let t = extend_frame_at(song_ms) / 1440.0
+    if t > 1.0 { 1.0 } else { t }
+}
+
+/// do_extend_sequence smasher pop time (ms) for `lane`: track_panel.dtb
+/// pops lanes 0..4 at 1.3/1.4/1.5/1.6/1.7s (each with set_smasher_glowing
+/// TRUE) and pops all (-1) at 2.0s; slide_meter_in fires at 1.8s.
+pub fn extend_pop_start_ms(lane: u32) -> u32 { 1300u32 + (lane % 5u32) * 100u32 }
+
+/// Elapsed ms since `lane`'s extend pop, or 0 before it fires (pair
+/// with extend_pop_active to distinguish "just popped").
+pub fn extend_pop_elapsed(song_ms: u32, lane: u32) -> u32 {
+    let s = extend_pop_start_ms(lane)
+    if song_ms >= s { song_ms - s } else { 0u32 }
+}
+
+/// True while `lane`'s extend pop animation (gem_smasher.tnm pop,
+/// settled by frame 5 ~= 167ms) is still running.
+pub fn extend_pop_active(song_ms: u32, lane: u32) -> bool {
+    song_ms >= extend_pop_start_ms(lane) && extend_pop_elapsed(song_ms, lane) < 167u32
+}
+
+/// Star-power deploy cam shake offset (px) for the extend_anim
+/// range 2000-2025 replay (player.dtb: animate range 2000..2025 over
+/// 0.8s on deploy; beat-cheat variant 0.4s in game.dtb). The rot-key
+/// wobble (quat y/z deviations from rest, x1000 ~= px) is piecewise
+/// linear through (frame,qy,qz): 2000(0,0) 2002(.0042,.0042)
+/// 2004(-.0030,.0001) 2007(-.0008,-.0021) 2010(.0020,-.0044)
+/// 2014(-.0008,-.0021) 2019(0,0) 2025(0,0). Returns (dx,dy) applied
+/// to the whole gameplay frame; 0 outside the 800ms window.
+pub fn sp_deploy_kick_offset(elapsed_ms: u32) -> (i32, i32) {
+    if elapsed_ms >= 800u32 { return (0, 0) }
+    let f = 2000.0 + 25.0 * (elapsed_ms.to_f32() / 800.0)
+    // key table (frame, qy*2000, qz*2000) in px
+    let keys_f: [f32; 8] = [2000.0, 2002.0, 2004.0, 2007.0, 2010.0, 2014.0, 2019.0, 2025.0]
+    let keys_y: [f32; 8] = [0.0, 8.3, -6.1, -1.5, 3.9, -1.5, 0.0, 0.0]
+    let keys_z: [f32; 8] = [0.0, 8.3, 0.3, -4.3, -8.9, -4.2, 0.0, 0.0]
+    let i = 0u64
+    let dx: f32 = 0.0
+    let dy: f32 = 0.0
+    while i < 7u64 {
+        if f >= keys_f[i] && f < keys_f[i + 1u64] {
+            let t = (f - keys_f[i]) / (keys_f[i + 1u64] - keys_f[i])
+            dy = keys_y[i] + (keys_y[i + 1u64] - keys_y[i]) * t
+            dx = keys_z[i] + (keys_z[i + 1u64] - keys_z[i]) * t
+            i = 7u64
+        } else {
+            i += 1u64
+        }
+    }
+    (dx.to_i32(), dy.to_i32())
+}
+
+/// Star-power deploy punch envelope (0..1) for the 800ms kick window:
+/// fast attack (full by 60ms, like the smash_combo_lightning alpha
+/// pops), then a decay back to 0 at 800ms. Drives the deploy-only
+/// flashes (track-glow boost, rail flare, receptor bolt shockwave)
+/// so they land with the camera kick and settle into the steady
+/// star-power burn. 0 outside the window.
+pub fn sp_deploy_envelope(elapsed_ms: u32) -> f32 {
+    if elapsed_ms >= 800u32 { return 0.0 }
+    if elapsed_ms < 60u32 { return elapsed_ms.to_f32() / 60.0 }
+    1.0 - (elapsed_ms - 60u32).to_f32() / 740.0
+}
+
+/// Deploy camera zoom factor: a 3.5% punch-in over the first 60ms of
+/// the kick window, easing back to 1.0 by 800ms (the extend_anim
+/// 2000..2025 rot wobble above supplies the shake; this supplies
+/// the forward lurch the rot keys imply).
+pub fn sp_deploy_zoom_at(elapsed_ms: u32) -> f32 {
+    1.0 + 0.035 * sp_deploy_envelope(elapsed_ms)
+}
+
+/// burn_castlight.mnm colour (packed RGB) at anim `frame` (30fps):
+/// keys (1,0.6,0.15)@0 -> (0.15,0.4,0.7)@10 -> (0.15,0.6,1)@20,
+/// looped every 20 frames (the companion burn_castlight.tnm filter
+/// ends at 10; the colour keys run the full 20-frame orange-to-blue
+/// cast-light cycle for the burning tail / star-power wash).
+pub fn burn_castlight_color_at(frame: f32) -> u32 {
+    let f = frame - (frame / 20.0).to_i32().to_f32() * 20.0
+    let (r, gc, b) = (0.0f32, 0.0f32, 0.0f32)
+    if f < 0.0 {
+        r = 1.0; gc = 0.6; b = 0.15
+    } else if f < 10.0 {
+        let t = f / 10.0
+        r = 1.0 - 0.85 * t; gc = 0.6 - 0.2 * t; b = 0.15 + 0.55 * t
+    } else if f < 20.0 {
+        let t = (f - 10.0) / 10.0
+        r = 0.15; gc = 0.4 + 0.2 * t; b = 0.7 + 0.3 * t
+    } else {
+        r = 1.0; gc = 0.6; b = 0.15
+    }
+    gh.draw.rgb(fx_chan(r), fx_chan(gc), fx_chan(b))
+}
+
+test "hud_art sp deploy envelope and zoom" {
+    assert sp_deploy_envelope(0u32) == 0.0
+    assert sp_deploy_envelope(30u32) > 0.49 && sp_deploy_envelope(30u32) < 0.51
+    assert sp_deploy_envelope(60u32) == 1.0
+    assert sp_deploy_envelope(430u32) > 0.49 && sp_deploy_envelope(430u32) < 0.51
+    assert sp_deploy_envelope(800u32) == 0.0
+    assert sp_deploy_envelope(5000u32) == 0.0
+    assert sp_deploy_zoom_at(0u32) == 1.0
+    assert sp_deploy_zoom_at(60u32) > 1.034 && sp_deploy_zoom_at(60u32) < 1.036
+    assert sp_deploy_zoom_at(800u32) == 1.0
+    // burn_castlight colour keys: orange -> mid blue -> deep blue, loop 20f.
+    assert burn_castlight_color_at(0.0) == gh.draw.rgb(255u32, 153u32, 38u32)
+    assert burn_castlight_color_at(10.0) == gh.draw.rgb(38u32, 102u32, 179u32)
+    assert burn_castlight_color_at(20.0) == gh.draw.rgb(255u32, 153u32, 38u32)
+    let c5 = burn_castlight_color_at(5.0)
+    assert (c5 & 255u32) > 140u32 && (c5 & 255u32) < 155u32
+}
+
+/// Deterministic hit/miss particle motion: (dx, dy, alpha) at
+/// `elapsed_ms` of a `life_ms` burst for particle `seed`. Velocity
+/// comes from a small integer hash of the seed (no RNG state, so the
+/// pool is a pure function of feedback timing): outward px per
+/// 100ms in [-45,45] x, [-70,-5] y (up), gravity +30px per (100ms)^2
+/// scaled down... kept in integer px: dx = vx*elapsed/100,
+/// dy = vy*elapsed/100 + (elapsed/100)^2 * 6. Alpha fades linearly.
+pub fn burst_particle_motion(seed: u32, elapsed_ms: u32, life_ms: u32) -> (i32, i32, u32) {
+    if life_ms == 0u32 || elapsed_ms >= life_ms { return (0, 0, 0u32) }
+    let h1 = (seed * 37u32 + 11u32) % 91u32
+    let h2 = (seed * 53u32 + 7u32) % 66u32
+    let vx = (h1.to_i32() - 45i32) * 2
+    let vy = -(5i32 + h2.to_i32())
+    let t100 = elapsed_ms.to_i32() / 100i32
+    let dx = vx * elapsed_ms.to_i32() / 100i32
+    let dy = vy * elapsed_ms.to_i32() / 100i32 + t100 * t100 * 7i32
+    let alpha = (life_ms - elapsed_ms) * 255u32 / life_ms
+    (dx, dy, alpha)
+}
+
+/// Whammy particle cycle position: age_ms = (anim_ms + slot*slot_ms)
+/// % life_ms phasing for continuously-emitted sustain particles
+/// (track_whammyparticle). Returns (age_ms, alpha) with alpha fading
+/// over the cycle; the caller rises the sprite by age.
+pub fn whammy_particle_age(anim_ms: u32, slot: u32, life_ms: u32) -> (u32, u32) {
+    if life_ms == 0u32 { return (0u32, 0u32) }
+    let age = (anim_ms + slot * 233u32) % life_ms
+    let alpha = (life_ms - age) * 255u32 / life_ms
+    (age, alpha)
+}
+
+// ---------------------------------------------------------------------------
+// Decoded ParticleSys pools (goal-trackfx): track.milo ParticleSys
+// bodies + ParticleSysAnim envelopes, generated into
+// trackfx_meta.blood by tools/build_trackfx.py (layouts proven in
+// tools/milo_scene.py; semantics in docs/milo_animation_format.md
+// SS11). The four animated range pairs map panim channels
+// ch2->velocity, ch3->life, ch4->count, ch5->size; ch0/ch1 override
+// colour stops 0/2. All evaluators are pure functions of
+// (system, seed, age, spawn anim frame) -- no pool RNG state -- so
+// the pools stay deterministic per run like the old billboards.
+// ---------------------------------------------------------------------------
+
+/// Screen px per milo track-world unit at the receptor (hit line):
+/// the calibrated pinhole gives ~30px/unit there (board half-width
+/// 10 units ~= 303px). Particle emit offsets/velocities/sizes are
+/// authored in milo units and scaled by this at the receptor.
+pub const FX_PX_PER_UNIT: f32 = 19.0
+
+/// Deterministic 0..1 hash of (seed, salt) for particle variation.
+pub fn fx_hash01(seed: u32, salt: u32) -> f32 {
+    // u64 intermediate (Blood traps u32 overflow in debug): mask the
+    // seed first so the products always fit.
+    let s = (seed % 1000003u32).to_u64()
+    let h = (s * 1103515245u64 + salt.to_u64() * 2654435761u64 + 12345u64) % 10000u64
+    h.to_f32() / 10000.0
+}
+
+fn fx_lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+fn fx_chan(v: f32) -> u32 {
+    let c = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    (c * 255.0 + 0.5).to_u32()
+}
+
+/// Panim stride-3 key (a, b, time) at key index `ki` from flat offset.
+fn panim_tri(off: u32, stride: u32, ki: u32) -> (f32, f32, f32) {
+    let base = (off + ki * stride).to_u64()
+    (trackfx_meta.PANIM_KEYS[base], trackfx_meta.PANIM_KEYS[base + 1u64],
+     trackfx_meta.PANIM_KEYS[base + (stride - 1u32).to_u64()])
+}
+
+/// Panim stride-5 colour key (r, g, b, a, time) at key index `ki`.
+fn panim_rgba(off: u32, ki: u32) -> (f32, f32, f32, f32, f32) {
+    let base = (off + ki * 5u32).to_u64()
+    (trackfx_meta.PANIM_KEYS[base], trackfx_meta.PANIM_KEYS[base + 1u64],
+     trackfx_meta.PANIM_KEYS[base + 2u64], trackfx_meta.PANIM_KEYS[base + 3u64],
+     trackfx_meta.PANIM_KEYS[base + 4u64])
+}
+
+/// Side-rail colour key (r, g, b, time) at key index `ki`.
+fn rail_rgba(off: u32, ki: u32) -> (f32, f32, f32, f32) {
+    let base = (off + ki * 5u32).to_u64()
+    (trackfx_meta.RAIL_KEYS[base], trackfx_meta.RAIL_KEYS[base + 1u64],
+     trackfx_meta.RAIL_KEYS[base + 2u64], trackfx_meta.RAIL_KEYS[base + 4u64])
+}
+
+/// Starcollect colour key (r, g, b, time) at key index `ki`.
+fn starcollect_key(ki: u64) -> (f32, f32, f32, f32) {
+    (trackfx_meta.STARCOLLECT_KEYS[ki * 5u64], trackfx_meta.STARCOLLECT_KEYS[ki * 5u64 + 1u64],
+     trackfx_meta.STARCOLLECT_KEYS[ki * 5u64 + 2u64], trackfx_meta.STARCOLLECT_KEYS[ki * 5u64 + 4u64])
+}
+
+/// Panim key count/offset helpers (channel 0..5 of `sys`'s panim).
+fn panim_chance(sys: u32, ch: u32) -> (u32, u32) {
+    // Returns (key_count, key_offset_in_PANIM_KEYS); (0,0) if none.
+    let pi = trackfx_meta.PANIM_IDX[sys.to_u64()]
+    if pi < 0i32 { return (0u32, 0u32) }
+    let idx = (pi.to_u32() * 6u32 + ch).to_u64()
+    (trackfx_meta.PANIM_CH_N[idx], trackfx_meta.PANIM_CH_OFF[idx])
+}
+
+/// Interpolated panim channel pair (2 values + time per key) at anim
+/// `frame`; falls back to `fallback` when the channel is empty.
+/// Frame clamps to the key range (keys are absolute values).
+pub fn panim_pair(sys: u32, ch: u32, frame: f32, fallback: (f32, f32)) -> (f32, f32) {
+    let (n, off) = panim_chance(sys, ch)
+    if n == 0u32 { return fallback }
+    let stride = trackfx_meta.PANIM_CH_STRIDE[ch.to_u64()]
+    let (a0, b0, t0) = panim_tri(off, stride, 0u32)
+    if n == 1u32 || frame <= t0 { return (a0, b0) }
+    let (al, bl, tl) = panim_tri(off, stride, n - 1u32)
+    if frame >= tl { return (al, bl) }
+    let i = 0u32
+    while i + 1u32 < n {
+        let (ca, cb, ct) = panim_tri(off, stride, i)
+        let (na, nb, nt) = panim_tri(off, stride, i + 1u32)
+        if frame >= ct && frame <= nt {
+            let f = if nt > ct { (frame - ct) / (nt - ct) } else { 0.0 }
+            return (fx_lerp(ca, na, f), fx_lerp(cb, nb, f))
+        }
+        i += 1u32
+    }
+    (al, bl)
+}
+
+fn sys_range(values: [f32; 40], sys: u32) -> (f32, f32) { (values[(sys * 2u32).to_u64()], values[(sys * 2u32 + 1u32).to_u64()]) }
+
+/// Lifetime range of `sys` in frames at anim `frame`.
+pub fn sys_life(sys: u32, frame: f32) -> (f32, f32) { panim_pair(sys, 4u32, frame, sys_range(trackfx_meta.LIFE, sys)) }
+
+/// Particles `sys` emits per frame at anim `frame`.
+pub fn sys_rate(sys: u32, frame: f32) -> f32 {
+    let (a, b) = panim_pair(sys, 2u32, frame, sys_range(trackfx_meta.RATE, sys))
+    (a + b) * 0.5
+}
+
+/// Tint and alpha of a particle at life fraction `frac`; `r` places it
+/// between the authored low and high colours.
+pub fn sys_colour(sys: u32, frac: f32, r: f32, frame: f32) -> (u32, u32) {
+    let c: [f32; 8] = [0.0f32; 8]
+    for i in 0..4u64 {
+        let at = (sys * 16u32).to_u64() + i
+        c[i] = fx_lerp(trackfx_meta.COLOURS[at], trackfx_meta.COLOURS[at + 4u64], r)
+        c[i + 4u64] = fx_lerp(trackfx_meta.COLOURS[at + 8u64], trackfx_meta.COLOURS[at + 12u64], r)
+    }
+    for ch in 0..2u32 {
+        let (n, off) = panim_chance(sys, ch)
+        if n > 0u32 {
+            let (kr, kg, kb, ka) = panim_colour_at(off, n, frame)
+            let at = (ch * 4u32).to_u64()
+            c[at] = kr; c[at + 1u64] = kg; c[at + 2u64] = kb; c[at + 3u64] = ka
+        }
+    }
+    (gh.draw.rgb(fx_chan(fx_lerp(c[0], c[4], frac)), fx_chan(fx_lerp(c[1], c[5], frac)), fx_chan(fx_lerp(c[2], c[6], frac))), fx_chan(fx_lerp(c[3], c[7], frac)))
+}
+
+fn panim_colour_at(off: u32, n: u32, frame: f32) -> (f32, f32, f32, f32) {
+    let (r0, g0, b0, a0, t0) = panim_rgba(off, 0u32)
+    if n == 1u32 || frame <= t0 { return (r0, g0, b0, a0) }
+    let (rl, gl, bl, al, tl) = panim_rgba(off, n - 1u32)
+    if frame >= tl { return (rl, gl, bl, al) }
+    let i = 0u32
+    while i + 1u32 < n {
+        let (ca, cb, cc, cd, ct) = panim_rgba(off, i)
+        let (na, nb, nc, nd, nt) = panim_rgba(off, i + 1u32)
+        if frame >= ct && frame <= nt {
+            let f = if nt > ct { (frame - ct) / (nt - ct) } else { 0.0 }
+            return (fx_lerp(ca, na, f), fx_lerp(cb, nb, f), fx_lerp(cc, nc, f), fx_lerp(cd, nd, f))
+        }
+        i += 1u32
+    }
+    (rl, gl, bl, al)
+}
+
+/// One decoded-pool particle: screen offset from the emitter origin
+/// (px), billboard size (px), alpha, RGB tint, and liveness.
+@derive(Copy)
+pub struct TrackParticle {
+    pub dx: i32 = 0i32,
+    pub dy: i32 = 0i32,
+    pub size: i32 = 0i32,
+    pub alpha: u32 = 0u32,
+    pub tint: u32 = 0u32,
+    pub alive: bool = false,
+}
+
+/// Particle `seed` of `sys`, `age` frames (1/30 s) after its birth at anim
+/// `frame`. World units are milo's (x right, y up the track, z up); y
+/// counts a quarter on screen, the foreshortening at the receptors.
+pub fn track_particle(sys: u32, seed: u32, age: f32, frame: f32) -> TrackParticle {
+    if sys >= trackfx_meta.SYSTEM_COUNT { return TrackParticle {} }
+    let (la, lb) = sys_life(sys, frame)
+    let life = fx_lerp(la, lb, fx_hash01(seed, 1u32))
+    if age < 0.0 || age >= life { return TrackParticle {} }
+    let t = age / life
+    let (va, vb) = panim_pair(sys, 3u32, frame, sys_range(trackfx_meta.SPEED, sys))
+    let (pa, pb) = sys_range(trackfx_meta.PITCH, sys)
+    let (ya, yb) = sys_range(trackfx_meta.YAW, sys)
+    let travel = fx_lerp(va, vb, fx_hash01(seed, 2u32)) * age
+    let pitch = fx_lerp(pa, pb, fx_hash01(seed, 3u32))
+    let yaw = fx_lerp(ya, yb, fx_hash01(seed, 4u32))
+    let dir: [f32; 3] = [std.f32.sin(yaw) * std.f32.cos(pitch), std.f32.cos(yaw) * std.f32.cos(pitch), std.f32.sin(pitch)]
+    let at: [f32; 3] = [0.0f32; 3]
+    for i in 0..3u32 {
+        let k = (sys * 6u32 + i).to_u64()
+        let start = trackfx_meta.TRANS_T[(sys * 3u32 + i).to_u64()] + fx_lerp(trackfx_meta.BOX[k], trackfx_meta.BOX[k + 3u64], fx_hash01(seed, 5u32 + i))
+        at[i.to_u64()] = start + dir[i.to_u64()] * travel + 0.5 * trackfx_meta.FORCE[(sys * 3u32 + i).to_u64()] * age * age
+    }
+    // The bounce planes lie on the board.
+    let up = if at[2] < 0.0 { 0.0 } else { at[2] }
+    let (sa, sb) = panim_pair(sys, 5u32, frame, sys_range(trackfx_meta.SIZE, sys))
+    let (ga, gb) = sys_range(trackfx_meta.GROWTH, sys)
+    let shrink = trackfx_meta.SHRINK[sys.to_u64()]
+    let k = if t > shrink { (1.0 - t) / (1.0 - shrink) } else { 1.0 }
+    let size = (fx_lerp(sa, sb, fx_hash01(seed, 8u32)) + fx_lerp(ga, gb, fx_hash01(seed, 9u32)) * t) * k * FX_PX_PER_UNIT
+    let (tint, alpha) = sys_colour(sys, t, fx_hash01(seed, 10u32), frame)
+    let px = size.to_i32()
+    TrackParticle {
+        dx: (at[0] * FX_PX_PER_UNIT).to_i32(), dy: ((0.0 - up - at[1] * 0.25) * FX_PX_PER_UNIT).to_i32(),
+        size: if px > 240 { 240 } else { px }, alpha: alpha, tint: tint, alive: alpha > 0u32 && px > 0,
+    }
+}
+
+/// Side-rail tint (packed RGB) for crowd `health` permille and star
+/// power at `anim_ms`: the side_rails_*.mnm colour states cycled
+/// over a 15-frame (500ms at 30fps) filter loop -- none (white),
+/// warning (white->red, health < warning level 150 permille),
+/// star (blue->white), warning_star (red->blue). The authored
+/// alpha channel (0 at frame 0 in the warning keys) is ignored:
+/// the rail mesh alpha comes from its material.
+pub fn side_rail_tint_at(health: i32, sp_active: bool, anim_ms: u32) -> u32 {
+    let warning = health >= 0i32 && health < 150i32
+    let state = if warning && sp_active { 3u64 } else if warning { 1u64 } else if sp_active { 2u64 } else { 0u64 }
+    let off = trackfx_meta.RAIL_OFF[state]
+    let n = trackfx_meta.RAIL_N[state]
+    if n == 0u32 { return 0xffffffffu32 }
+    let frame = ((anim_ms % 500u32).to_f32() / 500.0) * 15.0
+    let (r0, g0, b0, t0) = rail_rgba(off, 0u32)
+    let r = r0
+    let g = g0
+    let b = b0
+    if n > 1u32 && frame > t0 {
+        let (rl, gl, bl, tl) = rail_rgba(off, n - 1u32)
+        if frame >= tl {
+            r = rl; g = gl; b = bl
+        } else {
+            let i = 0u32
+            while i + 1u32 < n {
+                let (ca, cb, cc, ct) = rail_rgba(off, i)
+                let (na, nb, nc, nt) = rail_rgba(off, i + 1u32)
+                if frame >= ct && frame <= nt {
+                    let f = if nt > ct { (frame - ct) / (nt - ct) } else { 0.0 }
+                    r = fx_lerp(ca, na, f); g = fx_lerp(cb, nb, f); b = fx_lerp(cc, nc, f)
+                    i = n
+                } else {
+                    i += 1u32
+                }
+            }
+        }
+    }
+    gh.draw.rgb(fx_chan(r), fx_chan(g), fx_chan(b))
+}
+
+/// Per-lane sustain-tail core tint from the decoded tail_<colour>.mat
+/// colour (exact milo material RGB, replacing the port palette).
+pub fn tail_core_tint(lane: u32) -> u32 {
+    let l = if lane > 4u32 { 4u32 } else { lane }
+    let b = (l * 3u32).to_u64()
+    gh.draw.rgb(fx_chan(trackfx_meta.TAIL_CORE_TINT[b]), fx_chan(trackfx_meta.TAIL_CORE_TINT[b + 1u64]), fx_chan(trackfx_meta.TAIL_CORE_TINT[b + 2u64]))
+}
+
+/// Per-lane sustain-tail glow tint from tail_glow_<colour>.mat.
+pub fn tail_glow_tint(lane: u32) -> u32 {
+    let l = if lane > 4u32 { 4u32 } else { lane }
+    let b = (l * 3u32).to_u64()
+    gh.draw.rgb(fx_chan(trackfx_meta.TAIL_GLOW_TINT[b]), fx_chan(trackfx_meta.TAIL_GLOW_TINT[b + 1u64]), fx_chan(trackfx_meta.TAIL_GLOW_TINT[b + 2u64]))
+}
+
+/// smash_flamelight_starcollect.mnm colour at anim `frame` (keys
+/// RGBA+time, clamped): black@0 -> (0.15,0.85,1)@1..3 ->
+/// (0,0.15,0.25)@5 -> black@8. Packed RGB tint.
+pub fn starcollect_tint_at(frame: f32) -> u32 {
+    let chans: [f32; 4] = [0.0f32; 4]
+    let done = false
+    let i = 0u64
+    let total = trackfx_meta.STARCOLLECT_KEYS.len()
+    // Keys are stride-5 RGBA+time in the generated table.
+    let n = total / 5u64
+    if n == 0u64 { return 0u32 }
+    let (r0, g0, b0, t0) = starcollect_key(0u64)
+    chans[0] = r0; chans[1] = g0; chans[2] = b0
+    if frame <= t0 {
+        done = true
+    }
+    let (rl, gl, bl, tl) = starcollect_key(n - 1u64)
+    if !done && frame >= tl {
+        chans[0] = rl; chans[1] = gl; chans[2] = bl
+        done = true
+    }
+    while !done && i + 1u64 < n {
+        let (ca, cb, cc, ct) = starcollect_key(i)
+        let (na, nb, nc, nt) = starcollect_key(i + 1u64)
+        if frame >= ct && frame <= nt {
+            let f = if nt > ct { (frame - ct) / (nt - ct) } else { 0.0 }
+            chans[0] = fx_lerp(ca, na, f); chans[1] = fx_lerp(cb, nb, f); chans[2] = fx_lerp(cc, nc, f)
+            done = true
+        }
+        i += 1u64
+    }
+    let _ = chans[3]
+    gh.draw.rgb(fx_chan(chans[0]), fx_chan(chans[1]), fx_chan(chans[2]))
+}
+
+/// Starcollect flame brightness (max RGB of the colour envelope):
+/// 0@0 -> 1@1..3 -> 0.25@5 -> 0@8.
+pub fn starcollect_bright_at(frame: f32) -> f32 {
+    let c = starcollect_tint_at(frame)
+    let r = (c & 255u32).to_f32() / 255.0
+    let g = ((c >> 8u32) & 255u32).to_f32() / 255.0
+    let b = ((c >> 16u32) & 255u32).to_f32() / 255.0
+    let m = if r > g { r } else { g }
+    if b > m { b } else { m }
+}
+
+/// How far ahead of its resting place the track camera is while the track
+/// extends: extend_track_normal.tnm moves it back 127.218 units (cam Y
+/// 64@0 -> -63.218@1440) in the first 750 ms. Practice has no extend.
+pub fn extend_dolly_offset(song_ms: u32, practice: bool) -> f32 {
+    if practice { return 0.0 }
+    std.f32.max(extend_cam_y_at(extend_frame_at(song_ms)) + 63.218, 0.0)
+}
+
+/// Track-explode debris pose at anim `frame` (0..100, the
+/// track_explodeNN.tnm timeline sampled every 5 frames in
+/// trackfx_meta): translation xyz + quaternion xyzw, interpolated
+/// linearly (position) / slerp (rotation) between samples, clamped
+/// outside. `fam` indexes EXPLODE_MESH (20 explode + 5 splinter).
+@derive(Copy)
+pub struct ExplodePose {
+    pub tx: f32 = 0.0f32,
+    pub ty: f32 = 0.0f32,
+    pub tz: f32 = 0.0f32,
+    pub qx: f32 = 0.0f32,
+    pub qy: f32 = 0.0f32,
+    pub qz: f32 = 0.0f32,
+    pub qw: f32 = 1.0f32,
+}
+
+pub fn explode_pose_at(fam: u32, frame: f32) -> ExplodePose {
+    if fam >= trackfx_meta.EXPLODE_COUNT { return ExplodePose {} }
+    let samples = trackfx_meta.EXPLODE_SAMPLES
+    let pos = if frame < 0.0 { 0.0 } else { frame / 5.0 }
+    let i0 = pos.to_u32()
+    let i1 = if i0 + 1u32 >= samples { samples - 1u32 } else { i0 + 1u32 }
+    let t = if i0 >= samples - 1u32 { 0.0 } else { pos - i0.to_f32() }
+    let base0 = (fam * samples * 7u32 + i0 * 7u32).to_u64()
+    let base1 = (fam * samples * 7u32 + i1 * 7u32).to_u64()
+    let tx = fx_lerp(trackfx_meta.EXPLODE_POSE[base0], trackfx_meta.EXPLODE_POSE[base1], t)
+    let ty = fx_lerp(trackfx_meta.EXPLODE_POSE[base0 + 1u64], trackfx_meta.EXPLODE_POSE[base1 + 1u64], t)
+    let tz = fx_lerp(trackfx_meta.EXPLODE_POSE[base0 + 2u64], trackfx_meta.EXPLODE_POSE[base1 + 2u64], t)
+    // Quaternion slerp with sign alignment (authored loop seams
+    // flip sign between keys).
+    let qa: [f32; 4] = [trackfx_meta.EXPLODE_POSE[base0 + 3u64], trackfx_meta.EXPLODE_POSE[base0 + 4u64], trackfx_meta.EXPLODE_POSE[base0 + 5u64], trackfx_meta.EXPLODE_POSE[base0 + 6u64]]
+    let qb: [f32; 4] = [trackfx_meta.EXPLODE_POSE[base1 + 3u64], trackfx_meta.EXPLODE_POSE[base1 + 4u64], trackfx_meta.EXPLODE_POSE[base1 + 5u64], trackfx_meta.EXPLODE_POSE[base1 + 6u64]]
+    let dot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3]
+    let sign = if dot < 0.0 { -1.0 } else { 1.0 }
+    let d = if dot < 0.0 { -dot } else { dot }
+    let qx = fx_lerp(qa[0], qb[0] * sign, t)
+    let qy = fx_lerp(qa[1], qb[1] * sign, t)
+    let qz = fx_lerp(qa[2], qb[2] * sign, t)
+    let qw = fx_lerp(qa[3], qb[3] * sign, t)
+    let _ = d
+    let n2 = qx * qx + qy * qy + qz * qz + qw * qw
+    let inv = if n2 > 0.000001 { 1.0 / std.f32.sqrt(n2) } else { 1.0 }
+    ExplodePose {
+        tx: tx,
+        ty: ty,
+        tz: tz,
+        qx: qx * inv,
+        qy: qy * inv,
+        qz: qz * inv,
+        qw: qw * inv,
+    }
+}
+
+/// Whether arc dot `idx` of `count` (left=red .. right=green) is lit at
+/// `health` permille: dot centres sit at fractions (idx+0.5)/count.
+pub fn arc_dot_lit(health: i32, idx: u32, count: u32) -> bool {
+    if count == 0u32 { return false }
+    let h = if health < 0 { 0 } else if health > 1000 { 1000 } else { health }
+    let frac = (idx.to_f32() + 0.5) / count.to_f32()
+    frac <= (h.to_f32() / 1000.0)
+}
+
+/// message0.tnm (hud_sp.milo): frame, tilt (degrees, clockwise), x, z.
+const MESSAGE_KEYS: [f32; 48] = [
+    0.0, 0.0, 1.0, 50.0
+    3.0, 3.0, 1.0, 50.0
+    4.0, 0.0, 1.0, 50.0
+    5.0, 0.0, -2.5, 52.0
+    7.0, -2.0, -2.5, 52.0
+    8.9, -2.0, -2.5, 52.0
+    9.0, 2.0, -1.0, 47.0
+    12.0, 2.0, -2.5, 50.0
+    13.9, -2.0, -2.5, 50.0
+    20.0, 3.0, 1.0, 53.0
+    33.0, -2.0, -2.5, 50.0
+    39.0, -2.0, -2.5, 50.0
+]
+/// message0.filt plays 30 fps keys at 0.75; the text leaves at frame 40.
+const MESSAGE_FPS: f32 = 22.5
+pub const MESSAGE_MS: u32 = 1778u32
+
+/// Tilt, x and height (640x480 units from the centre) of a HUD message
+/// `ms` after it went up.
+pub fn message_pose(ms: u32) -> (f32, f32, f32) {
+    let frame = ms.to_f32() * MESSAGE_FPS / 1000.0
+    let k = 0u64
+    while k < 10u64 && MESSAGE_KEYS[(k + 1u64) * 4u64] <= frame { k += 1u64 }
+    let a = k * 4u64
+    let t = std.f32.clamp((frame - MESSAGE_KEYS[a]) / (MESSAGE_KEYS[a + 4u64] - MESSAGE_KEYS[a]), 0.0, 1.0)
+    let out: [f32; 3] = [0.0f32; 3]
+    for i in 0..3u64 { out[i] = MESSAGE_KEYS[a + 1u64 + i] + (MESSAGE_KEYS[a + 5u64 + i] - MESSAGE_KEYS[a + 1u64 + i]) * t }
+    (out[0], out[1], out[2])
+}
+
+/// rock_meter_warning.mnm: the face runs from red to white over 15 of the
+/// 480 frames in a beat, looping while the crowd is about to give up.
+pub fn rock_warning_tint(beat: f32) -> u32 {
+    let frame = beat * 480.0
+    let t = (frame - std.f32.floor(frame / 15.0) * 15.0) / 15.0
+    let gb = (51.0 + 204.0 * t).to_u32()
+    gh.draw.rgb((204.0 + 51.0 * t).to_u32(), gb, gb)
+}
+
+test "hud_art star power message and warning flash follow the disc keys" {
+    let (tilt, x, z) = message_pose(0u32)
+    assert tilt == 0.0 && x == 1.0 && z == 50.0
+    let (_t, _x, late) = message_pose(MESSAGE_MS)
+    assert late == 50.0
+    assert rock_warning_tint(0.0) == gh.draw.rgb(204u32, 51u32, 51u32)
+    assert rock_warning_tint(1.0) == rock_warning_tint(0.0)
+}
+
+/// Lit streak pips (of 9) for the streak shell pip ring: none at zero
+/// combo; otherwise grows with the base multiplier tier (x1=1, x2=3,
+/// x3=5, x4=7), capped at 9.
+pub fn streak_pips_lit(combo: u32, base_mult: u32) -> u32 {
+    if combo == 0u32 { return 0u32 }
+    let m = if base_mult < 1u32 { 1u32 } else { base_mult }
+    let n = 1u32 + (m - 1u32) * 2u32
+    if n > 9u32 { 9u32 } else { n }
+}
+
+test "hud_art slide offset digit slots and lightning frames" {
+    assert hud_slide_offset(0u32) == 70i32
+    // Decoded timing (game.dtb): meters stay hidden at frame 0 until
+    // slide_meter_in at 1.8s, then the 0..480 keys play over 0.5s.
+    assert HUD_SLIDE_START_MS == 1800u32
+    assert hud_slide_offset(1799u32) == 70i32
+    assert hud_slide_offset(1800u32) == 70i32
+    // Decoded overshoot shape (hud1 score keys): frame 220 (~229ms into
+    // the slide) is nearly home (factor 0.049 -> 3px), frame 260
+    // (~271ms) kicks back out (factor 0.225 -> 15px), rest at 2300ms.
+    assert hud_slide_offset(2029u32) == 3i32
+    assert hud_slide_offset(2071u32) == 15i32
+    assert hud_slide_offset(2050u32) == 9i32
+    assert hud_slide_offset(2300u32) == 0i32
+    assert hud_slide_offset(60000u32) == 0i32
+    // Meter keys overshoot past rest at 220 (factor -0.024 -> -1px).
+    assert hud_meter_slide_offset(0u32) == 70i32
+    assert hud_meter_slide_offset(2029u32) == -1i32
+    assert hud_meter_slide_offset(2071u32) == 8i32
+    assert hud_meter_slide_offset(2300u32) == 0i32
+    // Intro-skip (practice/tutorial): meters shown immediately.
+    assert hud_slide_offset_mode(0u32, true) == 0i32
+    assert hud_meter_slide_offset_mode(0u32, true) == 0i32
+    assert hud_slide_offset_mode(0u32, false) == 70i32
+    assert hud_slide_t(0u32) == 0.0
+    assert hud_slide_t(1799u32) == 0.0
+    assert hud_slide_t(2050u32) > 0.49 && hud_slide_t(2050u32) < 0.51
+    assert hud_slide_t(2300u32) == 1.0
+    assert hud_slide_frame(2050u32) > 239.0 && hud_slide_frame(2050u32) < 241.0
+    assert METER_END_FRAME == 480u32
+    // Right-to-left digit fill with blank leading cells.
+    assert digit_at(0u32, 0u32, 6u32) == 0i32
+    assert digit_at(0u32, 1u32, 6u32) == -1i32
+    assert digit_at(53u32, 0u32, 6u32) == 3i32
+    assert digit_at(53u32, 1u32, 6u32) == 5i32
+    assert digit_at(53u32, 2u32, 6u32) == -1i32
+    assert digit_at(100u32, 2u32, 6u32) == 1i32
+    assert digit_at(100u32, 1u32, 6u32) == 0i32
+    assert digit_at(123456u32, 5u32, 6u32) == 1i32
+    assert digit_at(123456u32, 6u32, 6u32) == -1i32
+    assert digit_at(7u32, 0u32, 0u32) == -1i32
+    assert digit_tex_id(-3i32) == "hud_score_0"
+    assert digit_tex_id(9i32) == "hud_score_9"
+    assert digit_tex_id(42i32) == "hud_score_9"
+    assert lightning_frame(0u32, false) == 0u32
+    assert lightning_frame(119u32, false) == 0u32
+    assert lightning_frame(120u32, false) == 1u32
+    assert lightning_frame(480u32, false) == 0u32
+    assert lightning_frame(60u32, true) == 1u32
+    assert lightning_frame(240u32, true) == 0u32
+    assert lightning_tex_id(0u32, false) == "hud_lightning_01_01"
+    assert lightning_tex_id(3u32, true) == "hud_lightning_02_04"
+    assert lightning_tex_id(9u32, false) == "hud_lightning_01_04"
+}
+
+test "hud_art needle arc and streak pips" {
+    // Decoded rock_needle.tnm keys: -38deg@0, -14.5deg@33 (330 permille),
+    // +16.2deg@66 (660), +36deg@100 (1000).
+    assert needle_angle_deg(0i32) > -38.01 && needle_angle_deg(0i32) < -37.99
+    assert needle_angle_deg(330i32) > -14.51 && needle_angle_deg(330i32) < -14.49
+    assert needle_angle_deg(660i32) > 16.19 && needle_angle_deg(660i32) < 16.21
+    assert needle_angle_deg(1000i32) > 35.99 && needle_angle_deg(1000i32) < 36.01
+    assert needle_angle_deg(500i32) > 0.0 && needle_angle_deg(500i32) < 2.0
+    assert needle_angle_rad(0i32) < -0.66 && needle_angle_rad(0i32) > -0.67
+    assert needle_angle_rad(1000i32) > 0.62 && needle_angle_rad(1000i32) < 0.64
+    assert needle_angle_rad(-500i32) == needle_angle_rad(0i32)
+    assert needle_angle_rad(5000i32) == needle_angle_rad(1000i32)
+    // Traffic-light zones step at frames 33/66 (330/660 permille).
+    assert crowd_frame(0i32) == 0u32 && crowd_frame(500i32) == 50u32 && crowd_frame(1000i32) == 100u32
+    assert light_zone(329i32) == 0u32 && light_zone(330i32) == 1u32
+    assert light_zone(659i32) == 1u32 && light_zone(660i32) == 2u32
+    assert light_zone_frame(0i32) == 0u32 && light_zone_frame(500i32) == 33u32 && light_zone_frame(1000i32) == 66u32
+    assert rock_light_color(0i32, 0u32) == gh.draw.rgb(230u32, 0u32, 0u32)
+    assert rock_light_color(0i32, 2u32) == gh.draw.rgb(0u32, 166u32, 0u32)
+    assert rock_light_color(500i32, 1u32) == gh.draw.rgb(166u32, 166u32, 0u32)
+    assert rock_light_color(500i32, 0u32) == gh.draw.rgb(166u32, 0u32, 0u32)
+    assert rock_light_color(1000i32, 2u32) == gh.draw.rgb(0u32, 230u32, 0u32)
+    assert rock_light_color(1000i32, 1u32) == gh.draw.rgb(89u32, 89u32, 0u32)
+    // Message pop: 0.001@0ms -> 2@200ms -> 1.5@267ms, clamped after.
+    assert message_pop_scale(0u32) > 0.0 && message_pop_scale(0u32) < 0.002
+    assert message_pop_scale(200u32) > 1.99 && message_pop_scale(200u32) < 2.01
+    assert message_pop_scale(1000u32) == 1.5
+    // Star spin: 0..360deg over the 100-frame (3.333s) loop at 30fps.
+    assert star_spin_angle_deg(0u32) == 0.0
+    assert star_spin_angle_deg(834u32) > 89.0 && star_spin_angle_deg(834u32) < 91.0
+    assert star_spin_angle_deg(3333u32) > 355.0 && star_spin_angle_deg(3333u32) < 357.0
+    assert star_spin_angle_deg(3334u32) == 0.0
+    // Smasher pop: rest 0.0014, peak 0.71 (0.35 hit) at frame 1 (~33ms),
+    // settled by frame 5 (~167ms).
+    assert smasher_pop_z(0u32, false) > 0.001 && smasher_pop_z(0u32, false) < 0.002
+    assert smasher_pop_z(33u32, false) > 0.70 && smasher_pop_z(33u32, false) < 0.72
+    assert smasher_pop_z(33u32, true) > 0.34 && smasher_pop_z(33u32, true) < 0.36
+    assert smasher_pop_z(1000u32, false) > 0.001 && smasher_pop_z(1000u32, false) < 0.002
+    assert !arc_dot_lit(0i32, 0u32, 13u32)
+    assert arc_dot_lit(1000i32, 12u32, 13u32)
+    assert arc_dot_lit(500i32, 0u32, 13u32)
+    assert !arc_dot_lit(500i32, 12u32, 13u32)
+    assert arc_dot_lit(150i32, 1u32, 13u32)
+    assert !arc_dot_lit(150i32, 2u32, 13u32)
+    assert streak_pips_lit(0u32, 4u32) == 0u32
+    assert streak_pips_lit(5u32, 1u32) == 1u32
+    assert streak_pips_lit(15u32, 2u32) == 3u32
+    assert streak_pips_lit(25u32, 3u32) == 5u32
+    assert streak_pips_lit(50u32, 4u32) == 7u32
+    assert streak_pips_lit(50u32, 9u32) == 9u32
+}
+
+test "hud_art streak tiers rock tint and track texture ids" {
+    assert streak_glow_tier(0u32) == 0u32
+    assert streak_glow_tier(1u32) == 1u32
+    assert streak_glow_tier(4u32) == 4u32
+    assert streak_glow_tier(8u32) == 4u32
+    assert streak_glow_tex_id(0u32) == "hud_score_streak_glow"
+    assert streak_glow_tex_id(1u32) == "hud_score_streak_glow_1"
+    assert streak_glow_tex_id(4u32) == "hud_score_streak_glow_4"
+    assert streak_glow_tex_id(7u32) == "hud_score_streak_glow"
+    assert rock_tint(0i32) == gh.ui_hud_extras.rock_zone_color(gh.ui_hud_extras.ROCK_ZONE_RED)
+    assert rock_tint(500i32) == gh.ui_hud_extras.rock_zone_color(gh.ui_hud_extras.ROCK_ZONE_YELLOW)
+    assert rock_tint(1000i32) == gh.ui_hud_extras.rock_zone_color(gh.ui_hud_extras.ROCK_ZONE_GREEN)
+    assert gem_tex_id(0u32) == "track_gem_green"
+    assert gem_tex_id(4u32) == "track_gem_orange"
+    assert gem_tex_id(9u32) == "track_gem_orange"
+    let (gx, gy, gw, gh2) = gem_disc_src()
+    assert gx == 15i32 && gy == 14i32 && gw == 35i32 && gh2 == 35i32
+    assert spade_tex_id(2u32) == "track_spade_yellow"
+    assert now_add_tex_id(3u32) == "track_now_blue_add"
+    assert star_tex_id(1u32) == "track_star_red"
+    // Every id handed out resolves in the milo_art metadata.
+    assert idx(gem_tex_id(0u32)) >= 0i32
+    assert idx(gem_tex_id(4u32)) >= 0i32
+    assert idx(spade_tex_id(4u32)) >= 0i32
+    assert idx(now_add_tex_id(0u32)) >= 0i32
+    assert idx(star_tex_id(3u32)) >= 0i32
+    assert idx(lightning_tex_id(2u32, true)) >= 0i32
+    assert idx(streak_glow_tex_id(3u32)) >= 0i32
+    assert idx(digit_tex_id(7i32)) >= 0i32
+    assert idx("track_gem_glow") >= 0i32
+    assert idx("track_now_ring") >= 0i32
+    assert idx("hud_rock_meter_2d_rock") >= 0i32
+    assert idx("hud_score_num_frame") >= 0i32
+    assert idx("hud_cleartube") >= 0i32
+    assert idx("hud_amp_inside_bar") >= 0i32
+}
+
+test "hud_art decoded star meter and track lightning cadence" {
+    // Star-meter quad (lightning_top_01_0.mnm, filt end 18 @30fps):
+    // final 0..5, 01_01@6, 01_02@9, 02_03@12, 02_04@15, final@18.
+    assert star_meter_lightning_tex_id(0u32) == "hud_lightning_final"
+    assert star_meter_lightning_tex_id(166u32) == "hud_lightning_final"
+    assert star_meter_lightning_tex_id(200u32) == "hud_lightning_01_01"
+    assert star_meter_lightning_tex_id(300u32) == "hud_lightning_01_02"
+    assert star_meter_lightning_tex_id(400u32) == "hud_lightning_02_03"
+    assert star_meter_lightning_tex_id(500u32) == "hud_lightning_02_04"
+    assert star_meter_lightning_tex_id(600u32) == "hud_lightning_final"
+    assert idx(star_meter_lightning_tex_id(200u32)) >= 0i32
+    assert idx(star_meter_lightning_tex_id(500u32)) >= 0i32
+    // amp_tube_glow alpha 1@0 -> 0.5@15 loop.
+    assert amp_tube_glow_env(0u32) == 1.0
+    assert amp_tube_glow_env(250u32) > 0.76 && amp_tube_glow_env(250u32) < 0.78
+    assert amp_tube_glow_env(500u32) == 1.0
+    // Track lightningB swaps every 3 frames, filt end 24; quad2 +12f.
+    assert track_lightning_tex_id(0u32, false) == "track_lightningb_01"
+    assert track_lightning_tex_id(100u32, false) == "track_lightningb_02"
+    assert track_lightning_tex_id(700u32, false) == "track_lightningb_08"
+    assert track_lightning_tex_id(800u32, false) == "track_lightningb_01"
+    assert track_lightning_tex_id(0u32, true) == "track_lightningb_05"
+    assert track_lightning_tex_id(400u32, true) == "track_lightningb_01"
+    assert idx(track_lightning_tex_id(100u32, true)) >= 0i32
+    assert sp_biglightning_tex_id(0u32) == "track_sp_biglightning01"
+    assert sp_biglightning_tex_id(100u32) == "track_sp_biglightning02"
+    assert sp_biglightning_tex_id(200u32) == "track_sp_biglightning03"
+    assert sp_biglightning_tex_id(300u32) == "track_sp_biglightning01"
+    assert idx(sp_biglightning_tex_id(0u32)) >= 0i32
+}
+
+test "hud_art decoded flame combo spark and surface envelopes" {
+    // Flamelight scale/spin/colour/bright keys (frames).
+    assert flamelight_scale_at(0.0) == 0.3
+    assert flamelight_scale_at(1.0) == 1.0
+    assert flamelight_scale_at(4.0) > 1.19 && flamelight_scale_at(4.0) < 1.21
+    assert flamelight_scale_at(8.0) > 0.30 && flamelight_scale_at(8.0) < 0.31
+    assert flamelight_scale_at(20.0) > 0.30 && flamelight_scale_at(20.0) < 0.31
+    assert flamelight_spin_deg_at(0.0) == 0.0
+    assert flamelight_spin_deg_at(4.0) == 180.0
+    assert flamelight_spin_deg_at(8.0) == 360.0
+    assert flamelight_spin_deg_at(20.0) == 360.0
+    assert flamelight_color_at(0.0) == gh.draw.rgb(0u32, 0u32, 0u32)
+    assert flamelight_color_at(1.0) == gh.draw.rgb(255u32, 255u32, 26u32)
+    assert flamelight_color_at(3.0) == gh.draw.rgb(255u32, 128u32, 26u32)
+    assert flamelight_color_at(5.0) == gh.draw.rgb(255u32, 51u32, 26u32)
+    assert flamelight_color_at(8.0) == gh.draw.rgb(0u32, 0u32, 0u32)
+    assert flamelight_bright_at(0.0) == 0.0
+    assert flamelight_bright_at(1.0) == 1.0
+    assert flamelight_bright_at(5.0) == 1.0
+    assert flamelight_bright_at(6.5) > 0.49 && flamelight_bright_at(6.5) < 0.51
+    assert flamelight_bright_at(8.0) == 0.0
+    // Combo lightning alpha keys per variant.
+    assert combo_lightning_alpha_at(0u32, 0.0) == 1.0
+    assert combo_lightning_alpha_at(0u32, 1.0) == 1.0
+    assert combo_lightning_alpha_at(0u32, 1.5) == 0.5
+    assert combo_lightning_alpha_at(0u32, 2.0) == 0.0
+    assert combo_lightning_alpha_at(1u32, 1.0) == 0.0
+    assert combo_lightning_alpha_at(1u32, 2.0) == 1.0
+    assert combo_lightning_alpha_at(1u32, 3.0) == 0.0
+    assert combo_lightning_alpha_at(1u32, 4.0) == 1.0
+    assert combo_lightning_alpha_at(1u32, 5.5) == 0.0
+    assert combo_lightning_alpha_at(2u32, 2.5) == 0.5
+    assert combo_lightning_alpha_at(2u32, 3.0) == 1.0
+    assert combo_lightning_alpha_at(2u32, 4.0) == 0.0
+    // Gem bonus spark alpha (spark1 loop20 / spark2 loop15 @30fps).
+    assert gem_bonus_spark_alpha_at(0u32, 0u32) == 0.0
+    assert gem_bonus_spark_alpha_at(100u32, 0u32) > 0.99
+    assert gem_bonus_spark_alpha_at(440u32, 0u32) == 0.0
+    assert gem_bonus_spark_alpha_at(100u32, 1u32) > 0.99
+    assert gem_bonus_spark_alpha_at(367u32, 1u32) == 0.0
+    // Gem sparkle scale keys.
+    assert gem_sparkle_scale_at(0.0) > 0.09 && gem_sparkle_scale_at(0.0) < 0.10
+    assert gem_sparkle_scale_at(5.0) > 1.41 && gem_sparkle_scale_at(5.0) < 1.42
+    assert gem_sparkle_scale_at(30.0) == 2.0
+    assert gem_sparkle_scale_at(60.0) > 0.09 && gem_sparkle_scale_at(60.0) < 0.10
+    // Burn castlight flicker (loop 10).
+    assert burn_castlight_scale_at(0.0) == 0.8
+    assert burn_castlight_scale_at(1.0) == 1.0
+    assert burn_castlight_scale_at(4.0) == 0.6
+    assert burn_castlight_scale_at(7.0) > 1.19 && burn_castlight_scale_at(7.0) < 1.21
+    assert burn_castlight_scale_at(10.0) == 0.8
+    assert burn_castlight_scale_at(11.0) == 1.0
+    // Surface flash dim by multiplier tier (keys @5/@15).
+    assert surface_flash_tint_at(2u32, 0.0) == 1.0
+    assert surface_flash_tint_at(2u32, 5.0) == 0.66
+    assert surface_flash_tint_at(3u32, 5.0) == 0.33
+    assert surface_flash_tint_at(4u32, 5.0) == 0.0
+    assert surface_flash_tint_at(4u32, 15.0) == 1.0
+    assert surface_flash_tint_at(1u32, 5.0) == 1.0
+}
+
+test "hud_art decoded extend timeline and particle motion" {
+    // TRACK_END_FRAME 1920 over 1s; cam Y rest at frame 1440 (750ms).
+    assert TRACK_END_FRAME == 1920u32
+    assert extend_frame_at(0u32) == 0.0
+    assert extend_frame_at(500u32) == 960.0
+    assert extend_frame_at(1000u32) == 1920.0
+    assert extend_frame_at(5000u32) == 1920.0
+    assert extend_cam_y_at(0.0) == 64.0
+    assert extend_cam_y_at(720.0) > 0.3 && extend_cam_y_at(720.0) < 0.5
+    assert extend_cam_y_at(1440.0) == -63.218
+    assert extend_cam_y_at(2000.0) == -63.218
+    assert extend_reveal_t(0u32) == 0.0
+    assert extend_reveal_t(375u32) > 0.49 && extend_reveal_t(375u32) < 0.51
+    assert extend_reveal_t(750u32) == 1.0
+    assert extend_reveal_t(60000u32) == 1.0
+    // do_extend_sequence pops lanes 0..4 at 1.3..1.7s.
+    assert extend_pop_start_ms(0u32) == 1300u32
+    assert extend_pop_start_ms(2u32) == 1500u32
+    assert extend_pop_start_ms(4u32) == 1700u32
+    assert !extend_pop_active(1299u32, 0u32)
+    assert extend_pop_active(1300u32, 0u32)
+    assert extend_pop_active(1400u32, 0u32)
+    assert !extend_pop_active(1500u32, 0u32)
+    assert extend_pop_elapsed(1350u32, 0u32) == 50u32
+    assert extend_pop_elapsed(1000u32, 0u32) == 0u32
+    // SP deploy kick: range 2000..2025 over 800ms, zero outside.
+    let (kx0, ky0) = sp_deploy_kick_offset(0u32)
+    assert kx0 == 0i32 && ky0 == 0i32
+    let (kx1, ky1) = sp_deploy_kick_offset(800u32)
+    assert kx1 == 0i32 && ky1 == 0i32
+    let (kx2, ky2) = sp_deploy_kick_offset(64u32)
+    assert kx2 >= 7i32 && kx2 <= 9i32 && ky2 >= 7i32 && ky2 <= 9i32
+    // Burst particles: deterministic, fade to 0 at life end.
+    let (dx0, dy0, a0) = burst_particle_motion(3u32, 0u32, 380u32)
+    assert dx0 == 0i32 && dy0 == 0i32 && a0 == 255u32
+    let (dx9, dy9, a9) = burst_particle_motion(3u32, 380u32, 380u32)
+    assert dx9 == 0i32 && dy9 == 0i32 && a9 == 0u32
+    let (dxm, dym, am) = burst_particle_motion(3u32, 190u32, 380u32)
+    assert am == 127u32 || am == 128u32
+    assert dym < 0i32
+    // Same seed => same motion (pure function, no pool state).
+    let (dxa, dya, aa) = burst_particle_motion(7u32, 100u32, 400u32)
+    let (dxb, dyb, ab) = burst_particle_motion(7u32, 100u32, 400u32)
+    assert dxa == dxb && dya == dyb && aa == ab
+    // Whammy cycle ages phase by slot.
+    let (age0, wa0) = whammy_particle_age(0u32, 0u32, 700u32)
+    assert age0 == 0u32 && wa0 == 255u32
+    let (age1, wa1) = whammy_particle_age(0u32, 1u32, 700u32)
+    assert age1 == 233u32 && wa1 < 255u32
+    assert idx("track_explode_smoke") >= 0i32
+    assert idx("track_sawdust01") >= 0i32
+    assert idx("track_sawdust02") >= 0i32
+    assert idx("track_flame_part") >= 0i32
+    assert idx("track_flame_part2") >= 0i32
+    assert idx("track_fuse_big") >= 0i32
+    assert idx("track_spark2") >= 0i32
+    assert idx("track_whammyparticle") >= 0i32
+    assert idx("track_starfire_part") >= 0i32
+    assert idx("track_tail_miss") >= 0i32
+}
+
+test "hud_art decoded particle systems and panim envelopes" {
+    // Generated meta: 20 systems, every texture id resolves.
+    assert trackfx_meta.SYSTEM_COUNT == 20u32
+    assert trackfx_meta.NAMES[trackfx_meta.SYS_SMASH_NORMAL_0.to_u64()] == "smash_normal_0.part"
+    assert trackfx_meta.TEX_IDS[trackfx_meta.SYS_SMASH_NORMAL_0.to_u64()] == "track_flame_part"
+    assert trackfx_meta.TEX_IDS[trackfx_meta.SYS_TRACK_EXPLODE_3.to_u64()] == "track_explode_smoke"
+    assert trackfx_meta.TEX_IDS[trackfx_meta.SYS_BURN_TAIL_BASE.to_u64()] == "track_fuse"
+    let si = 0u32
+    while si < trackfx_meta.SYSTEM_COUNT {
+        assert idx(trackfx_meta.TEX_IDS[si.to_u64()]) >= 0i32
+        si += 1u32
+    }
+    // A normal hit: 3.5 flames over frames 1 to 3, 5 frames long; the
+    // systems beside it borrow its keys.
+    let flame = trackfx_meta.SYS_SMASH_NORMAL_0
+    assert sys_rate(flame, 0.0) == 0.0 && sys_rate(flame, 2.0) == 3.5 && sys_rate(flame, 3.0) == 0.0
+    assert sys_rate(trackfx_meta.SYS_SMASH_NORMAL_1, 2.0) == 3.5 && sys_rate(trackfx_meta.SYS_SMASH_STAR_1, 2.0) == 3.5
+    let (la, lb) = sys_life(flame, 2.0)
+    assert la == 5.0 && lb == 5.0
+    let p0 = track_particle(flame, 7u32, 1.0, 2.0)
+    let p0b = track_particle(flame, 7u32, 1.0, 2.0)
+    assert p0.alive && p0.dx == p0b.dx && p0.dy == p0b.dy && p0.tint == p0b.tint && p0.alpha == p0b.alpha
+    assert !track_particle(flame, 7u32, 5.0, 2.0).alive
+    assert !track_particle(9999u32, 7u32, 0.0, 0.0).alive
+    let (low, a_low) = sys_colour(flame, 0.0, 0.0, 0.0)
+    assert low == gh.draw.rgb(255u32, 245u32, 166u32) && a_low == 128u32
+    let (_, a_end) = sys_colour(flame, 1.0, 0.0, 0.0)
+    assert a_end == 0u32
+    // The burn of a held sustain: orange at frame 0, cyan at 10.
+    let (orange, _) = sys_colour(trackfx_meta.SYS_BURN_TAIL_BIG, 0.0, 0.5, 0.0)
+    let (cyan, _) = sys_colour(trackfx_meta.SYS_BURN_TAIL_BIG, 0.0, 0.5, 10.0)
+    assert orange & 255u32 == 255u32 && (orange >> 16u32) & 255u32 < 64u32
+    assert cyan & 255u32 < 128u32 && (cyan >> 16u32) & 255u32 == 255u32
+    // Side rails: none=white; warning at cycle midpoint ~half red;
+    // star at frame 0 = (0.3,0.8,1.0).
+    assert side_rail_tint_at(500i32, false, 0u32) == gh.draw.rgb(255u32, 255u32, 255u32)
+    let warn_mid = side_rail_tint_at(100i32, false, 250u32)
+    assert (warn_mid & 255u32) == 255u32
+    assert ((warn_mid >> 8u32) & 255u32) > 150u32 && ((warn_mid >> 8u32) & 255u32) < 165u32
+    assert side_rail_tint_at(500i32, true, 0u32) == gh.draw.rgb(77u32, 204u32, 255u32)
+    // Per-lane tail mat tints (tail_green (0.1,0.65,0.1),
+    // tail_glow_blue (0.235,0.31,0.761)).
+    assert tail_core_tint(0u32) == gh.draw.rgb(26u32, 166u32, 26u32)
+    assert tail_glow_tint(3u32) == gh.draw.rgb(60u32, 79u32, 194u32)
+    assert tail_core_tint(9u32) == tail_core_tint(4u32)
+    // Starcollect envelope keys.
+    assert starcollect_tint_at(0.0) == gh.draw.rgb(0u32, 0u32, 0u32)
+    assert starcollect_tint_at(2.0) == gh.draw.rgb(38u32, 217u32, 255u32)
+    assert starcollect_bright_at(2.0) > 0.99 && starcollect_bright_at(2.0) <= 1.01
+    assert starcollect_bright_at(8.0) == 0.0
+    // Extend dolly: full capped offset at song start, rest by 750ms,
+    // zero in practice.
+    assert extend_dolly_offset(0u32, false) > 127.2 && extend_dolly_offset(0u32, false) < 127.3
+    assert extend_dolly_offset(375u32, false) > 63.0 && extend_dolly_offset(375u32, false) < 64.0
+    assert extend_dolly_offset(750u32, false) == 0.0
+    assert extend_dolly_offset(60000u32, false) == 0.0
+    assert extend_dolly_offset(0u32, true) == 0.0
+    // Explode debris poses: family 0 frame 0 is the authored first
+    // key (0, 0.012, 0) with identity-flipped quat; frame 100 clamps
+    // to the last sample; out-of-range family is identity.
+    assert trackfx_meta.EXPLODE_COUNT == 25u32
+    assert trackfx_meta.EXPLODE_MESH[0u64] == "track_explode01.mesh"
+    let ep0 = explode_pose_at(0u32, 0.0)
+    assert ep0.tx > -0.01 && ep0.tx < 0.01 && ep0.ty > 0.0 && ep0.ty < 0.03 && ep0.tz > -0.01 && ep0.tz < 0.01
+    assert ep0.qw > -1.01 && ep0.qw < -0.99
+    let ep100 = explode_pose_at(0u32, 100.0)
+    assert ep100.tx < -60.0 && ep100.tz < -200.0
+    let ep_mid = explode_pose_at(0u32, 50.0)
+    assert ep_mid.tx < ep0.tx && ep_mid.tz < 0.0
+    let ep_bad = explode_pose_at(9999u32, 50.0)
+    assert ep_bad.tx == 0.0 && ep_bad.qw == 1.0
+}

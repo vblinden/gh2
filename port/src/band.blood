@@ -1,0 +1,187 @@
+namespace gh.band
+
+// The people and guitars that change per song. band.bin
+// (tools/build_band.py) holds all of them; Game has room for one singer or
+// keyboardist, one guitar and one lip-sync track. Hosts hand the file to
+// gh_load_band before each tick, which copies in what is missing.
+
+const HEADER_BYTES: u64 = 20u64
+const FRONT_FIRST: u64 = 0u64
+const GUITAR_FIRST: u64 = 3u64
+const LIPS_FIRST: u64 = GUITAR_FIRST + band_meta.GUITAR_COUNT
+
+fn rd_u32(d: [u8], o: u64) -> u32 {
+    d[o].to_u32() | (d[o + 1u64].to_u32() << 8u32) | (d[o + 2u64].to_u32() << 16u32) | (d[o + 3u64].to_u32() << 24u32)
+}
+
+fn valid(band: [u8]) -> bool {
+    if band.len() < HEADER_BYTES + (LIPS_FIRST + band_meta.LIPS_COUNT) * 8u64 { return false }
+    if band[0u64] != 'G' || band[1u64] != 'H' || band[2u64] != 'B' || band[3u64] != 'D' { return false }
+    rd_u32(band, 4u64) == band_meta.VERSION
+}
+
+/// Copy entry `i` of the file's directory; its length, 0 when it is empty
+/// or does not fit.
+fn copy_entry(mut dst: [u8], band: [u8], i: u64) -> u32 {
+    let at = rd_u32(band, HEADER_BYTES + i * 8u64).to_u64()
+    let n = rd_u32(band, HEADER_BYTES + i * 8u64 + 4u64)
+    if n.to_u64() > dst.len() || at + n.to_u64() > band.len() { return 0u32 }
+    for k in 0..n.to_u64() { dst[k] = band[at + k] }
+    n
+}
+
+/// Make `song`'s band, guitar entry `guitar` and player 2's `guitar2` the
+/// loaded ones.
+pub fn load(mut g: gh.Game, band: [u8], song: u32, guitar: u32, guitar2: u32) {
+    if !valid(band) { return }
+    if g.band_song != song + 1u32 {
+        g.band_song = song + 1u32
+        let known = song.to_u64() < songs.COUNT
+        let front = if known { band_meta.SONG_FRONT[song.to_u64()] + 0u8 } else { 255u8 }
+        if front == 255u8 {
+            g.front_id = 0u8
+        } else if g.front_id != front + 1u8 {
+            let n = copy_entry(mut g.front_art, band, FRONT_FIRST + front.to_u64())
+            g.front_id = if n > 0u32 { front + 1u8 } else { 0u8 }
+        }
+        g.lips_len = if known { copy_entry(mut g.lips, band, LIPS_FIRST + song.to_u64()) } else { 0u32 }
+    }
+    if g.guitar_id.to_u32() != guitar + 1u32 && guitar.to_u64() < band_meta.GUITAR_COUNT {
+        let n = copy_entry(mut g.guitar_art, band, GUITAR_FIRST + guitar.to_u64())
+        g.guitar_id = if n > 0u32 { (guitar + 1u32).to_u8() } else { 0u8 }
+    }
+    if g.guitar2_id.to_u32() != guitar2 + 1u32 && guitar2.to_u64() < band_meta.GUITAR_COUNT {
+        let n = copy_entry(mut g.guitar2_art, band, GUITAR_FIRST + guitar2.to_u64())
+        g.guitar2_id = if n > 0u32 { (guitar2 + 1u32).to_u8() } else { 0u8 }
+    }
+}
+
+/// Guitar entry for a career's equipped guitar and finish (255 = stock). A
+/// finish shows when it belongs to the equipped guitar; with the stock
+/// guitar, any finish of a guitar owned from the start does.
+pub fn career_guitar(guitar: u8, skin: u8) -> u32 {
+    let ty = if guitar == 255u8 { 0u32 } else { guitar.to_u32() + 3u32 }
+    if skin.to_u64() < band_meta.SKIN_TYPE.len() {
+        let st = band_meta.SKIN_TYPE[skin.to_u64()].to_u32()
+        if st == ty || (guitar == 255u8 && st < 3u32) { return band_meta.SKIN_GUITAR[skin.to_u64()].to_u32() }
+    }
+    if ty.to_u64() < band_meta.TYPE_GUITAR.len() { band_meta.TYPE_GUITAR[ty.to_u64()].to_u32() } else { 0u32 }
+}
+
+/// Guitar entry the guitarist should hold now: the career's in a career
+/// song and in the menus, player 1's pick in multiplayer, else the song's.
+pub fn wanted_guitar(g: gh.Game) -> u32 {
+    let in_song = g.phase >= 2u8 && g.phase <= 5u8
+    if in_song && g.multi_active != 0u8 {
+        return multi_guitar(g.multi_p1_guitar.to_u64(), false)
+    }
+    if in_song && g.mode != gh.orig.MODE_CAREER {
+        return if g.cur_song.to_u64() < songs.COUNT { band_meta.SONG_GUITAR[g.cur_song.to_u64()].to_u32() } else { 0u32 }
+    }
+    career_guitar(g.career.selected_guitar, g.career.selected_skin)
+}
+
+/// Guitar entry for row `pick` of the two-player guitar select (the
+/// guitars, then in co-op the basses). A player on the bass part always
+/// holds a bass: the first one if a guitar was picked.
+pub fn multi_guitar(pick: u64, bass_part: bool) -> u32 {
+    let guitars = band_meta.MULTI_GUITAR.len()
+    if pick >= guitars && pick - guitars < band_meta.BASS_GUITAR.len() { return band_meta.BASS_GUITAR[pick - guitars].to_u32() }
+    if bass_part { return band_meta.BASS_GUITAR[0u64].to_u32() }
+    if pick < guitars { band_meta.MULTI_GUITAR[pick].to_u32() } else { 0u32 }
+}
+
+/// Guitar or bass entry player 2 should hold in a two-player song.
+pub fn wanted_guitar2(g: gh.Game) -> u32 {
+    if g.multi_active == 0u8 { return wanted_guitar(g) }
+    let bass = g.mode == gh.orig.MODE_MULTI_COOP && g.cur_song.to_u64() < multi_meta.COOP_P2_PART.len() && multi_meta.COOP_P2_PART[g.cur_song.to_u64()] == multi_meta.PART_BASS
+    multi_guitar(g.multi_p2_guitar.to_u64(), bass)
+}
+
+fn stem_index(name: str) -> u32 {
+    let i = 0u64
+    while i < gh.career_state.OUTFIT_STEMS.len() {
+        if gh.career_state.OUTFIT_STEMS[i] == name { return i.to_u32() }
+        i += 1u64
+    }
+    gh.career_state.DEFAULT_STEM_IDX
+}
+
+/// Outfit stem (the guitarist rig's variant) `player` (0 or 1) wears: the
+/// pick in a two-player or career song, else the song's quickplay outfit
+/// (songs.dtb quickplay character_outfit).
+pub fn wanted_outfit(g: gh.Game, player: u32) -> u32 {
+    if g.multi_active != 0u8 {
+        let c = if player == 1u32 { g.multi_p2_char } else { g.multi_p1_char }
+        let o = if player == 1u32 { g.multi_p2_outfit } else { g.multi_p1_outfit }
+        return stem_index(gh.ui_practice.multi_outfit_stem(c.to_u32(), o.to_u32()))
+    }
+    if g.mode == gh.orig.MODE_CAREER { return g.career.outfit_stem_idx.to_u32() }
+    if g.cur_song.to_u64() < songs.COUNT { art_meta.SONG_STATUS[g.cur_song.to_u64()].to_u32() } else { gh.career_state.DEFAULT_STEM_IDX }
+}
+
+/// How far (radians) the singer's jaw is open at song time `ms`.
+pub fn jaw_open(lips: [u8], len: u32, ms: u32) -> f32 {
+    let t = ms.to_f32() * band_meta.LIP_FPS.to_f32() / 1000.0
+    let i = t.to_u32()
+    if len < 2u32 || i >= len - 1u32 { return 0.0 }
+    let a = lips[i.to_u64()].to_f32()
+    let b = lips[i.to_u64() + 1u64].to_f32()
+    (a + (b - a) * (t - i.to_f32())) * band_meta.LIP_RANGE / 255.0
+}
+
+test "band directory matches the generated counts" {
+    assert GUITAR_FIRST == band_meta.FRONT_COUNT
+    assert band_meta.LIPS_COUNT == songs.COUNT
+}
+
+test "songs name their singer or keyboardist" {
+    for i in 0..songs.COUNT {
+        let f = band_meta.SONG_FRONT[i]
+        if songs.IDS[i] == "crazyonyou" { assert f == 1u8 }
+        if songs.IDS[i] == "jessica" || songs.IDS[i] == "yyz" || songs.IDS[i] == "jordan" { assert f.to_u32() == band_meta.FRONT_KEYBOARD }
+        if songs.IDS[i] == "soybomb" { assert f == 255u8 }
+        if songs.IDS[i] == "shoutatthedevil" { assert f == 0u8 }
+    }
+}
+
+test "career guitar shows the finish of the equipped type" {
+    assert band_meta.GUITAR_NAMES[career_guitar(255u8, 255u8).to_u64()] == "guitar_lespaul_burst"
+    assert band_meta.GUITAR_NAMES[career_guitar(0u8, 255u8).to_u64()] == "guitar_xplorer_ebony"
+    // Finish 3 is sg_white: shown with the stock guitar, not on an Xplorer.
+    assert band_meta.GUITAR_NAMES[career_guitar(255u8, 3u8).to_u64()] == "guitar_sg_platinum"
+    assert band_meta.GUITAR_NAMES[career_guitar(0u8, 3u8).to_u64()] == "guitar_xplorer_ebony"
+    // Finish 9 is an Xplorer finish.
+    assert career_guitar(0u8, 9u8) != career_guitar(0u8, 255u8)
+}
+
+test "two-player guitar picks name their guitar or bass" {
+    assert band_meta.MULTI_GUITAR.len() == multi_meta.GUITARS.len()
+    assert band_meta.BASS_GUITAR.len() == multi_meta.BASS_GUITARS.len()
+    assert band_meta.GUITAR_NAMES[multi_guitar(0u64, false).to_u64()] == "guitar_lespaul_burst"
+    let first_bass = band_meta.BASS_GUITAR[0u64].to_u32()
+    assert multi_guitar(multi_meta.GUITARS.len(), true) == first_bass
+    // A guitar picked for the bass part becomes the first bass.
+    assert multi_guitar(3u64, true) == first_bass
+    assert multi_guitar(3u64, false) != first_bass
+}
+
+test "jaw follows the lip track between samples" {
+    let lips: [u8; 3] = [0u8, 255u8, 0u8]
+    assert jaw_open(lips, 3u32, 0u32) == 0.0f32
+    let mid = jaw_open(lips, 3u32, 17u32)
+    assert mid > 0.19 && mid < 0.21
+    assert jaw_open(lips, 3u32, 5000u32) == 0.0f32
+    assert jaw_open(lips, 0u32, 10u32) == 0.0f32
+}
+
+test "career keeps the picked outfit whatever the song" {
+    for stem in 0..19u32 { assert stem_index(gh.career_state.OUTFIT_STEMS[stem.to_u64()]) == stem }
+    // Every two-player pick names a baked outfit stem.
+    for c in 0..multi_meta.CHARACTERS.len().to_u32() {
+        for o in 0..gh.ui_practice.multi_outfit_count(c) {
+            let name = gh.ui_practice.multi_outfit_stem(c, o)
+            assert gh.career_state.OUTFIT_STEMS[stem_index(name).to_u64()] == name
+        }
+    }
+}

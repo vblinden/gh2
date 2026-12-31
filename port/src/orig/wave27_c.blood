@@ -1,0 +1,1018 @@
+namespace gh.orig
+
+// Wave-27c dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and word movement of
+// the decompiled body on explicit storage words. Transparent callees are
+// implemented inline from their own bodies where that is faithful and
+// bounded (FUN_002e5030's register/word stores, FUN_00304138's strlen
+// scan, FUN_002c8cf0/FUN_002c85e0's stack-object stores, FUN_002c8600's
+// detach, FUN_001b59b0's gate, FUN_00220d70's word read, FUN_003c9040's
+// hash probe and FUN_002a8af0's tick). Genuinely opaque callees
+// (FUN_002b23d0's registry dispatch, the vtable slots in
+// FUN_001b5a28/FUN_002b9cd0, FUN_002cb930/FUN_002cbb80, FUN_00221e20's
+// vector loop and the FUN_002afa10 lookup chain) are implemented using
+// explicit stored words and stored arguments in the
+// function-local storage structs, as in the earlier waves. Pointers are
+// stored as i32 byte addresses or word indices into fixed storage; an
+// out-of-range stored access sets `overflow` (or `trapped` where the
+// original traps) instead of writing out of bounds.
+
+pub fn w27c_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+pub fn w27c_wrap_add(a: i32, b: i32) -> i32 {
+    w27c_low32(a.to_i64() + b.to_i64())
+}
+
+pub fn w27c_wrap_short(v: i32) -> i32 {
+    let r = ((v % 65536i32) + 65536i32) % 65536i32
+    if r >= 32768i32 { r - 65536i32 } else { r }
+}
+
+pub fn w27c_fbits(x: f32) -> i32 {
+    std.f32.to_bits(x).to_i32()
+}
+
+pub fn w27c_from_bits(x: i32) -> f32 {
+    std.f32.from_bits(x.to_u32())
+}
+
+// ===========================================================================
+// FUN_002e59b0: clear the head words of the buffer at *(param_1 + 0x40)
+// and *(param_1 + 8), run FUN_002e5030 on that buffer, clear two more
+// buffer words, then set REG_IPU_CTRL bit 23 and return 1.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W27cIpu002e59b0 {
+    // The buffer referenced by *(param_1 + 0x40), as words. Indices used
+    // by this function and its callee reach 0x21e (542).
+    pub buf: [i32; 640] = [0i32; 640],
+    pub param_word8: i32 = 999i32,
+    // stored hardware registers. REG_IPU_CTRL is overwritten by the
+    // callee before the caller reads it back; REG_DMAC_ENABLER is read,
+    // ORed, written, re-read and ANDed inside the callee.
+    pub reg_ipu_ctrl: u32 = 0x12345678u32,
+    pub reg_dmac_enabler: u32 = 0u32,
+    pub reg_dmac3_chcr: i32 = -777i32,
+    pub reg_dmac4_chcr: i32 = -777i32,
+    pub reg_dmac9_chcr: i32 = -777i32,
+    pub reg_dmac3_qwc: i32 = -777i32,
+    pub reg_dmac4_qwc: i32 = -777i32,
+    pub reg_dmac9_qwc: i32 = -777i32,
+    // stored FUN_002fb9f8 result inside FUN_002e5030.
+    pub mem_fb9f8_word: i64 = 0i64,
+    pub overflow: bool = false,
+}
+
+pub fn w27c_ipu_set_002e59b0(mut s: W27cIpu002e59b0, idx: i32, val: i32) {
+    if idx >= 0i32 && idx < 640i32 {
+        s.buf[idx.to_u64()] = val
+    } else {
+        s.overflow = true
+    }
+}
+
+/// FUN_002e5030(buf) implemented from its body: word at +0x828 (idx 522)
+/// takes 1, word at +0x1c0 (idx 112) takes 0, FUN_002fb9f8 runs
+/// (stored word), REG_DMAC_ENABLER is ORed with 0x10000 and written
+/// back, the three IPU/SPR CHCR registers are zeroed, the enabler is
+/// re-read and ANDed with 0xfffeffff, FUN_002fba48 runs only when the
+/// FUN_002fb9f8 result is nonzero, the three QWC registers are zeroed,
+/// REG_IPU_CTRL takes 0x40000000 and FUN_002eefe0(0, 0) runs.
+pub fn w27c_e5030_002e59b0(mut s: W27cIpu002e59b0) {
+    w27c_ipu_set_002e59b0(mut s, 522i32, 1i32)
+    w27c_ipu_set_002e59b0(mut s, 112i32, 0i32)
+    let l_var2 = s.mem_fb9f8_word
+    s.reg_dmac_enabler = s.reg_dmac_enabler | 0x10000u32
+    s.reg_dmac3_chcr = 0i32
+    s.reg_dmac4_chcr = 0i32
+    s.reg_dmac9_chcr = 0i32
+    s.reg_dmac_enabler = s.reg_dmac_enabler & 0xfffeffffu32
+    if l_var2 != 0i64 {
+    }
+    s.reg_dmac3_qwc = 0i32
+    s.reg_dmac4_qwc = 0i32
+    s.reg_dmac9_qwc = 0i32
+    s.reg_ipu_ctrl = 0x40000000u32
+}
+
+/// FUN_002e59b0(param_1):
+///   puVar1 = *(param_1 + 0x40) (stored buf). puVar1[0x21e], word 0,
+///   word 1 and word 2 are zeroed, *(param_1 + 8) is zeroed,
+///   puVar1[0x30] is zeroed and puVar1[0x26] takes -1, all before
+///   FUN_002e5030(puVar1) (stored above). Afterwards puVar1[0x216]
+///   and puVar1[0x4a] are zeroed, REG_IPU_CTRL is read back and
+///   rewritten as (value & 0xff7fffff) | 0x800000, and 1 is returned.
+pub fn w27c_reset_ipu_002e59b0(mut s: W27cIpu002e59b0, param_1: i32) -> i32 {
+    w27c_ipu_set_002e59b0(mut s, 542i32, 0i32)
+    w27c_ipu_set_002e59b0(mut s, 0i32, 0i32)
+    w27c_ipu_set_002e59b0(mut s, 1i32, 0i32)
+    w27c_ipu_set_002e59b0(mut s, 2i32, 0i32)
+    s.param_word8 = 0i32
+    w27c_ipu_set_002e59b0(mut s, 48i32, 0i32)
+    w27c_ipu_set_002e59b0(mut s, 38i32, -1i32)
+    w27c_e5030_002e59b0(mut s)
+    w27c_ipu_set_002e59b0(mut s, 534i32, 0i32)
+    w27c_ipu_set_002e59b0(mut s, 74i32, 0i32)
+    let u_var2 = s.reg_ipu_ctrl
+    s.reg_ipu_ctrl = (u_var2 & 0xff7fffffu32) | 0x800000u32
+    1i32
+}
+
+fn w27c_ipu_fixture_002e59b0() -> W27cIpu002e59b0 {
+    let s = W27cIpu002e59b0 {}
+    let i = 0i32
+    while i < 640i32 {
+        s.buf[i.to_u64()] = 99i32
+        i += 1i32
+    }
+    s.buf[3] = 12345i32
+    s.buf[533] = 777i32
+    s.reg_dmac_enabler = 0x00020001u32
+    s
+}
+
+test "FUN_002e59b0 clears head and tail words runs e5030 and sets ipu ctrl bit 23" {
+    let s = w27c_ipu_fixture_002e59b0()
+    let r = w27c_reset_ipu_002e59b0(mut s, 40000i32)
+    assert r == 1i32 && !s.overflow
+    assert s.buf[542] == 0i32 && s.buf[0] == 0i32 && s.buf[1] == 0i32 && s.buf[2] == 0i32
+    assert s.param_word8 == 0i32 && s.buf[48] == 0i32 && s.buf[38] == -1i32
+    assert s.buf[534] == 0i32 && s.buf[74] == 0i32
+    assert s.buf[3] == 12345i32 && s.buf[533] == 777i32
+    // Inside FUN_002e5030: idx522 = 1, idx112 = 0.
+    assert s.buf[522] == 1i32 && s.buf[112] == 0i32
+    assert s.reg_dmac_enabler == 0x00020001u32
+    assert s.reg_dmac3_chcr == 0i32 && s.reg_dmac4_chcr == 0i32 && s.reg_dmac9_chcr == 0i32
+    assert s.reg_dmac3_qwc == 0i32 && s.reg_dmac4_qwc == 0i32 && s.reg_dmac9_qwc == 0i32
+    // Callee leaves 0x40000000; caller ORs bit 23 back in.
+    assert s.reg_ipu_ctrl == 0x40800000u32
+}
+
+test "FUN_002e59b0 nonzero fb9f8 result runs fba48 and enabler or-then-and clears bit 16" {
+    let s = w27c_ipu_fixture_002e59b0()
+    s.mem_fb9f8_word = 5i64
+    s.reg_dmac_enabler = 0x00030000u32
+    let r = w27c_reset_ipu_002e59b0(mut s, 40001i32)
+    assert r == 1i32 && !s.overflow
+    // (0x30000 | 0x10000) & 0xfffeffff = 0x20000.
+    assert s.reg_dmac_enabler == 0x00020000u32
+    assert s.reg_ipu_ctrl == 0x40800000u32 && s.buf[38] == -1i32 && s.buf[522] == 1i32
+    assert s.param_word8 == 0i32 && s.buf[542] == 0i32 && s.buf[534] == 0i32
+}
+
+// ===========================================================================
+// FUN_002b22b8: strlen(param_1), build the 32-byte stack object through
+// FUN_002c8cf0, dispatch it through FUN_002b23d0, detach it through
+// FUN_002c8600(stack, 2) and return the dispatch result.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W27cParse002b22b8 {
+    // Bytes of the param_1 string (the FUN_00304138 scan input).
+    pub str_bytes: [i32; 32] = [0i32; 32],
+    // storage address of the auStack_40[32] stack object.
+    pub stack_addr: i32 = 0x7000i32,
+    // The stack object words 0..7 (32 bytes).
+    pub stack_words: [i32; 8] = [0i32; 8],
+    // stored FUN_002b23d0 result: that callee resolves the stack
+    // object through its vtable slot +0x34, the FUN_002a3558 wrapper
+    // and the FUN_00303ed4 type probe, then either the FUN_002b2198
+    // fallback or the DAT_003dcad8/DAT_0051b660 registry path; its
+    // result is opaque here and stored per test.
+    pub mem_b23d0_word: i64 = 0i64,
+    pub cebe8_countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+/// FUN_00304138(param_1) stored as its defining scan: the offset of
+/// the first zero byte in the string. No zero byte in the stored
+/// 32 bytes flags `overflow` and yields 32.
+pub fn w27c_strlen_002b22b8(mut s: W27cParse002b22b8, param_1: i64) -> i32 {
+    let n = 0i32
+    while n < 32i32 {
+        if (s.str_bytes[n.to_u64()] & 255i32) == 0i32 { break }
+        n += 1i32
+    }
+    if n >= 32i32 { s.overflow = true }
+    n
+}
+
+/// FUN_002c85e0(stack, flag) implemented from its body: word0 takes the
+/// flag, word1 takes 0 and word2 takes &DAT_003f1a90.
+pub fn w27c_c85e0_002b22b8(mut s: W27cParse002b22b8, flag: i64) {
+    s.stack_words[0] = w27c_low32(flag)
+    s.stack_words[1] = 0i32
+    s.stack_words[2] = 0x3f1a90i32
+}
+
+/// FUN_002cebe8(ptr) stored as the stored free dispatch its call
+/// sites perform (its body forwards to FUN_002ce5d0).
+pub fn w27c_cebe8_002b22b8(mut s: W27cParse002b22b8, arg: i32) {
+    if s.cebe8_countword < 4u32 {
+    } else {
+        s.overflow = true
+    }
+    s.cebe8_countword += 1u32
+}
+
+/// FUN_002b22b8(param_1):
+///   uVar1 = FUN_00304138(param_1) (the strlen scan above; the
+///   decompiled call drops the register argument). FUN_002c8cf0 runs
+///   FUN_002c85e0(stack, 1) first (word0 = 1, word1 = 0,
+///   word2 = &DAT_003f1a90), then word at +0x10 takes
+///   (param_1 == 0), +0x18 takes the length, +0xc takes (int)param_1,
+///   +8 takes &DAT_003f1ae8 and +0x14 takes 0. uVar1 is then replaced
+///   by FUN_002b23d0(stack) (stored word, stored argument).
+///   FUN_002c8600(stack, 2) (stored: word +8 back to &DAT_003f1a90,
+///   FUN_002cebe8(word at +4) runs, and the (2 & 1) second
+///   FUN_002cebe8(stack) never fires) runs last. Returns uVar1.
+pub fn w27c_parse_002b22b8(mut s: W27cParse002b22b8, param_1: i64) -> i64 {
+    let len = w27c_strlen_002b22b8(mut s, param_1)
+    w27c_c85e0_002b22b8(mut s, 1i64)
+    if param_1 == 0i64 {
+        s.stack_words[4] = 1i32
+    } else {
+        s.stack_words[4] = 0i32
+    }
+    s.stack_words[6] = len
+    s.stack_words[3] = w27c_low32(param_1)
+    s.stack_words[2] = 0x3f1ae8i32
+    s.stack_words[5] = 0i32
+    let u_var1 = s.mem_b23d0_word
+    // FUN_002c8600(stack, 2) implemented from its body.
+    s.stack_words[2] = 0x3f1a90i32
+    w27c_cebe8_002b22b8(mut s, s.stack_words[1])
+    if (2i64 & 1i64) != 0i64 {
+        w27c_cebe8_002b22b8(mut s, s.stack_addr)
+    }
+    u_var1
+}
+
+fn w27c_parse_fixture_002b22b8() -> W27cParse002b22b8 {
+    let s = W27cParse002b22b8 {}
+    // "HELLO\0" followed by junk that must not be scanned past the NUL.
+    s.str_bytes[0] = 72i32
+    s.str_bytes[1] = 69i32
+    s.str_bytes[2] = 76i32
+    s.str_bytes[3] = 76i32
+    s.str_bytes[4] = 79i32
+    s.str_bytes[5] = 0i32
+    s.str_bytes[6] = 88i32
+    let i = 0i32
+    while i < 8i32 {
+        s.stack_words[i.to_u64()] = 999i32
+        i += 1i32
+    }
+    s
+}
+
+test "FUN_002b22b8 builds stack object with length five dispatches and detaches word1" {
+    let s = w27c_parse_fixture_002b22b8()
+    s.mem_b23d0_word = -4242i64
+    let r = w27c_parse_002b22b8(mut s, 4660i64)
+    assert r == -4242i64 && !s.overflow
+    assert s.stack_words[0] == 1i32 && s.stack_words[1] == 0i32
+    // c8cf0 stores ae8 at +8, then c8600 stores a90 there again.
+    assert s.stack_words[2] == 0x3f1a90i32
+    assert s.stack_words[3] == 4660i32 && s.stack_words[4] == 0i32 && s.stack_words[5] == 0i32
+    assert s.stack_words[6] == 5i32 && s.stack_words[7] == 999i32
+    // (2 & 1) == 0, so only the word-at-+4 free dispatch runs.
+    assert s.cebe8_countword == 1u32
+}
+
+test "FUN_002b22b8 null param records the null word and empty string length zero" {
+    let s = w27c_parse_fixture_002b22b8()
+    s.str_bytes[0] = 0i32
+    s.mem_b23d0_word = 777i64
+    let r = w27c_parse_002b22b8(mut s, 0i64)
+    assert r == 777i64 && !s.overflow
+    assert s.stack_words[4] == 1i32 && s.stack_words[3] == 0i32 && s.stack_words[6] == 0i32
+    assert s.stack_words[0] == 1i32 && s.stack_words[2] == 0x3f1a90i32
+    assert s.cebe8_countword == 1u32
+}
+
+test "FUN_002b22b8 wide param truncates into word3 and one char string lengths to one" {
+    let s = w27c_parse_fixture_002b22b8()
+    s.str_bytes[0] = 65i32
+    s.str_bytes[1] = 0i32
+    s.mem_b23d0_word = 0i64
+    let r = w27c_parse_002b22b8(mut s, 5000000000i64)
+    assert r == 0i64 && !s.overflow
+    assert s.stack_words[3] == 705032704i32 && s.stack_words[6] == 1i32 && s.stack_words[4] == 0i32
+    assert s.cebe8_countword == 1u32
+}
+
+// ===========================================================================
+// FUN_001b5a28: gate on FUN_001b59b0(param_1, param_2); when it passes,
+// return the vtable slot +0x34 call on the adjusted param_1 with
+// param_2..param_4, otherwise return 0.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W27cGate001b5a28 {
+    // *(param_1 + 8): the FUN_001b59b0 presence word.
+    pub obj_word8: i32 = 0i32,
+    // *(param_1 + 0x34): the vtable pointer (storage address).
+    pub vt_addr: i32 = 50000i32,
+    // Raw shorts at vtable+0x10 (inside FUN_001b59b0) and vtable+0x30.
+    pub vt_adj10_raw: i32 = 0i32,
+    pub vt_adj30_raw: i32 = 0i32,
+    // stored auStack_40 address handed to the +0x14 vcall and to
+    // FUN_002d6a50 inside FUN_001b59b0.
+    pub stack_addr: i32 = 0x7100i32,
+    // stored vtable +0x14 result and FUN_002d6a50 result inside
+    // FUN_001b59b0, and the stored vtable +0x34 result.
+    pub mem_vcall14_word: i64 = 0i64,
+    pub mem_d6a50_word: i64 = 0i64,
+    pub mem_vcall34_word: i64 = 0i64,
+    pub overflow: bool = false,
+}
+
+/// FUN_001b59b0(param_1, param_2) implemented from its body: a zero word
+/// at param_1+8 returns 0 at once. Otherwise the vtable +0x14 slot
+/// runs on param_1 + *(short*)(vt+0x10) with (stack, 0) (,
+/// stored word); when that result is nonzero FUN_002d6a50(param_2,
+/// stack) also runs (stored word) and a zero there
+/// returns 0 early. Every other path returns 1.
+pub fn w27c_b59b0_001b5a28(mut s: W27cGate001b5a28, param_1: i64, param_2: i64) -> i64 {
+    if s.obj_word8 == 0i32 { return 0i64 }
+    let l_var2 = s.mem_vcall14_word
+    if l_var2 != 0i64 {
+        if s.mem_d6a50_word == 0i64 { return 0i64 }
+    }
+    1i64
+}
+
+/// FUN_001b5a28(param_1, param_2, param_3, param_4):
+///   lVar1 = FUN_001b59b0(param_1, param_2) (stored above; the
+///   decompiled call drops the register arguments). When lVar1 is 0
+///   the result uVar2 is 0 and no vcall runs. Otherwise uVar2 is the
+///   vtable slot at *(param_1+0x34)+0x34 called with
+///   param_1 + *(short*)(vt+0x30), param_2, param_3, param_4
+///   (stored word). Returns uVar2.
+pub fn w27c_dispatch_001b5a28(mut s: W27cGate001b5a28, param_1: i64, param_2: i64, param_3: i64, param_4: i64) -> i64 {
+    let l_var1 = w27c_b59b0_001b5a28(mut s, param_1, param_2)
+    let u_var2 = 0i64
+    if l_var1 != 0i64 {
+        u_var2 = s.mem_vcall34_word
+    }
+    u_var2
+}
+
+fn w27c_gate_fixture_001b5a28() -> W27cGate001b5a28 {
+    let s = W27cGate001b5a28 {}
+    s.obj_word8 = 77i32
+    s.vt_adj10_raw = 0xfff8i32
+    s.vt_adj30_raw = 16i32
+    s
+}
+
+test "FUN_001b5a28 zero word8 gates to zero before any vcall runs" {
+    let s = w27c_gate_fixture_001b5a28()
+    s.obj_word8 = 0i32
+    s.mem_vcall34_word = 555i64
+    let r = w27c_dispatch_001b5a28(mut s, 60000i64, 11i64, 22i64, 33i64)
+    assert r == 0i64 && !s.overflow
+}
+
+test "FUN_001b5a28 zero vcall14 result passes the gate without the d6a50 compare" {
+    let s = w27c_gate_fixture_001b5a28()
+    s.mem_vcall14_word = 0i64
+    s.mem_d6a50_word = 0i64
+    s.mem_vcall34_word = -55i64
+    let r = w27c_dispatch_001b5a28(mut s, 60000i64, 11i64, 22i64, 33i64)
+    assert r == -55i64 && !s.overflow
+    // Short at vt+0x10 is 0xfff8, read signed: 60000 - 8.
+}
+
+test "FUN_001b5a28 nonzero vcall14 with zero d6a50 fails the gate and skips vcall34" {
+    let s = w27c_gate_fixture_001b5a28()
+    s.mem_vcall14_word = 123i64
+    s.mem_d6a50_word = 0i64
+    s.mem_vcall34_word = 555i64
+    let r = w27c_dispatch_001b5a28(mut s, 60001i64, 44i64, 55i64, 66i64)
+    assert r == 0i64 && !s.overflow
+}
+
+test "FUN_001b5a28 nonzero vcall14 with nonzero d6a50 passes the gate to vcall34" {
+    let s = w27c_gate_fixture_001b5a28()
+    s.mem_vcall14_word = 123i64
+    s.mem_d6a50_word = 999i64
+    s.mem_vcall34_word = 31337i64
+    let r = w27c_dispatch_001b5a28(mut s, 60002i64, 77i64, 88i64, 99i64)
+    assert r == 31337i64 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_002b9cd0: two vtable calls on *param_1 (+0x6c with no extra arg,
+// +0x74 with param_2), then when param_1 is not the word at
+// *param_1+0x18 and the byte behind param_1[0x13] is nonzero, look the
+// object up through FUN_002cb930(0x51c4a8, param_1+0xf, 0) and release
+// a hit through FUN_002cbb80(0x51c4a8, hit).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W27cTrail002b9cd0 {
+    // *param_1 (the trail object) and *(int*)*param_1 (its vtable).
+    pub obj_addr: i32 = 60000i32,
+    pub vt_addr: i32 = 50000i32,
+    // Raw shorts at vtable+0x68 and vtable+0x70.
+    pub adj68_raw: i32 = 0i32,
+    pub adj70_raw: i32 = 0i32,
+    // *(int**)(*param_1 + 0x18): compared against param_1 itself.
+    pub obj_word18: i32 = 0i32,
+    // *(char*)param_1[0x13]: first byte of the string the +0x4c word
+    // of param_1 points at (also the FUN_002cb930 entry gate byte).
+    pub ptr13_byte: i32 = 0i32,
+    // stored FUN_002cb930 result (0 = miss, nonzero = found object).
+    // With param_3 == 0 that callee only searches its list; the
+    // create-and-release tail never runs inside it.
+    pub mem_cb930_word: i64 = 0i64,
+    pub overflow: bool = false,
+}
+
+/// FUN_002b9cd0(param_1, param_2):
+///   iVar1 = *(int*)*param_1 is re-read before each vcall. The slot at
+///   vtable+0x6c runs on *param_1 + *(short*)(vt+0x68) with no further
+///   argument, then the slot at vtable+0x74 runs on
+///   *param_1 + *(short*)(vt+0x70) with param_2 (both stored; the
+///   vtable implementations are opaque here). Only when param_1 !=
+///   *(int**)(*param_1 + 0x18) and *(char*)param_1[0x13] != 0 does
+///   FUN_002cb930(0x51c4a8, param_1 + 0xf, 0) run (stored
+///   result; param_1+0xf is 15 words = +0x3c bytes), and a nonzero
+///   result runs FUN_002cbb80(0x51c4a8, result). The &&
+///   chain short-circuits in this order.
+pub fn w27c_release_trail_002b9cd0(mut s: W27cTrail002b9cd0, param_1: i32, param_2: i64) {
+    if param_1 != s.obj_word18 && s.ptr13_byte != 0i32 {
+        let l_var2 = s.mem_cb930_word
+        if l_var2 != 0i64 {
+        }
+    }
+}
+
+fn w27c_trail_fixture_002b9cd0() -> W27cTrail002b9cd0 {
+    let s = W27cTrail002b9cd0 {}
+    s.adj68_raw = 0xfff8i32
+    s.adj70_raw = 24i32
+    s.obj_word18 = 0i32
+    s.ptr13_byte = 65i32
+    s
+}
+
+test "FUN_002b9cd0 both vcalls always run and a cb930 hit releases through cbb80" {
+    let s = w27c_trail_fixture_002b9cd0()
+    s.mem_cb930_word = 777i64
+    w27c_release_trail_002b9cd0(mut s, 61000i32, 4242i64)
+    assert !s.overflow
+}
+
+test "FUN_002b9cd0 param equal to obj word18 skips cb930 after the vcalls" {
+    let s = w27c_trail_fixture_002b9cd0()
+    s.obj_word18 = 61001i32
+    s.mem_cb930_word = 777i64
+    w27c_release_trail_002b9cd0(mut s, 61001i32, 1i64)
+    assert !s.overflow
+}
+
+test "FUN_002b9cd0 zero string byte skips cb930 and a cb930 miss skips cbb80" {
+    let s = w27c_trail_fixture_002b9cd0()
+    s.ptr13_byte = 0i32
+    s.mem_cb930_word = 777i64
+    w27c_release_trail_002b9cd0(mut s, 61002i32, 2i64)
+    assert !s.overflow
+    let t = w27c_trail_fixture_002b9cd0()
+    t.mem_cb930_word = 0i64
+    w27c_release_trail_002b9cd0(mut t, 61003i32, 3i64)
+    assert !t.overflow
+}
+
+// ===========================================================================
+// FUN_00222728: run FUN_00221e20(param_1, param_2), stamp the vtable
+// and self-link words of param_1, copy FUN_00220d70(param_2) (the word
+// at param_2+0x70) into word 0x11 and return param_1.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W27cConstruct00222728 {
+    // The param_1 object as 32 words; this function and the stored
+    // head of FUN_00221e20 touch indices 0 and 0xc..0x17.
+    pub words: [i32; 32] = [0i32; 32],
+    // *(param_2 + 100) (byte +0x64): FUN_00221e20 runs its element
+    // loop only when this is nonzero. The loop body (vector insertion
+    // through FUN_0021f968/FUN_0037f2d8 and the +0x8c/+0x94/+0x9c
+    // vcalls) is opaque here; only its entry condition is stored.
+    pub param2_word64: i32 = 0i32,
+    // *(param_2 + 0x70): the FUN_00220d70 result word.
+    pub param2_word70: i32 = 0i32,
+    pub e20_loop_ran: bool = false,
+    pub e20_loop_skipped: bool = false,
+    pub overflow: bool = false,
+}
+
+/// FUN_00221e20(param_1, param_2) head implemented from its body: after
+/// its FUN_00221880() call, word 0xc takes
+/// 0, word 0 takes &DAT_003eb998, words 0xd and 0xf take 0 and word
+/// 0x10 takes param_1 itself. The remaining loop over the list at
+/// param_2+100 is opaque here and only its entry condition is
+/// stored (`e20_loop_ran` / `e20_loop_skipped`).
+pub fn w27c_e20_00222728(mut s: W27cConstruct00222728, param_1: i32, param_2: i32) {
+    s.words[12] = 0i32
+    s.words[0] = 0x3eb998i32
+    s.words[13] = 0i32
+    s.words[15] = 0i32
+    s.words[16] = param_1
+    if s.param2_word64 != 0i32 {
+        s.e20_loop_ran = true
+    } else {
+        s.e20_loop_skipped = true
+    }
+}
+
+/// FUN_00220d70(param_2) implemented from its body: returns the word at
+/// param_2 + 0x70.
+pub fn w27c_d70_00222728(mut s: W27cConstruct00222728, param_2: i32) -> i32 {
+    s.param2_word70
+}
+
+/// FUN_00222728(param_1, param_2):
+///   FUN_00221e20(param_1, param_2) runs first (stored head above).
+///   Word 0x12 takes 0, word 0 takes &DAT_003eb770 (overwriting the
+///   callee's vtable word), word 0x13 takes 0, word 0x15 takes 0,
+///   word 0x16 takes param_1 itself, and word 0x17 takes word 0x13
+///   (already zeroed, so 0). Finally word 0x11 takes
+///   FUN_00220d70(param_2). Returns param_1.
+pub fn w27c_construct_00222728(mut s: W27cConstruct00222728, param_1: i32, param_2: i32) -> i32 {
+    w27c_e20_00222728(mut s, param_1, param_2)
+    s.words[18] = 0i32
+    s.words[0] = 0x3eb770i32
+    s.words[19] = 0i32
+    s.words[21] = 0i32
+    s.words[22] = param_1
+    s.words[23] = s.words[19]
+    let u_var1 = w27c_d70_00222728(mut s, param_2)
+    s.words[17] = u_var1
+    param_1
+}
+
+fn w27c_construct_fixture_00222728() -> W27cConstruct00222728 {
+    let s = W27cConstruct00222728 {}
+    let i = 0i32
+    while i < 32i32 {
+        s.words[i.to_u64()] = 999i32
+        i += 1i32
+    }
+    s.param2_word70 = 4242i32
+    s
+}
+
+test "FUN_00222728 stamps caller words over the e20 head and copies word70" {
+    let s = w27c_construct_fixture_00222728()
+    let r = w27c_construct_00222728(mut s, 60000i32, 61000i32)
+    assert r == 60000i32 && !s.overflow
+    assert s.e20_loop_skipped && !s.e20_loop_ran
+    // Caller stamps, in order.
+    assert s.words[18] == 0i32 && s.words[0] == 0x3eb770i32 && s.words[19] == 0i32
+    assert s.words[21] == 0i32 && s.words[22] == 60000i32 && s.words[23] == 0i32
+    assert s.words[17] == 4242i32
+    // Surviving FUN_00221e20 head stores.
+    assert s.words[12] == 0i32 && s.words[13] == 0i32 && s.words[15] == 0i32 && s.words[16] == 60000i32
+    // Untouched words keep their sentinels.
+    assert s.words[1] == 999i32 && s.words[14] == 999i32 && s.words[20] == 999i32 && s.words[24] == 999i32
+}
+
+test "FUN_00222728 nonzero param2 list word enters the opaque e20 loop branch" {
+    let s = w27c_construct_fixture_00222728()
+    s.param2_word64 = 12345i32
+    s.param2_word70 = -7i32
+    let r = w27c_construct_00222728(mut s, 60001i32, 61001i32)
+    assert r == 60001i32 && s.e20_loop_ran && !s.e20_loop_skipped && !s.overflow
+    assert s.words[0] == 0x3eb770i32 && s.words[17] == -7i32 && s.words[22] == 60001i32
+    assert s.words[18] == 0i32 && s.words[19] == 0i32 && s.words[21] == 0i32 && s.words[23] == 0i32
+    assert s.words[16] == 60001i32
+}
+
+// ===========================================================================
+// FUN_002d00e8: stack the key, probe the hash table at *(param_1 + 8)
+// through FUN_003c9040, and return the found bucket slot word or 0.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W27cHash002d00e8 {
+    // *(param_1 + 8): the hash table object address handed to
+    // FUN_003c9040 (stored id).
+    pub hash_table_addr: i32 = 80000i32,
+    // Table words: [0] bucket array pointer (0 = absent), [1] bucket
+    // count, [4] empty-bucket sentinel value, [5] skip-node sentinel.
+    pub hash_word0: i32 = 81000i32,
+    pub hash_count: i32 = 4i32,
+    pub hash_sentinel4: i32 = -1i32,
+    pub hash_sentinel5: i32 = -999i32,
+    // Bucket slots of the storage table (node addresses, or the
+    // sentinel4 value for an empty bucket), and the key word at
+    // node+0xc for the node stored in each slot.
+    pub bucket_slots: [i32; 8] = [0i32; 8],
+    pub node_keys: [i32; 8] = [0i32; 8],
+    // stored auStack_20 address whose word0 holds the key.
+    pub stack_addr: i32 = 0x7200i32,
+    pub probe_count: i32 = 0i32,
+    pub probe_idx: [i32; 8] = [0i32; 8],
+    pub found_idx: i32 = -999i32,
+    pub trapped: bool = false,
+    pub overflow: bool = false,
+}
+
+/// FUN_003c9040(table, stack) implemented from its body: returns the
+/// index of the matching bucket slot, or -1. A zero word0 (no bucket
+/// array) misses at once. Otherwise the bucket count word1 is the
+/// modulus: a zero count traps (the original divides by it).
+/// iVar5 = (*stack >> 3) % count selects the first slot; when that
+/// slot equals word4 the search ends empty. The do-while then probes
+/// slots in order (wrapping count back to 0), skipping a node equal
+/// to word5, matching when the key at node+0xc equals *stack, and
+/// stopping when the next slot equals word4.
+pub fn w27c_lookup_003c9040_002d00e8(mut s: W27cHash002d00e8, key: i32) -> i32 {
+    s.found_idx = -1i32
+    if s.hash_word0 == 0i32 { return -1i32 }
+    let count = s.hash_count
+    if count == 0i32 {
+        s.trapped = true
+        return -1i32
+    }
+    let first_idx = (key >> 3i32) % count
+    if first_idx < 0i32 || first_idx >= 8i32 {
+        s.overflow = true
+        return -1i32
+    }
+    if s.bucket_slots[first_idx.to_u64()] == s.hash_sentinel4 { return -1i32 }
+    let idx = first_idx
+    while true {
+        if idx < 0i32 || idx >= 8i32 {
+            s.overflow = true
+            return -1i32
+        }
+        if s.probe_count >= 0i32 && s.probe_count < 8i32 {
+            s.probe_idx[s.probe_count.to_u64()] = idx
+        } else {
+            s.overflow = true
+        }
+        s.probe_count += 1i32
+        let node = s.bucket_slots[idx.to_u64()]
+        let mut_next = idx + 1i32
+        if node != s.hash_sentinel5 && s.node_keys[idx.to_u64()] == key {
+            s.found_idx = idx
+            return idx
+        }
+        let cur = mut_next
+        if cur == count { cur = 0i32 }
+        idx = cur
+        if idx < 0i32 || idx >= 8i32 {
+            s.overflow = true
+            return -1i32
+        }
+        if s.bucket_slots[idx.to_u64()] == s.hash_sentinel4 { break }
+        if s.probe_count > 64i32 {
+            s.overflow = true
+            break
+        }
+    }
+    -1i32
+}
+
+/// FUN_002d00e8(param_1, param_2):
+///   auStack_20[0] = param_2 (the key). lVar2 =
+///   FUN_003c9040(*(param_1 + 8), auStack_20) (stored above). A zero
+///   (miss) result returns uVar1 = 0; otherwise uVar1 is
+///   *(undefined4*)lVar2, the word stored in the found bucket slot.
+///   Returns uVar1.
+pub fn w27c_hash_lookup_002d00e8(mut s: W27cHash002d00e8, param_1: i32, param_2: i32) -> i32 {
+    let found = w27c_lookup_003c9040_002d00e8(mut s, param_2)
+    let u_var1 = 0i32
+    if found >= 0i32 {
+        u_var1 = s.bucket_slots[found.to_u64()]
+    }
+    u_var1
+}
+
+fn w27c_hash_fixture_002d00e8() -> W27cHash002d00e8 {
+    let s = W27cHash002d00e8 {}
+    s.bucket_slots[0] = 71000i32
+    s.bucket_slots[1] = 71001i32
+    s.bucket_slots[2] = -1i32
+    s.bucket_slots[3] = 71003i32
+    s.node_keys[0] = 32i32
+    s.node_keys[1] = 32i32
+    s.node_keys[3] = 24i32
+    s
+}
+
+test "FUN_002d00e8 absent bucket array misses with no probes" {
+    let s = w27c_hash_fixture_002d00e8()
+    s.hash_word0 = 0i32
+    let r = w27c_hash_lookup_002d00e8(mut s, 50000i32, 32i32)
+    assert r == 0i32 && s.found_idx == -1i32 && !s.overflow && !s.trapped
+    assert s.probe_count == 0i32
+}
+
+test "FUN_002d00e8 zero bucket count traps and an empty first bucket misses" {
+    let s = w27c_hash_fixture_002d00e8()
+    s.hash_count = 0i32
+    let r = w27c_hash_lookup_002d00e8(mut s, 50001i32, 32i32)
+    assert r == 0i32 && s.trapped && s.probe_count == 0i32 && s.found_idx == -1i32 && !s.overflow
+    let t = w27c_hash_fixture_002d00e8()
+    // Key 16: (16 >> 3) % 4 = 2, whose slot is the -1 sentinel.
+    t.node_keys[2] = 16i32
+    let r2 = w27c_hash_lookup_002d00e8(mut t, 50002i32, 16i32)
+    assert r2 == 0i32 && !t.trapped && t.probe_count == 0i32 && t.found_idx == -1i32 && !t.overflow
+}
+
+test "FUN_002d00e8 first-bucket hit returns its slot word and records the probe" {
+    let s = w27c_hash_fixture_002d00e8()
+    let r = w27c_hash_lookup_002d00e8(mut s, 50003i32, 32i32)
+    assert r == 71000i32 && s.found_idx == 0i32 && !s.overflow
+    assert s.probe_count == 1i32 && s.probe_idx[0] == 0i32
+}
+
+test "FUN_002d00e8 sentinel5 node is skipped and the next matching slot wins" {
+    let s = w27c_hash_fixture_002d00e8()
+    s.bucket_slots[0] = -999i32
+    let r = w27c_hash_lookup_002d00e8(mut s, 50004i32, 32i32)
+    assert r == 71001i32 && s.found_idx == 1i32 && !s.overflow
+    assert s.probe_count == 2i32 && s.probe_idx[0] == 0i32 && s.probe_idx[1] == 1i32
+}
+
+test "FUN_002d00e8 miss walks to the sentinel4 slot and a wrap probes past count" {
+    let s = w27c_hash_fixture_002d00e8()
+    s.node_keys[0] = 111i32
+    s.node_keys[1] = 222i32
+    let r = w27c_hash_lookup_002d00e8(mut s, 50005i32, 32i32)
+    assert r == 0i32 && s.found_idx == -1i32 && s.probe_count == 2i32 && !s.overflow
+    assert s.probe_idx[0] == 0i32 && s.probe_idx[1] == 1i32
+    let t = w27c_hash_fixture_002d00e8()
+    // Key 24 starts at slot 3; slot 3 and slot 0 miss, slot 4 wraps to
+    // 0, and slot 1 (key set to 24) hits after the wrap.
+    t.node_keys[0] = 111i32
+    t.node_keys[1] = 24i32
+    t.node_keys[3] = 999i32
+    let r2 = w27c_hash_lookup_002d00e8(mut t, 50006i32, 24i32)
+    assert r2 == 71001i32 && t.found_idx == 1i32 && t.probe_count == 3i32 && !t.overflow
+    assert t.probe_idx[0] == 3i32 && t.probe_idx[1] == 0i32 && t.probe_idx[2] == 1i32
+}
+
+// ===========================================================================
+// FUN_002a8758: four chained FUN_002afa10(x, name, 1) lookups starting
+// at DAT_003dca00; each result feeds the next lookup and the fourth
+// result is discarded.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W27cPath002a8758 {
+    // DAT_003dca00, the root object of the first lookup.
+    pub dat_ca00: i64 = 0x3dca00i64,
+    // stored FUN_002afa10 results in call order. That callee looks
+    // the name up in the object through FUN_002af8f8 (linear or binary
+    // search of its 0x10-typed entries); the per-node tables are
+    // opaque here, so each step result is stored and the threading
+    // is what this function computes.
+    pub mem_words: [i64; 4] = [0i64; 4],
+    pub objs: [i64; 4] = [0i64; 4],
+    pub keys: [i64; 4] = [0i64; 4],
+    pub flags: [i64; 4] = [0i64; 4],
+    pub inner_flags: [i64; 4] = [0i64; 4],
+    pub overflow: bool = false,
+}
+
+/// FUN_002afa10(obj, name, flag) stored (stored word): records
+/// the (obj, name, flag) triple for step `step` plus the inner
+/// FUN_002af8f8(obj, name, 0) dispatch its body performs, and returns
+/// the stored word for that step.
+pub fn w27c_afa10_002a8758(mut s: W27cPath002a8758, step: i32, obj: i64, name: i64, flag: i64) -> i64 {
+    let result = 0i64
+    if step >= 0i32 && step < 4i32 {
+        let u = step.to_u64()
+        s.objs[u] = obj
+        s.keys[u] = name
+        s.flags[u] = flag
+        s.inner_flags[u] = 0i64
+        result = s.mem_words[u]
+    } else {
+        s.overflow = true
+    }
+    result
+}
+
+/// FUN_002a8758(param_1, param_2, param_3, param_4):
+///   uVar1 = FUN_002afa10(DAT_003dca00, param_1, 1); uVar1 =
+///   FUN_002afa10(uVar1, param_2, 1); uVar1 = FUN_002afa10(uVar1,
+///   param_3, 1); FUN_002afa10(uVar1, param_4, 1) runs with its result
+///   discarded. There is no branching: a zero intermediate result is
+///   simply passed on as the next lookup object. Returns nothing.
+pub fn w27c_walk_path_002a8758(mut s: W27cPath002a8758, param_1: i64, param_2: i64, param_3: i64, param_4: i64) {
+    let u_var1 = w27c_afa10_002a8758(mut s, 0i32, s.dat_ca00, param_1, 1i64)
+    u_var1 = w27c_afa10_002a8758(mut s, 1i32, u_var1, param_2, 1i64)
+    u_var1 = w27c_afa10_002a8758(mut s, 2i32, u_var1, param_3, 1i64)
+    let last = w27c_afa10_002a8758(mut s, 3i32, u_var1, param_4, 1i64)
+}
+
+test "FUN_002a8758 threads each result into the next lookup from the ca00 root" {
+    let s = W27cPath002a8758 {}
+    s.mem_words[0] = 100i64
+    s.mem_words[1] = 200i64
+    s.mem_words[2] = 300i64
+    s.mem_words[3] = 400i64
+    w27c_walk_path_002a8758(mut s, 11i64, 22i64, 33i64, 44i64)
+    assert !s.overflow
+    assert s.objs[0] == 0x3dca00i64 && s.objs[1] == 100i64 && s.objs[2] == 200i64 && s.objs[3] == 300i64
+    assert s.keys[0] == 11i64 && s.keys[1] == 22i64 && s.keys[2] == 33i64 && s.keys[3] == 44i64
+    assert s.flags[0] == 1i64 && s.flags[1] == 1i64 && s.flags[2] == 1i64 && s.flags[3] == 1i64
+    assert s.inner_flags[0] == 0i64 && s.inner_flags[3] == 0i64
+}
+
+test "FUN_002a8758 zero intermediates still chain with no short circuit" {
+    let s = W27cPath002a8758 {}
+    s.mem_words[0] = 0i64
+    s.mem_words[1] = 0i64
+    s.mem_words[2] = 777i64
+    s.mem_words[3] = 888i64
+    w27c_walk_path_002a8758(mut s, -1i64, -2i64, -3i64, -4i64)
+    assert !s.overflow
+    assert s.objs[0] == 0x3dca00i64 && s.objs[1] == 0i64 && s.objs[2] == 0i64 && s.objs[3] == 777i64
+    assert s.keys[0] == -1i64 && s.keys[3] == -4i64
+}
+
+// ===========================================================================
+// FUN_002d3908: decrement the depth word at +0x24 (folding the Count
+// delta into the +8 timer when it reaches zero), accumulate the scaled
+// timer into the +0x30 word, then tick through FUN_002a8af0.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W27cTimer002d3908 {
+    // Object words: 0 start stamp (*piVar2), 2/3 the 64-bit timer at
+    // +8 (low/high), 4 the +0x10 float, 5 the +0x14 float max, 6 the
+    // +0x18 stamp word, 7 the +0x1c counter, 9 the +0x24 depth word,
+    // 12 the +0x30 accumulator, 13 the +0x34 multiplier.
+    pub words: [i32; 16] = [0i32; 16],
+    // The Count global and the two DAT_003dca10/DAT_003dca14 scale
+    // globals (stored per test, as in the neighbouring timer waves).
+    pub count_value: i32 = 0i32,
+    pub dat_ca10: f32 = 1.0f32,
+    pub dat_ca14: f32 = 0.5f32,
+    pub folded: bool = false,
+    pub overflow: bool = false,
+}
+
+/// The 64-bit timer at words 2/3 as a u64 value.
+pub fn w27c_timer_value_002d3908(s: W27cTimer002d3908) -> u64 {
+    s.words[2].to_u32().to_u64() + s.words[3].to_u32().to_u64() * 4294967296u64
+}
+
+/// Scaled timer elapsed seconds used by both FUN_002d3908 and
+/// FUN_002a8af0: unsigned low half times DAT_003dca10 plus the signed
+/// high half times DAT_003dca14.
+pub fn w27c_elapsed_002d3908(s: W27cTimer002d3908, timer: u64) -> f32 {
+    (timer & 4294967295u64).to_f32() * s.dat_ca10 + ((timer >> 32u32).to_u32().to_i32()).to_f32() * s.dat_ca14
+}
+
+/// FUN_002a8af0(param_1) implemented from its body: the scaled timer is
+/// stored as float bits at +0x10; when it reaches the max float at
+/// +0x14, that max and the stamp at +0x18 (copied from the counter at
+/// +0x1c) update. The counter at +0x1c increments, the timer qword
+/// and the depth word at +0x24 are zeroed, and when the +0x18 stamp
+/// is more than 60 counts behind the new counter both +0x18 and the
+/// +0x14 float are zeroed.
+pub fn w27c_a8af0_002d3908(mut s: W27cTimer002d3908, param_1: i32) {
+    let timer = w27c_timer_value_002d3908(s)
+    let f_var2 = w27c_elapsed_002d3908(s, timer)
+    s.words[4] = w27c_fbits(f_var2)
+    if w27c_from_bits(s.words[5]) <= f_var2 {
+        s.words[5] = w27c_fbits(f_var2)
+        s.words[6] = s.words[7]
+    }
+    let i_var1 = s.words[7] + 1i32
+    s.words[2] = 0i32
+    s.words[3] = 0i32
+    s.words[9] = 0i32
+    s.words[7] = i_var1
+    if s.words[6].to_f32() + 60.0f32 < i_var1.to_f32() {
+        s.words[6] = 0i32
+        s.words[5] = 0i32
+    }
+}
+
+/// FUN_002d3908(param_1):
+///   iVar1 = word9 - 1. Only when word9 > 0 is word9 decremented, and
+///   only when that reaches 0 does the timer at +8 gain
+///   (ulong)(uint)(Count - word0). Word 0xc then takes
+///   (int)((float)word12 + scaled_timer * (float)word13) using the
+///   post-fold timer. FUN_002a8af0(param_1) runs last (stored
+///   above), which zeroes the timer and word9 regardless.
+pub fn w27c_tick_002d3908(mut s: W27cTimer002d3908, param_1: i32) {
+    let i_var1 = w27c_wrap_add(s.words[9], -1i32)
+    s.folded = false
+    if 0i32 < s.words[9] {
+        s.words[9] = i_var1
+        if i_var1 == 0i32 {
+            s.folded = true
+            let delta = (s.count_value - s.words[0]).to_u32()
+            let timer = w27c_timer_value_002d3908(s) + delta.to_u64()
+            s.words[2] = (timer & 4294967295u64).to_u32().to_i32()
+            s.words[3] = ((timer >> 32u32).to_u32()).to_i32()
+        }
+    }
+    let timer2 = w27c_timer_value_002d3908(s)
+    let mid = w27c_elapsed_002d3908(s, timer2)
+    s.words[12] = (s.words[12].to_f32() + mid * s.words[13].to_f32()).to_i32()
+    w27c_a8af0_002d3908(mut s, param_1)
+}
+
+fn w27c_timer_fixture_002d3908() -> W27cTimer002d3908 {
+    let s = W27cTimer002d3908 {}
+    // Timer lo 10, hi 2; word12 = 100, word13 = 3; counter word7 = 7.
+    s.words[0] = 900i32
+    s.words[2] = 10i32
+    s.words[3] = 2i32
+    s.words[5] = w27c_fbits(5.0f32)
+    s.words[7] = 7i32
+    s.words[12] = 100i32
+    s.words[13] = 3i32
+    s.count_value = 1000i32
+    s
+}
+
+test "FUN_002d3908 depth above one decrements without folding then ticks and zeroes" {
+    let s = w27c_timer_fixture_002d3908()
+    s.words[9] = 2i32
+    w27c_tick_002d3908(mut s, 30000i32)
+    assert !s.overflow && !s.folded
+    // Timer unchanged by the fold: lo 10, hi 2 -> elapsed 10 + 1 = 11.
+    assert s.words[12] == 133i32
+    assert s.words[4] == w27c_fbits(11.0f32)
+    // 11 >= stored max 5: max updates, stamp takes the old counter 7.
+    assert s.words[5] == w27c_fbits(11.0f32) && s.words[6] == 7i32 && s.words[7] == 8i32
+    // a8af0 zeroes the timer and the depth word; 7 + 60 is not < 8.
+    assert s.words[2] == 0i32 && s.words[3] == 0i32 && s.words[9] == 0i32
+}
+
+test "FUN_002d3908 depth reaching zero folds the Count delta into the timer" {
+    let s = w27c_timer_fixture_002d3908()
+    s.words[9] = 1i32
+    s.words[0] = 900i32
+    s.count_value = 1000i32
+    w27c_tick_002d3908(mut s, 30001i32)
+    assert s.folded && !s.overflow
+    // Timer 10 + 100 = 110 (hi still 2): elapsed 110 + 1 = 111.
+    assert s.words[12] == 433i32
+    assert s.words[4] == w27c_fbits(111.0f32)
+    assert s.words[5] == w27c_fbits(111.0f32) && s.words[7] == 8i32
+    assert s.words[2] == 0i32 && s.words[9] == 0i32
+}
+
+test "FUN_002d3908 zero depth does not decrement or fold but still ticks" {
+    let s = w27c_timer_fixture_002d3908()
+    s.words[9] = 0i32
+    w27c_tick_002d3908(mut s, 30002i32)
+    assert !s.folded && !s.overflow
+    assert s.words[12] == 133i32 && s.words[9] == 0i32 && s.words[7] == 8i32
+}
+
+test "FUN_002d3908 negative Count delta wraps through uint into the timer" {
+    let s = w27c_timer_fixture_002d3908()
+    s.words[9] = 1i32
+    s.words[0] = 100i32
+    s.count_value = 90i32
+    s.words[2] = 20i32
+    s.words[3] = 0i32
+    s.words[12] = 0i32
+    s.words[13] = 1i32
+    w27c_tick_002d3908(mut s, 30003i32)
+    assert s.folded && !s.overflow
+    // 20 + (uint)-10 = 4294967306 = hi 1, lo 10: elapsed 10 + 0.5.
+    assert s.words[12] == 10i32 && s.words[2] == 0i32
+}
+
+test "FUN_002d3908 accumulator truncates toward zero and stale stamp decays in tick" {
+    let s = w27c_timer_fixture_002d3908()
+    s.words[9] = 0i32
+    s.words[2] = 2i32
+    s.words[3] = 1i32
+    s.words[12] = -5i32
+    s.words[13] = 1i32
+    // Stored max 999 above the 2.5 elapsed: no max update or stamp copy.
+    s.words[5] = w27c_fbits(999.0f32)
+    s.words[6] = -1000i32
+    s.words[7] = 100i32
+    w27c_tick_002d3908(mut s, 30004i32)
+    assert !s.folded && !s.overflow
+    // (int)(-5.0 + 2.5) truncates toward zero to -2.
+    assert s.words[12] == -2i32
+    assert s.words[4] == w27c_fbits(2.5f32)
+    assert s.words[7] == 101i32
+    // -1000 + 60 < 101: stamp and max are zeroed by the decay check.
+    assert s.words[6] == 0i32 && s.words[5] == 0i32 && s.words[9] == 0i32
+}

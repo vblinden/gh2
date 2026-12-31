@@ -1,0 +1,1014 @@
+namespace gh.charart
+
+// Read-only access to the trailing ui.bin char_art section plus the
+// pure pose mathematics used by gh.charstage (tools/build_char_art.py;
+// exact layout in char_art_meta.blood and docs/char_clip_format.md).
+//
+// `g.char_art` holds the baked skinned character rigs: a 128-byte
+// "GHCH" header, rig/bone/mesh/texture/clip/track/binding tables,
+// an i16 remap blob (per rig+clip: track -> rig bone index), the
+// vertex buffer (28-byte records: f32 pos, i8x3 normal + pad, f32
+// uv, u8x4 skin weights), the u16 index buffer, milo_art-format
+// texture records (1024-byte RGBA palette + 8-bit indices), the
+// quantised clip keyframe blob (pos f32x3, quat s16x4, rot s16),
+// and the name table/blob.  Every accessor is a slice-based `_in`
+// core plus a thin Game wrapper, mirroring gh.meshart, so tests use
+// synthetic art slices and a Game without the section simply
+// returns sentinels (header_valid reports false on zeroed art).
+//
+// Matrices are flat column-major f32[12] in milo space (columns
+// X,Y,Z,T; component = axis*3 + row), composing as
+// world = parent_world * local and applying to column points.
+// Skinning per vertex: sum_i w_i * (pose_world_i * offset_i) * v.
+
+/// Rig role: the played song's guitarist outfit.
+pub const ROLE_GUITARIST: u32 = 0u32
+/// Rig role: the singer or keyboardist (band.bin).
+pub const ROLE_SINGER: u32 = 1u32
+/// Rig role: the bassist (metal_bass, guitar included).
+pub const ROLE_BASSIST: u32 = 2u32
+/// Rig role: the drummer (metal_drummer; the kit is a rig of its own).
+pub const ROLE_DRUMMER: u32 = 3u32
+/// Rig role: crowd male01 archetype.
+pub const ROLE_CROWD_MALE: u32 = 4u32
+/// Rig role: crowd female01 archetype.
+pub const ROLE_CROWD_FEMALE: u32 = 5u32
+
+/// Rig role: a venue's drum kit (variant = venue).
+pub const ROLE_KIT: u32 = 6u32
+/// Mesh hand variant: always drawn.
+pub const HAND_NONE: u32 = 0u32
+/// Mesh hand variant: clapping hands.
+pub const HAND_CLAP: u32 = 1u32
+/// Mesh hand variant: fists.
+pub const HAND_FIST: u32 = 2u32
+/// Mesh hand variant: devil-horns hands.
+pub const HAND_DEVIL: u32 = 3u32
+/// Mesh hand variant: lighter hands.
+pub const HAND_LIGHTER: u32 = 4u32
+
+/// Mesh flag: texture has translucent texels (draw alpha-blended).
+pub const MESH_FLAG_HAS_ALPHA: u32 = 1u32
+
+/// Track kinds (CharBonesSamples channel types we bake).
+pub const TRACK_POS: u32 = 0u32
+pub const TRACK_QUAT: u32 = 2u32
+pub const TRACK_ROTX: u32 = 3u32
+pub const TRACK_ROTY: u32 = 4u32
+pub const TRACK_ROTZ: u32 = 5u32
+
+fn rd_u32(art: [u8], off: u64) -> u32 {
+    art[off].to_u32() | (art[off + 1u64].to_u32() << 8u32) | (art[off + 2u64].to_u32() << 16u32) | (art[off + 3u64].to_u32() << 24u32)
+}
+
+fn rd_i32(art: [u8], off: u64) -> i32 {
+    rd_u32(art, off).to_i32()
+}
+
+fn rd_f32(art: [u8], off: u64) -> f32 {
+    std.f32.from_bits(rd_u32(art, off))
+}
+
+fn rd_u16(art: [u8], off: u64) -> u32 {
+    art[off].to_u32() | (art[off + 1u64].to_u32() << 8u32)
+}
+
+fn rd_i16(art: [u8], off: u64) -> i32 {
+    let v = rd_u16(art, off)
+    if v >= 32768u32 { v.to_i32() - 65536i32 } else { v.to_i32() }
+}
+
+fn rd_i8(art: [u8], off: u64) -> i32 {
+    let b = art[off].to_u32()
+    if b >= 128u32 { b.to_i32() - 256i32 } else { b.to_i32() }
+}
+
+// Header words: byte offsets of the counts and table positions. Every
+// pack (the char_art section, and the ones in band.bin) brings its own.
+const H_RIGS: u64 = 8u64
+const H_BONES: u64 = 12u64
+const H_MESHES: u64 = 16u64
+const H_VERTS: u64 = 20u64
+const H_INDICES: u64 = 24u64
+const H_TEXS: u64 = 28u64
+const H_CLIPS: u64 = 32u64
+const H_NAMES: u64 = 40u64
+const H_NAME_TABLE: u64 = 48u64
+const H_RIG_TABLE: u64 = 52u64
+const H_BONE_TABLE: u64 = 56u64
+const H_MESH_TABLE: u64 = 60u64
+const H_TEX_TABLE: u64 = 64u64
+const H_CLIP_TABLE: u64 = 68u64
+const H_TRACK_TABLE: u64 = 72u64
+const H_BIND_TABLE: u64 = 76u64
+const H_VERT_TABLE: u64 = 84u64
+const H_INDEX_TABLE: u64 = 88u64
+const H_STRAND_TABLE: u64 = 104u64
+const H_HAIR_POINT_TABLE: u64 = 108u64
+
+fn hdr(art: [u8], word: u64) -> u64 {
+    if art.len() < char_art_meta.HEADER_BYTES { return 0u64 }
+    rd_u32(art, word).to_u64()
+}
+
+/// True when `art` starts with a GHCH header of the current version
+/// (false on the zeroed buffer of a Game without the art).
+pub fn header_valid_in(art: [u8]) -> bool {
+    if art.len() < char_art_meta.HEADER_BYTES { return false }
+    if art[0u64] != 'G' || art[1u64] != 'H' || art[2u64] != 'C' || art[3u64] != 'H' { return false }
+    if rd_u32(art, 4u64).to_u64() != char_art_meta.VERSION { return false }
+    hdr(art, H_RIGS) > 0u64
+}
+
+/// header_valid_in on `g.char_art`.
+pub fn header_valid(g: gh.Game) -> bool {
+    header_valid_in(g.char_art)
+}
+
+// ---- rigs ---------------------------------------------------------------
+
+fn rig_valid(art: [u8], rig: u32) -> bool {
+    if rig.to_u64() >= hdr(art, H_RIGS) { return false }
+    hdr(art, H_RIG_TABLE) + rig.to_u64() * char_art_meta.RIG_STRIDE + char_art_meta.RIG_STRIDE <= art.len()
+}
+
+fn rig_off(art: [u8], rig: u32) -> u64 {
+    hdr(art, H_RIG_TABLE) + rig.to_u64() * char_art_meta.RIG_STRIDE
+}
+
+fn rig_u32_in(art: [u8], rig: u32, field: u64) -> u32 {
+    if !rig_valid(art, rig) { return 0u32 }
+    rd_u32(art, rig_off(art, rig) + field)
+}
+
+/// Role (ROLE_*) of rig `rig`, or 0 out of range.
+pub fn rig_role_in(art: [u8], rig: u32) -> u32 {
+    rig_u32_in(art, rig, 0u64)
+}
+
+/// Variant of rig `rig`: status sprite index for guitarists, 0 else.
+pub fn rig_variant_in(art: [u8], rig: u32) -> i32 {
+    rd_i32(art, rig_off(art, rig) + 4u64)
+}
+
+/// First global bone index of rig `rig`.
+pub fn rig_bone_start_in(art: [u8], rig: u32) -> u32 {
+    rig_u32_in(art, rig, 8u64)
+}
+
+/// Bone count of rig `rig`.
+pub fn rig_bone_count_in(art: [u8], rig: u32) -> u32 {
+    rig_u32_in(art, rig, 12u64)
+}
+
+/// First global mesh index of rig `rig`.
+pub fn rig_mesh_start_in(art: [u8], rig: u32) -> u32 {
+    rig_u32_in(art, rig, 16u64)
+}
+
+/// Mesh count of rig `rig`.
+pub fn rig_mesh_count_in(art: [u8], rig: u32) -> u32 {
+    rig_u32_in(art, rig, 20u64)
+}
+
+/// First rig-clip binding index of rig `rig`.
+pub fn rig_bind_start_in(art: [u8], rig: u32) -> u32 {
+    rig_u32_in(art, rig, 28u64)
+}
+
+/// Rig-clip binding count of rig `rig`.
+pub fn rig_bind_count_in(art: [u8], rig: u32) -> u32 {
+    rig_u32_in(art, rig, 32u64)
+}
+
+/// Bind-pose height (milo units) of rig `rig`.
+pub fn rig_height_in(art: [u8], rig: u32) -> f32 {
+    if !rig_valid(art, rig) { return 0.0 }
+    rd_f32(art, rig_off(art, rig) + 40u64)
+}
+
+/// Index of the rig with `role` and `variant` (guitarist variant =
+/// status sprite index; other roles use variant 0), or -1.
+pub fn find_rig_in(art: [u8], role: u32, variant: i32) -> i32 {
+    if !header_valid_in(art) { return -1i32 }
+    let i = 0u32
+    while i.to_u64() < hdr(art, H_RIGS) {
+        if rig_role_in(art, i) == role && rig_variant_in(art, i) == variant {
+            return i.to_i32()
+        }
+        i += 1u32
+    }
+    -1i32
+}
+
+// ---- bones --------------------------------------------------------------
+
+fn bone_valid(art: [u8], bone: u32) -> bool {
+    if bone.to_u64() >= hdr(art, H_BONES) { return false }
+    hdr(art, H_BONE_TABLE) + bone.to_u64() * char_art_meta.BONE_STRIDE + char_art_meta.BONE_STRIDE <= art.len()
+}
+
+fn bone_off(art: [u8], bone: u32) -> u64 {
+    hdr(art, H_BONE_TABLE) + bone.to_u64() * char_art_meta.BONE_STRIDE
+}
+
+/// Parent rig-local bone index of rig-local bone `local` (-1 = root),
+/// or -1 out of range.
+pub fn bone_parent_in(art: [u8], rig: u32, local: u32) -> i32 {
+    if local >= rig_bone_count_in(art, rig) { return -1i32 }
+    let bone = rig_bone_start_in(art, rig) + local
+    if !bone_valid(art, bone) { return -1i32 }
+    rd_i32(art, bone_off(art, bone))
+}
+
+/// Bind-local matrix component `comp` (0..11, columns X,Y,Z,T) of
+/// rig-local bone `local`, or 0 out of range / component.
+pub fn bone_local_in(art: [u8], rig: u32, local: u32, comp: u32) -> f32 {
+    if comp >= 12u32 || local >= rig_bone_count_in(art, rig) { return 0.0 }
+    let bone = rig_bone_start_in(art, rig) + local
+    if !bone_valid(art, bone) { return 0.0 }
+    rd_f32(art, bone_off(art, bone) + 8u64 + comp.to_u64() * 4u64)
+}
+
+/// Bind-local matrix of rig-local bone `local` as flat columns.
+pub fn bone_local_cols_in(art: [u8], rig: u32, local: u32) -> [f32; 12] {
+    let c: [f32; 12] = [0.0f32; 12]
+    let i = 0u64
+    while i < 12u64 {
+        c[i] = bone_local_in(art, rig, local, i.to_u32())
+        i += 1u64
+    }
+    c
+}
+
+/// Whether two rig bones, in packs of their own, have the same name.
+pub fn same_bone_in(a: [u8], rig_a: u32, bone_a: u32, b: [u8], rig_b: u32, bone_b: u32) -> bool {
+    let (oa, na) = bone_name_at(a, rig_a, bone_a)
+    let (ob, nb) = bone_name_at(b, rig_b, bone_b)
+    if na != nb || na == 0u64 { return false }
+    for k in 0..na { if a[oa + k] != b[ob + k] { return false } }
+    true
+}
+
+/// Where the name of a rig bone lies in `art`, and its length (0 = none).
+fn bone_name_at(art: [u8], rig: u32, local: u32) -> (u64, u64) {
+    let bone = rig_bone_start_in(art, rig) + local
+    if !bone_valid(art, bone) { return (0u64, 0u64) }
+    let id = rd_u32(art, bone_off(art, bone) + 4u64).to_u64()
+    if id >= hdr(art, H_NAMES) { return (0u64, 0u64) }
+    let rec = hdr(art, H_NAME_TABLE) + id * 8u64
+    let off = rd_u32(art, rec).to_u64()
+    let n = rd_u32(art, rec + 4u64).to_u64()
+    if off + n > art.len() { (0u64, 0u64) } else { (off, n) }
+}
+
+/// Rig-local index of the bone named `name`, or -1.
+pub fn find_bone_in(art: [u8], rig: u32, name: str) -> i32 {
+    let want = std.bytes.of_str(name)
+    for i in 0..rig_bone_count_in(art, rig) {
+        let (off, n) = bone_name_at(art, rig, i)
+        if n != want.len() || n == 0u64 { continue }
+        let same = true
+        for k in 0..want.len() { if art[off + k] != want[k] { same = false } }
+        if same { return i.to_i32() }
+    }
+    -1i32
+}
+
+// ---- meshes -------------------------------------------------------------
+
+fn mesh_valid(art: [u8], mesh: u32) -> bool {
+    if mesh.to_u64() >= hdr(art, H_MESHES) { return false }
+    hdr(art, H_MESH_TABLE) + mesh.to_u64() * char_art_meta.MESH_STRIDE + char_art_meta.MESH_STRIDE <= art.len()
+}
+
+fn mesh_off(art: [u8], mesh: u32) -> u64 {
+    hdr(art, H_MESH_TABLE) + mesh.to_u64() * char_art_meta.MESH_STRIDE
+}
+
+fn mesh_u32_in(art: [u8], mesh: u32, field: u64) -> u32 {
+    if !mesh_valid(art, mesh) { return 0u32 }
+    rd_u32(art, mesh_off(art, mesh) + field)
+}
+
+/// First global vertex index of mesh `mesh`.
+pub fn mesh_vert_start_in(art: [u8], mesh: u32) -> u32 {
+    mesh_u32_in(art, mesh, 0u64)
+}
+
+/// Vertex count of mesh `mesh`.
+pub fn mesh_vert_count_in(art: [u8], mesh: u32) -> u32 {
+    mesh_u32_in(art, mesh, 4u64)
+}
+
+/// First global index-buffer entry of mesh `mesh`.
+pub fn mesh_index_start_in(art: [u8], mesh: u32) -> u32 {
+    mesh_u32_in(art, mesh, 8u64)
+}
+
+/// Index count of mesh `mesh`.
+pub fn mesh_index_count_in(art: [u8], mesh: u32) -> u32 {
+    mesh_u32_in(art, mesh, 12u64)
+}
+
+/// Palette bone (rig-local index) in slot `slot` (0..3) of mesh
+/// `mesh`, or -1 for an empty slot / out of range.
+pub fn mesh_palette_in(art: [u8], mesh: u32, slot: u32) -> i32 {
+    if slot >= 4u32 || !mesh_valid(art, mesh) { return -1i32 }
+    rd_i32(art, mesh_off(art, mesh) + 16u64 + slot.to_u64() * 4u64)
+}
+
+/// Offset-matrix component `comp` (0..11) of palette slot `slot`
+/// (0..3) of mesh `mesh`, or 0 out of range.
+pub fn mesh_offset_in(art: [u8], mesh: u32, slot: u32, comp: u32) -> f32 {
+    if slot >= 4u32 || comp >= 12u32 || !mesh_valid(art, mesh) { return 0.0 }
+    rd_f32(art, mesh_off(art, mesh) + 32u64 + slot.to_u64() * 48u64 + comp.to_u64() * 4u64)
+}
+
+/// Offset matrix of palette slot `slot` of mesh `mesh` (flat cols).
+pub fn mesh_offset_cols_in(art: [u8], mesh: u32, slot: u32) -> [f32; 12] {
+    let c: [f32; 12] = [0.0f32; 12]
+    let i = 0u32
+    while i < 12u32 {
+        c[i] = mesh_offset_in(art, mesh, slot, i)
+        i += 1u32
+    }
+    c
+}
+
+/// char_art texture id of mesh `mesh` (-1 = none / out of range).
+pub fn mesh_tex_id_in(art: [u8], mesh: u32) -> i32 {
+    if !mesh_valid(art, mesh) { return -1i32 }
+    rd_i32(art, mesh_off(art, mesh) + 224u64)
+}
+
+/// Flags of mesh `mesh` (bit0: texture has translucent texels).
+pub fn mesh_flags_in(art: [u8], mesh: u32) -> u32 {
+    mesh_u32_in(art, mesh, 228u64)
+}
+
+/// Hand variant of mesh `mesh` (HAND_*; 0 = always drawn).
+pub fn mesh_variant_in(art: [u8], mesh: u32) -> u32 {
+    mesh_u32_in(art, mesh, 232u64)
+}
+
+// ---- vertices / indices -------------------------------------------------
+
+fn vert_valid(art: [u8], vert: u32) -> bool {
+    if vert.to_u64() >= hdr(art, H_VERTS) { return false }
+    hdr(art, H_VERT_TABLE) + vert.to_u64() * char_art_meta.VERTEX_STRIDE + char_art_meta.VERTEX_STRIDE <= art.len()
+}
+
+fn vert_off(art: [u8], vert: u32) -> u64 {
+    hdr(art, H_VERT_TABLE) + vert.to_u64() * char_art_meta.VERTEX_STRIDE
+}
+
+/// One vertex: position and normal in the mesh's own space, texture
+/// coordinates (material repeat applied) and the four palette weights.
+@derive(Copy)
+pub struct Vert {
+    pub x: f32, pub y: f32, pub z: f32,
+    pub nx: f32, pub ny: f32, pub nz: f32,
+    pub u: f32, pub v: f32,
+    pub w: [f32; 4],
+}
+
+/// Global vertex `vert`; all zero out of range.
+pub fn vert_in(art: [u8], vert: u32) -> Vert {
+    if !vert_valid(art, vert) {
+        return Vert { x: 0.0, y: 0.0, z: 0.0, nx: 0.0, ny: 1.0, nz: 0.0, u: 0.0, v: 0.0, w: [0.0f32; 4] }
+    }
+    let r = art[vert_off(art, vert)..vert_off(art, vert) + char_art_meta.VERTEX_STRIDE]
+    Vert {
+        x: rd_f32(r, 0u64), y: rd_f32(r, 4u64), z: rd_f32(r, 8u64),
+        nx: rd_i8(r, 12u64).to_f32() / 127.0, ny: rd_i8(r, 13u64).to_f32() / 127.0, nz: rd_i8(r, 14u64).to_f32() / 127.0,
+        u: rd_f32(r, 16u64), v: rd_f32(r, 20u64),
+        w: [r[24u64].to_f32() / 255.0, r[25u64].to_f32() / 255.0, r[26u64].to_f32() / 255.0, r[27u64].to_f32() / 255.0],
+    }
+}
+
+/// The mesh-local vertices of the triangle at global index entry `idx`.
+pub fn tri_in(art: [u8], idx: u32) -> (u32, u32, u32) {
+    let o = hdr(art, H_INDEX_TABLE) + idx.to_u64() * 2u64
+    if idx.to_u64() + 3u64 > hdr(art, H_INDICES) || o + 6u64 > art.len() { return (0u32, 0u32, 0u32) }
+    (rd_u16(art, o), rd_u16(art, o + 2u64), rd_u16(art, o + 4u64))
+}
+
+// ---- hair ---------------------------------------------------------------
+
+/// A hair strand (CharHair): the shared coefficients and the direction it
+/// is styled in, as a rotation from bone `parent` (-1 = the rig).
+@derive(Copy)
+pub struct Strand {
+    pub point_start: u32,
+    pub point_count: u32,
+    pub parent: i32,
+    pub stiffness: f32,
+    pub torsion: f32,
+    pub inertia: f32,
+    pub gravity: f32,
+    pub weight: f32,
+    pub friction: f32,
+    pub root: [f32; 12],
+}
+
+/// The end of one strand bone. `collide`: 0 plane, 1 sphere, 2 inside a
+/// sphere, 3 cylinder, around bone `with` (-1 = nothing).
+@derive(Copy)
+pub struct HairPoint {
+    pub bone: u32,
+    pub length: f32,
+    pub collide: u32,
+    pub with: i32,
+    pub radius: f32,
+    pub align: f32,
+}
+
+/// First strand and strand count of rig `rig`.
+pub fn rig_strands_in(art: [u8], rig: u32) -> (u32, u32) {
+    if !rig_valid(art, rig) { return (0u32, 0u32) }
+    (rd_u32(art, rig_off(art, rig) + 48u64), rd_u32(art, rig_off(art, rig) + 52u64))
+}
+
+pub fn strand_in(art: [u8], strand: u32) -> Strand {
+    let o = hdr(art, H_STRAND_TABLE) + strand.to_u64() * char_art_meta.STRAND_STRIDE
+    let root = mat12_identity()
+    for k in 0..9u64 { root[k] = rd_f32(art, o + 36u64 + k * 4u64) }
+    Strand {
+        point_start: rd_u32(art, o), point_count: rd_u32(art, o + 4u64), parent: rd_i32(art, o + 8u64),
+        stiffness: rd_f32(art, o + 12u64), torsion: rd_f32(art, o + 16u64), inertia: rd_f32(art, o + 20u64),
+        gravity: rd_f32(art, o + 24u64), weight: rd_f32(art, o + 28u64), friction: rd_f32(art, o + 32u64), root: root,
+    }
+}
+
+pub fn hair_point_in(art: [u8], point: u32) -> HairPoint {
+    let o = hdr(art, H_HAIR_POINT_TABLE) + point.to_u64() * char_art_meta.HAIR_POINT_STRIDE
+    HairPoint {
+        bone: rd_u32(art, o), length: rd_f32(art, o + 4u64), collide: rd_u32(art, o + 8u64),
+        with: rd_i32(art, o + 12u64), radius: rd_f32(art, o + 16u64), align: rd_f32(art, o + 20u64),
+    }
+}
+
+// ---- textures -----------------------------------------------------------
+
+fn texrec_valid(art: [u8], tex: u32) -> bool {
+    if tex.to_u64() >= hdr(art, H_TEXS) { return false }
+    hdr(art, H_TEX_TABLE) + tex.to_u64() * char_art_meta.TEXREC_STRIDE + char_art_meta.TEXREC_STRIDE <= art.len()
+}
+
+/// Fill `tex` with char texture `idx` from `art` (milo_art record
+/// format: 1024-byte RGBA palette + 8-bit indices).  Leaves an
+/// invalid texture for out-of-range ids / short buffers.
+pub fn tex_into(mut tex: gh.r3d.TexImage, art: [u8], idx: i32) {
+    tex.data = []
+    tex.w = 0u32
+    tex.h = 0u32
+    tex.format = gh.r3d.TEX_NONE
+    tex.pixel_offset = 1024u64
+    tex.palette_stride = 4u32
+    if idx < 0i32 { return }
+    let t = idx.to_u32()
+    if !texrec_valid(art, t) { return }
+    let o = hdr(art, H_TEX_TABLE) + t.to_u64() * char_art_meta.TEXREC_STRIDE
+    let data_off = rd_u32(art, o).to_u64()
+    let w = rd_u32(art, o + 4u64)
+    let h = rd_u32(art, o + 8u64)
+    let stride = rd_u32(art, o + 12u64).to_u64()
+    if data_off + stride > art.len() || stride < 1024u64 { return }
+    gh.r3d.tex_indexed_into(mut tex, art[data_off..data_off + stride], w, h, 1024u64, 4u32)
+}
+
+// ---- clips / tracks / bindings ------------------------------------------
+
+fn clip_valid(art: [u8], clip: u32) -> bool {
+    if clip.to_u64() >= hdr(art, H_CLIPS) { return false }
+    hdr(art, H_CLIP_TABLE) + clip.to_u64() * char_art_meta.CLIP_STRIDE + char_art_meta.CLIP_STRIDE <= art.len()
+}
+
+fn clip_off(art: [u8], clip: u32) -> u64 {
+    hdr(art, H_CLIP_TABLE) + clip.to_u64() * char_art_meta.CLIP_STRIDE
+}
+
+/// Track count of clip `clip`.
+pub fn clip_track_count_in(art: [u8], clip: u32) -> u32 {
+    if !clip_valid(art, clip) { return 0u32 }
+    rd_u32(art, clip_off(art, clip) + 8u64)
+}
+
+/// First global track index of clip `clip`.
+pub fn clip_track_start_in(art: [u8], clip: u32) -> u32 {
+    if !clip_valid(art, clip) { return 0u32 }
+    rd_u32(art, clip_off(art, clip) + 4u64)
+}
+
+/// Hand variant (HAND_*) the clip's enter event selects (crowd).
+pub fn clip_hand_in(art: [u8], clip: u32) -> u32 {
+    if !clip_valid(art, clip) { return HAND_NONE }
+    rd_u32(art, clip_off(art, clip) + 12u64)
+}
+
+/// Clip length in beats (end - start frames).
+pub fn clip_beats_in(art: [u8], clip: u32) -> f32 {
+    if !clip_valid(art, clip) { return 0.0 }
+    rd_f32(art, clip_off(art, clip) + 16u64)
+}
+
+/// Authored tempo of clip `clip` in beats per second.
+pub fn clip_bps_in(art: [u8], clip: u32) -> f32 {
+    if !clip_valid(art, clip) { return 0.0 }
+    rd_f32(art, clip_off(art, clip) + 20u64)
+}
+
+/// Hands that hold the guitar during clip `clip` (its left.weight and
+/// right.weight flags): bit 0 left, bit 1 right.
+pub fn clip_ik_in(art: [u8], clip: u32) -> u32 {
+    if !clip_valid(art, clip) { return 0u32 }
+    rd_u32(art, clip_off(art, clip) + 24u64)
+}
+
+/// Duration of clip `clip` in ms at `beats_per_sec` (authored tempo
+/// when 0).  Ping-pong looping plays it forwards then backwards.
+pub fn clip_duration_ms_in(art: [u8], clip: u32, beats_per_sec: f32) -> u32 {
+    let bps = if beats_per_sec > 0.0 { beats_per_sec } else { clip_bps_in(art, clip) }
+    if bps <= 0.0 { return 0u32 }
+    (clip_beats_in(art, clip) * 1000.0 / bps + 0.5).to_u32()
+}
+
+fn track_valid(art: [u8], track: u32) -> bool {
+    hdr(art, H_TRACK_TABLE) + track.to_u64() * char_art_meta.TRACK_STRIDE + char_art_meta.TRACK_STRIDE <= art.len()
+}
+
+fn track_off(art: [u8], track: u32) -> u64 {
+    hdr(art, H_TRACK_TABLE) + track.to_u64() * char_art_meta.TRACK_STRIDE
+}
+
+/// Kind (TRACK_*) of global track `track`.
+pub fn track_type_in(art: [u8], track: u32) -> u32 {
+    if !track_valid(art, track) { return 0u32 }
+    rd_u32(art, track_off(art, track) + 4u64)
+}
+
+/// Key count of global track `track` (1 = static track).
+pub fn track_key_count_in(art: [u8], track: u32) -> u32 {
+    if !track_valid(art, track) { return 0u32 }
+    rd_u32(art, track_off(art, track) + 12u64)
+}
+
+fn track_data_off_in(art: [u8], track: u32) -> u64 {
+    rd_u32(art, track_off(art, track) + 8u64).to_u64()
+}
+
+/// One dequantised key of global track `track` (pos / quat / rot
+/// encoding by track kind; see track_sample_in).
+fn track_key_in(art: [u8], track: u32, k: u32) -> (f32, f32, f32, f32) {
+    let ty = track_type_in(art, track)
+    let stride = if ty == TRACK_POS { 12u64 } else if ty == TRACK_QUAT { 8u64 } else { 2u64 }
+    let o = track_data_off_in(art, track) + k.to_u64() * stride
+    if ty == TRACK_POS {
+        if o + 12u64 > art.len() { return (0.0, 0.0, 0.0, 0.0) }
+        (rd_f32(art, o), rd_f32(art, o + 4u64), rd_f32(art, o + 8u64), 0.0)
+    } else if ty == TRACK_QUAT {
+        if o + 8u64 > art.len() { return (0.0, 0.0, 0.0, 1.0) }
+        (rd_i16(art, o).to_f32() / 32767.0, rd_i16(art, o + 2u64).to_f32() / 32767.0, rd_i16(art, o + 4u64).to_f32() / 32767.0, rd_i16(art, o + 6u64).to_f32() / 32767.0)
+    } else {
+        if o + 2u64 > art.len() { return (0.0, 0.0, 0.0, 0.0) }
+        (rd_i16(art, o).to_f32() / 1638.4, 0.0, 0.0, 0.0)
+    }
+}
+
+/// Sampled value of global track `track` at normalised phase `t`
+/// (0..1 over the clip): pos -> (x,y,z,0), quat -> (x,y,z,w)
+/// (not normalised; the pose step normalises), rot -> (angle,0,0,0).
+pub fn track_sample_in(art: [u8], track: u32, t: f32) -> (f32, f32, f32, f32) {
+    if !track_valid(art, track) { return (0.0, 0.0, 0.0, 0.0) }
+    let kc = track_key_count_in(art, track)
+    if kc == 0u32 { return (0.0, 0.0, 0.0, 0.0) }
+    if kc == 1u32 { return track_key_in(art, track, 0u32) }
+    let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let x = tc * (kc - 1).to_f32()
+    let i = x.to_u32()
+    if i >= kc - 1u32 { return track_key_in(art, track, kc - 1u32) }
+    let f = x - i.to_f32()
+    let a = track_key_in(art, track, i)
+    let b = track_key_in(art, track, i + 1u32)
+    (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f, a.2 + (b.2 - a.2) * f, a.3 + (b.3 - a.3) * f)
+}
+
+/// Rig-local bone index that track `track_local` of clip `clip`
+/// drives in rig `rig` (from the rig-clip binding remap), or -1
+/// when the rig has no binding for the clip, the bone is absent
+/// in this rig, or indices are out of range.
+pub fn binding_bone_in(art: [u8], rig: u32, clip: u32, track_local: u32) -> i32 {
+    if !rig_valid(art, rig) || !clip_valid(art, clip) { return -1i32 }
+    let start = rig_bind_start_in(art, rig)
+    let count = rig_bind_count_in(art, rig)
+    let bi = 0u32
+    while bi < count {
+        let o = hdr(art, H_BIND_TABLE) + (start + bi).to_u64() * char_art_meta.BIND_STRIDE
+        if o + char_art_meta.BIND_STRIDE > art.len() { return -1i32 }
+        if rd_u32(art, o) == clip {
+            if track_local >= rd_u32(art, o + 4u64) { return -1i32 }
+            let ro = rd_u32(art, o + 8u64).to_u64() + track_local.to_u64() * 2u64
+            if ro + 2u64 > art.len() { return -1i32 }
+            return rd_i16(art, ro)
+        }
+        bi += 1u32
+    }
+    -1i32
+}
+
+// ---- pose mathematics (pure) --------------------------------------------
+
+/// Identity affine (flat columns).
+pub fn mat12_identity() -> [f32; 12] {
+    [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+}
+
+/// Apply `b` first, then `a`: out = a * b (flat column affines).
+/// Element (row r, col c) is stored at c*3+r; translation at 9+r.
+pub fn mat12_mul(a: [f32; 12], b: [f32; 12]) -> [f32; 12] {
+    let out: [f32; 12] = [0.0f32; 12]
+    let i = 0u64
+    while i < 3u64 {
+        let j = 0u64
+        while j < 3u64 {
+            // out(i,j) = sum_k a(i,k)*b(k,j)
+            out[j * 3u64 + i] = a[0u64 * 3u64 + i] * b[j * 3u64 + 0u64]
+                + a[1u64 * 3u64 + i] * b[j * 3u64 + 1u64]
+                + a[2u64 * 3u64 + i] * b[j * 3u64 + 2u64]
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let r = 0u64
+    while r < 3u64 {
+        out[9u64 + r] = a[0u64 * 3u64 + r] * b[9u64]
+            + a[1u64 * 3u64 + r] * b[10u64]
+            + a[2u64 * 3u64 + r] * b[11u64]
+            + a[9u64 + r]
+        r += 1u64
+    }
+    out
+}
+
+/// Apply affine `m` to milo point (x,y,z).
+pub fn mat12_point(m: [f32; 12], x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    (m[0u64] * x + m[3u64] * y + m[6u64] * z + m[9u64],
+     m[1u64] * x + m[4u64] * y + m[7u64] * z + m[10u64],
+     m[2u64] * x + m[5u64] * y + m[8u64] * z + m[11u64])
+}
+
+/// Apply only the rotation part of `m` to milo direction (x,y,z).
+pub fn mat12_dir(m: [f32; 12], x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    (m[0u64] * x + m[3u64] * y + m[6u64] * z,
+     m[1u64] * x + m[4u64] * y + m[7u64] * z,
+     m[2u64] * x + m[5u64] * y + m[8u64] * z)
+}
+
+/// Rotation matrix (flat columns, zero translation) of quaternion
+/// (x,y,z,w), column-vector convention; identity for a zero quat.
+pub fn quat_to_mat12(x: f32, y: f32, z: f32, w: f32) -> [f32; 12] {
+    let n2 = x * x + y * y + z * z + w * w
+    if n2 < 1e-12 { return mat12_identity() }
+    let inv = 1.0 / std.f32.sqrt(n2)
+    let (x, y, z, w) = (x * inv, y * inv, z * inv, w * inv)
+    // R rows:
+    // [1-2(y2+z2), 2(xy-zw),   2(xz+yw)]
+    // [2(xy+zw),   1-2(x2+z2), 2(yz-xw)]
+    // [2(xz-yw),   2(yz+xw),   1-2(x2+y2)]
+    // stored as columns: col0=(R00,R10,R20), col1=(R01,R11,R21),
+    // col2=(R02,R12,R22).
+    [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w),
+     2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w),
+     2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y),
+     0.0, 0.0, 0.0]
+}
+
+/// Single-axis rotation (flat columns, zero translation) about milo
+/// axis 0 (x), 1 (y) or 2 (z) by `a` radians (right-hand rule).
+pub fn axis_rot_mat12(axis: u32, a: f32) -> [f32; 12] {
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    if axis == 0u32 {
+        // cols: (1,0,0), (0,c,s), (0,-s,c)
+        return [1.0, 0.0, 0.0, 0.0, c, s, 0.0, -s, c, 0.0, 0.0, 0.0]
+    }
+    if axis == 1u32 {
+        // cols: (c,0,-s), (0,1,0), (s,0,c)
+        return [c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c, 0.0, 0.0, 0.0]
+    }
+    // cols: (c,s,0), (-s,c,0), (0,0,1)
+    [c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+}
+
+/// Ping-pong loop phase in [0,1] for a clip of `dur_ms` looping
+/// forwards then backwards, offset by `offset_ms` (per-instance
+/// phase scatter).  Zero duration yields phase 0.
+pub fn pingpong_phase(anim_ms: u32, dur_ms: u32, offset_ms: u32) -> f32 {
+    if dur_ms == 0u32 { return 0.0 }
+    let cycle = dur_ms * 2u32
+    let p = (anim_ms + offset_ms) % cycle
+    let q = if p > dur_ms { cycle - p } else { p }
+    q.to_f32() / dur_ms.to_f32()
+}
+
+/// Ambient term of the fixed character light (vertex-colour shade
+/// floor): high enough that dark outfits (black tees/jeans) still
+/// read against the dark venue backdrops.
+pub const SHADE_AMBIENT: f32 = 0.86
+
+/// Shade (0.86..1.0, multiplied into the texture texel as the
+/// vertex colour) for a skinned normal given in r3d space
+/// (x right, y up, z toward the audience camera): a fixed key light
+/// from upper front-left (-0.35, 0.75, +0.55) plus a small rim term
+/// for back-facing normals so turned edges/crowd backs separate
+/// from the backdrop instead of going flat black.  The +z key term
+/// is load-bearing: camera-facing surfaces have r3d normals with
+/// +z, so a -z key (the old rig) left every front face at the
+/// ambient floor and the band read dim/flat.
+pub fn shade_for_normal_r3d(nx: f32, ny: f32, nz: f32) -> f32 {
+    let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+    if len < 1e-6 { return SHADE_AMBIENT }
+    let ux = nx / len
+    let uy = ny / len
+    let uz = nz / len
+    let dot = ux * -0.35 + uy * 0.75 + uz * 0.55
+    let diff = if dot > 0.0 { dot } else { 0.0 }
+    let rim = if uz < 0.0 { -uz * 0.10 } else { 0.0 }
+    let shade = SHADE_AMBIENT + 0.24 * diff + rim
+    if shade > 1.0 { 1.0 } else { shade }
+}
+
+/// Shade for a normal in milo space (x right, y forward/stage,
+/// z up): the camera-facing (audience) side of a performer is
+/// milo -y, which maps to r3d +z in shade_for_normal_r3d.
+pub fn shade_for_normal_milo(nx: f32, ny: f32, nz: f32) -> f32 {
+    // milo (x, y_fwd, z_up) -> r3d (x, z_up, -y_fwd)
+    shade_for_normal_r3d(nx, nz, -ny)
+}
+
+fn put_u32(mut art: [u8], off: u64, v: u32) {
+    art[off] = (v & 255u32).to_u8()
+    art[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    art[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    art[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+/// Header of a pack laid out like the char_art section, for tests.
+pub fn write_header(mut art: [u8]) {
+    art[0u64] = 'G'
+    art[1u64] = 'H'
+    art[2u64] = 'C'
+    art[3u64] = 'H'
+    put_u32(mut art, 4u64, char_art_meta.VERSION.to_u32())
+    put_u32(mut art, H_RIGS, char_art_meta.RIG_COUNT.to_u32())
+    put_u32(mut art, H_BONES, char_art_meta.BONE_COUNT.to_u32())
+    put_u32(mut art, H_MESHES, char_art_meta.MESH_COUNT.to_u32())
+    put_u32(mut art, H_VERTS, char_art_meta.VERT_COUNT.to_u32())
+    put_u32(mut art, H_INDICES, char_art_meta.INDEX_COUNT.to_u32())
+    put_u32(mut art, H_TEXS, char_art_meta.TEX_COUNT.to_u32())
+    put_u32(mut art, H_CLIPS, char_art_meta.CLIP_COUNT.to_u32())
+    put_u32(mut art, H_RIG_TABLE, char_art_meta.RIG_OFF.to_u32())
+    put_u32(mut art, H_BONE_TABLE, char_art_meta.BONE_OFF.to_u32())
+    put_u32(mut art, H_MESH_TABLE, char_art_meta.MESH_OFF.to_u32())
+    put_u32(mut art, H_TEX_TABLE, char_art_meta.TEX_OFF.to_u32())
+    put_u32(mut art, H_CLIP_TABLE, char_art_meta.CLIP_OFF.to_u32())
+    put_u32(mut art, H_TRACK_TABLE, char_art_meta.TRACK_OFF.to_u32())
+    put_u32(mut art, H_BIND_TABLE, char_art_meta.BIND_OFF.to_u32())
+    put_u32(mut art, H_VERT_TABLE, char_art_meta.VERT_OFF.to_u32())
+    put_u32(mut art, H_INDEX_TABLE, char_art_meta.INDEX_OFF.to_u32())
+}
+
+fn put_i16(mut art: [u8], off: u64, v: i32) {
+    let u = (v & 65535i32).to_u32()
+    art[off] = (u & 255u32).to_u8()
+    art[off + 1u64] = ((u >> 8u32) & 255u32).to_u8()
+}
+
+fn put_f32(mut art: [u8], off: u64, v: f32) {
+    put_u32(mut art, off, std.f32.to_bits(v))
+}
+
+fn approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.001
+}
+
+test "char_art_meta counts offsets and clip ids match build_char_art.py" {
+    assert char_art_meta.CHAR_ART_BYTES == 6827512u64
+    assert char_art_meta.CHAR_ART_FILE_OFFSET == 44356952u64
+    assert char_art_meta.VERSION == 2u64
+    assert char_art_meta.HEADER_BYTES == 128u64
+    assert char_art_meta.RIG_COUNT == 40u64
+    assert std.mem.size_of<gh.Game>() == 60849816u64
+    assert std.mem.size_of<gh.Game>() < 67108864u64
+    assert char_art_meta.RIG_STRIDE == 64u64
+    assert char_art_meta.BONE_STRIDE == 64u64
+    assert char_art_meta.MESH_STRIDE == 240u64
+    assert char_art_meta.VERTEX_STRIDE == 28u64
+    // Buffers tile the section exactly.
+    assert char_art_meta.VERT_OFF + char_art_meta.VERT_COUNT * char_art_meta.VERTEX_STRIDE == char_art_meta.INDEX_OFF
+    assert char_art_meta.INDEX_OFF + char_art_meta.INDEX_COUNT * 2u64 == char_art_meta.TEXDATA_OFF
+    assert char_art_meta.KEYDATA_OFF < char_art_meta.CHAR_ART_BYTES
+    // One rig per outfit, in the outfit stem order the menus store.
+    for i in 0..19u64 { assert char_art_meta.RIG_NAMES[i] == "gtr_${gh.career_state.OUTFIT_STEMS[i]}" }
+    assert char_art_meta.RIG_NAMES[19u64] == "bassist"
+    assert char_art_meta.RIG_NAMES[20u64] == "drummer"
+    assert char_art_meta.RIG_NAMES[21u64] == "dw_battle_drums"
+    assert char_art_meta.RIG_NAMES[28u64] == "dw_stone_drums"
+    assert char_art_meta.RIG_NAMES[29u64] == "crowd_male01"
+    assert char_art_meta.RIG_NAMES[39u64] == "crowd_female05"
+    assert ROLE_KIT == 6u32
+    assert char_art_meta.CLIP_NAMES[0u64] == "gtr_base"
+    assert char_art_meta.CLIP_CROWD_M_LIGHTER == 11u32
+    assert char_art_meta.CLIP_CROWD_F_BAD == 17u32
+    assert ROLE_GUITARIST == 0u32 && ROLE_CROWD_FEMALE == 5u32
+    assert HAND_CLAP == 1u32 && HAND_LIGHTER == 4u32
+    assert TRACK_POS == 0u32 && TRACK_QUAT == 2u32 && TRACK_ROTZ == 5u32
+}
+
+test "char_art crowd group tables name baked clips" {
+    assert char_art_meta.CROWD_MODEL_COUNT == 11u64
+    assert char_art_meta.CROWD_GROUP_COUNT == 6u64
+    for r in 0..char_art_meta.CROWD_MODEL_COUNT * char_art_meta.CROWD_GROUP_COUNT {
+        let n = char_art_meta.CROWD_CLIP_COUNT[r].to_u64()
+        assert n >= 1u64 && n <= char_art_meta.CROWD_CLIP_STRIDE
+        for i in 0..n {
+            assert char_art_meta.CROWD_CLIPS[r * char_art_meta.CROWD_CLIP_STRIDE + i].to_u64() < char_art_meta.CLIP_COUNT
+        }
+    }
+    // male04 is the only male2_main model; female05 links male1_main.
+    assert char_art_meta.CROWD_MODEL_ANIM_SET[3u64] == 1u8
+    assert char_art_meta.CROWD_MODEL_ANIM_SET[10u64] == 0u8
+}
+
+test "char_art pose math helpers" {
+    // quat identity / 90deg about z / composition / axis rotations.
+    let id = quat_to_mat12(0.0, 0.0, 0.0, 1.0)
+    assert approx(id[0u64], 1.0) && approx(id[4u64], 1.0) && approx(id[8u64], 1.0)
+    assert approx(id[1u64], 0.0) && approx(id[9u64], 0.0)
+    let s = std.f32.sqrt(0.5)
+    let rz = quat_to_mat12(0.0, 0.0, s, s) // +90deg about z: x->y, y->-x
+    let (px, py, pz) = mat12_point(rz, 1.0, 0.0, 0.0)
+    assert approx(px, 0.0) && approx(py, 1.0) && approx(pz, 0.0)
+    let (qx, qy, _qz) = mat12_point(rz, 0.0, 1.0, 0.0)
+    assert approx(qx, -1.0) && approx(qy, 0.0)
+    // axis rotations agree with the quat form.
+    let ax = axis_rot_mat12(2u32, std.f32.PI / 2.0)
+    let (axx, axy, _axz) = mat12_point(ax, 1.0, 0.0, 0.0)
+    assert approx(axx, 0.0) && approx(axy, 1.0)
+    let ay = axis_rot_mat12(1u32, std.f32.PI / 2.0) // y: z->x
+    let (ayx, _ayy, ayz) = mat12_point(ay, 0.0, 0.0, 1.0)
+    assert approx(ayx, 1.0) && approx(ayz, 0.0)
+    // mat12_mul applies the right operand first.
+    let t: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 10.0, 20.0, 30.0]
+    let m = mat12_mul(t, rz)
+    let (mx, my, mz) = mat12_point(m, 1.0, 0.0, 0.0)
+    assert approx(mx, 10.0) && approx(my, 21.0) && approx(mz, 30.0)
+    let m2 = mat12_mul(rz, t)
+    let (nx, ny, nz) = mat12_point(m2, 0.0, 0.0, 0.0)
+    assert approx(nx, -20.0) && approx(ny, 10.0) && approx(nz, 30.0)
+    // ping-pong: 0 -> .5 -> 1 -> .5 -> 0 over 2*dur.
+    assert approx(pingpong_phase(0u32, 1000u32, 0u32), 0.0)
+    assert approx(pingpong_phase(500u32, 1000u32, 0u32), 0.5)
+    assert approx(pingpong_phase(1000u32, 1000u32, 0u32), 1.0)
+    assert approx(pingpong_phase(1500u32, 1000u32, 0u32), 0.5)
+    assert approx(pingpong_phase(2000u32, 1000u32, 0u32), 0.0)
+    assert approx(pingpong_phase(250u32, 1000u32, 250u32), 0.5)
+    assert approx(pingpong_phase(123u32, 0u32, 0u32), 0.0)
+}
+
+test "char_art synthetic art accessors and track sampling" {
+    let art = Vec.filled<u8>(char_art_meta.CHAR_ART_BYTES, 0u8)
+    write_header(mut art)
+    assert header_valid_in(art)
+    // Rig 0: guitarist variant 13, 2 bones, 1 mesh, 1 binding.
+    let ro = char_art_meta.RIG_OFF
+    put_u32(mut art, ro, ROLE_GUITARIST)
+    put_u32(mut art, ro + 4u64, 13u32)
+    put_u32(mut art, ro + 8u64, 0u32)
+    put_u32(mut art, ro + 12u64, 2u32)
+    put_u32(mut art, ro + 16u64, 0u32)
+    put_u32(mut art, ro + 20u64, 1u32)
+    put_u32(mut art, ro + 28u64, 0u32)
+    put_u32(mut art, ro + 32u64, 1u32)
+    put_f32(mut art, ro + 40u64, 78.0)
+    assert rig_role_in(art, 0u32) == ROLE_GUITARIST
+    assert rig_variant_in(art, 0u32) == 13i32
+    assert rig_bone_count_in(art, 0u32) == 2u32
+    assert approx(rig_height_in(art, 0u32), 78.0)
+    assert find_rig_in(art, ROLE_GUITARIST, 13i32) == 0i32
+    // Zero-filled rig slots read as guitarist variant 0, so an
+    // unbaked variant (99) is the reliable not-found case here.
+    assert find_rig_in(art, ROLE_GUITARIST, 99i32) == -1i32
+    // Bone 1 (rig-local 1): parent 0, bind local translation (0,0,10).
+    let bo = char_art_meta.BONE_OFF + char_art_meta.BONE_STRIDE
+    put_u32(mut art, bo, 0u32)
+    put_f32(mut art, bo + 8u64, 1.0)
+    put_f32(mut art, bo + 8u64 + 16u64, 1.0)
+    put_f32(mut art, bo + 8u64 + 32u64, 1.0)
+    put_f32(mut art, bo + 8u64 + 36u64, 10.0)
+    assert bone_parent_in(art, 0u32, 1u32) == 0i32
+    assert approx(bone_local_in(art, 0u32, 1u32, 9u32), 10.0)
+    assert approx(bone_local_in(art, 0u32, 1u32, 10u32), 0.0)
+    assert approx(bone_local_in(art, 0u32, 1u32, 11u32), 0.0)
+    assert bone_parent_in(art, 0u32, 2u32) == -1i32
+    // Mesh 0: verts 0..3, indices 0..3, palette [1,-1,-1,-1], tex 0.
+    let mo = char_art_meta.MESH_OFF
+    put_u32(mut art, mo, 0u32)
+    put_u32(mut art, mo + 4u64, 3u32)
+    put_u32(mut art, mo + 8u64, 0u32)
+    put_u32(mut art, mo + 12u64, 3u32)
+    put_u32(mut art, mo + 16u64, 1u32)
+    put_u32(mut art, mo + 20u64, 0xffffffffu32)
+    put_f32(mut art, mo + 32u64, 1.0)
+    put_f32(mut art, mo + 32u64 + 16u64, 1.0)
+    put_f32(mut art, mo + 32u64 + 32u64, 1.0)
+    put_f32(mut art, mo + 32u64 + 36u64, 5.0)
+    assert mesh_palette_in(art, 0u32, 0u32) == 1i32
+    assert mesh_palette_in(art, 0u32, 1u32) == -1i32
+    assert approx(mesh_offset_in(art, 0u32, 0u32, 9u32), 5.0)
+    // Vertex 0: pos (1,2,3), normal (0,127,0)/127, uv, weights.
+    let vo = char_art_meta.VERT_OFF
+    put_f32(mut art, vo, 1.0)
+    put_f32(mut art, vo + 4u64, 2.0)
+    put_f32(mut art, vo + 8u64, 3.0)
+    art[vo + 13u64] = 127u8
+    put_f32(mut art, vo + 16u64, 0.25)
+    put_f32(mut art, vo + 20u64, 0.5)
+    art[vo + 24u64] = 255u8
+    let vert = vert_in(art, 0u32)
+    assert approx(vert.x, 1.0) && approx(vert.y, 2.0) && approx(vert.z, 3.0)
+    assert approx(vert.nx, 0.0) && approx(vert.ny, 1.0) && approx(vert.nz, 0.0)
+    assert approx(vert.u, 0.25) && approx(vert.v, 0.5)
+    assert approx(vert.w[0], 1.0) && approx(vert.w[1], 0.0)
+    // First triangle.
+    put_i16(mut art, char_art_meta.INDEX_OFF, 2i32)
+    put_i16(mut art, char_art_meta.INDEX_OFF + 4u64, 1i32)
+    assert tri_in(art, 0u32) == (2u32, 0u32, 1u32)
+    // Clip 0: 8 beats at 2 bps, 1 track (quat, 2 keys), hand clap.
+    let co = char_art_meta.CLIP_OFF
+    put_u32(mut art, co + 4u64, 0u32)
+    put_u32(mut art, co + 8u64, 1u32)
+    put_u32(mut art, co + 12u64, HAND_CLAP)
+    put_f32(mut art, co + 16u64, 8.0)
+    put_f32(mut art, co + 20u64, 2.0)
+    assert approx(clip_beats_in(art, 0u32), 8.0)
+    assert clip_duration_ms_in(art, 0u32, 0.0) == 4000u32
+    assert clip_duration_ms_in(art, 0u32, 4.0) == 2000u32
+    assert clip_hand_in(art, 0u32) == HAND_CLAP
+    // Track 0: quat keys (0,0,0,32767) -> (32767,0,0,0) at KEYDATA_OFF.
+    let to = char_art_meta.TRACK_OFF
+    put_u32(mut art, to + 4u64, TRACK_QUAT)
+    put_u32(mut art, to + 8u64, char_art_meta.KEYDATA_OFF.to_u32())
+    put_u32(mut art, to + 12u64, 2u32)
+    let ko = char_art_meta.KEYDATA_OFF
+    put_i16(mut art, ko, 0i32)
+    put_i16(mut art, ko + 6u64, 32767i32)
+    put_i16(mut art, ko + 8u64, 32767i32)
+    assert track_type_in(art, 0u32) == TRACK_QUAT
+    assert track_key_count_in(art, 0u32) == 2u32
+    let (sx, sy, sz, sw) = track_sample_in(art, 0u32, 0.0)
+    assert approx(sx, 0.0) && approx(sw, 1.0)
+    let (mx, _my, _mz, mw) = track_sample_in(art, 0u32, 0.5)
+    assert approx(mx, 0.5) && approx(mw, 0.5)
+    let (ex, _ey, _ez, ew) = track_sample_in(art, 0u32, 1.0)
+    assert approx(ex, 1.0) && approx(ew, 0.0)
+    // Binding 0: clip 0 -> remap [1] at REMAP_OFF.
+    let bnd = char_art_meta.BIND_OFF
+    put_u32(mut art, bnd, 0u32)
+    put_u32(mut art, bnd + 4u64, 1u32)
+    put_u32(mut art, bnd + 8u64, char_art_meta.REMAP_OFF.to_u32())
+    put_i16(mut art, char_art_meta.REMAP_OFF, 1i32)
+    assert binding_bone_in(art, 0u32, 0u32, 0u32) == 1i32
+    assert binding_bone_in(art, 0u32, 0u32, 1u32) == -1i32
+    assert binding_bone_in(art, 0u32, 1u32, 0u32) == -1i32
+    // Out-of-range sentinels stay safe on the same buffer.
+    assert rig_role_in(art, 99999u32) == 0u32
+    assert mesh_palette_in(art, 99999u32, 0u32) == -1i32
+    assert vert_in(art, 999999u32).x == 0.0f32
+    assert tri_in(art, 999999u32) == (0u32, 0u32, 0u32)
+}
+
+test "char_art character light shade fronts are bright with rim" {
+    // Zero/garbage normals fall to the ambient floor, never black.
+    assert approx(shade_for_normal_milo(0.0, 0.0, 0.0), SHADE_AMBIENT)
+    assert SHADE_AMBIENT >= 0.84 && SHADE_AMBIENT <= 0.92
+    // Audience-facing front (milo -y) catches the front key light:
+    // near-full brightness, clearly above the old 0.80 flat floor.
+    let front = shade_for_normal_milo(0.0, -1.0, 0.0)
+    assert front > 0.95 && front <= 1.0
+    // Up-facing (shoulders/hats/guitar top) is the brightest.
+    let up = shade_for_normal_milo(0.0, 0.0, 1.0)
+    assert up > 0.99 && up <= 1.0
+    // Stage-facing back (milo +y, away from camera) gets ambient
+    // plus the rim term: never darker than a side face.
+    let back = shade_for_normal_milo(0.0, 1.0, 0.0)
+    assert back >= SHADE_AMBIENT && back > shade_for_normal_milo(1.0, 0.0, 0.0)
+    // Down-facing (chins, under brims) stays at ambient.
+    assert approx(shade_for_normal_milo(0.0, 0.0, -1.0), SHADE_AMBIENT)
+    // Key light comes from the left: left faces beat right faces.
+    assert shade_for_normal_milo(-1.0, 0.0, 0.0) > shade_for_normal_milo(1.0, 0.0, 0.0)
+    // Non-unit normals are normalised, not scaled into clipping.
+    assert approx(shade_for_normal_milo(0.0, -3.0, 0.0), front)
+    assert approx(shade_for_normal_r3d(0.0, 0.0, 2.0), front)
+}

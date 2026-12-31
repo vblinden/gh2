@@ -1,0 +1,910 @@
+namespace gh.ui_career_flows
+
+// Screens around the results (endgame.dtb). The queue is built by
+// gh.career_state (queue_post_show / queue_quickplay): win game and the
+// encore offer come before the results, the rest after results CONTINUE
+// (gh.game.results_continue), ending on complete_screen's CONTINUE /
+// REPLAY / EXIT poster. Unlock guitar ends at the career hub instead.
+// Panels keep the results phase (phase 4) with `g.career.inter_active`
+// set, so hosts see no new phase value.
+
+pub const ENCORE_BTN_W: i32 = 210
+pub const ENCORE_BTN_H: i32 = 44
+
+
+/// Default focus per kind (DTB: encore panel focuses yes.btn; the
+/// poster focuses its first button, CONTINUE).
+pub fn default_focus(kind: u8) -> u8 {
+    let _ = kind
+    0u8
+}
+
+/// High-score name cycle (TOP ROCKERS name entry, LEFT/RIGHT).
+pub fn hs_name_cycle(idx: u32, delta: i32) -> u32 {
+    gh.ui_flow.move_focus(idx, 8u32, delta)
+}
+
+// ---- queue core on CareerState (testable without gh.Game) ------------------
+
+/// Pop the first queued interstitial into `inter_*`. False when empty.
+/// The high-score panel opens the free-text name entry (prefilled with
+/// the profile name; typed host keys and the onscreen keyboard both edit).
+pub fn begin_on(mut c: gh.career_state.CareerState) -> bool {
+    if gh.career_state.queue_len(c) == 0u32 { c.inter_active = 0u8; return false }
+    let k = gh.career_state.queue_pop(mut c)
+    c.inter_active = 1u8
+    c.inter_kind = k
+    enter_kind(mut c, k)
+    true
+}
+
+/// Advance the chain: commits a pending high score when leaving its panel,
+/// then pops the next kind. Returns the next kind, or 255 when finished
+/// (inter_active cleared; the Game wrapper then leaves to the setlist).
+pub fn advance_on(mut c: gh.career_state.CareerState) -> u8 {
+    if c.inter_kind == gh.career_state.INTER_HIGHSCORE {
+        if gh.career_state.text_active(c) {
+            gh.career_state.text_commit(mut c)
+        }
+        gh.career_state.hs_commit(mut c)
+    }
+    let k = gh.career_state.queue_pop(mut c)
+    if k == 255u8 {
+        c.inter_active = 0u8
+        c.inter_kind = 0u8
+        return 255u8
+    }
+    c.inter_kind = k
+    enter_kind(mut c, k)
+    k
+}
+
+fn enter_kind(mut c: gh.career_state.CareerState, k: u8) {
+    c.inter_focus = default_focus(k)
+    if k == gh.career_state.INTER_HIGHSCORE {
+        c.text_done = 0u8
+        // A score that does not place only shows the table.
+        if c.hs_pending != 0u8 {
+            gh.career_state.text_begin(mut c, gh.career_state.TEXT_HS, c.profile_idx.to_u32())
+        }
+    }
+}
+
+/// win_game_screen and endgame_encore_screen precede the results.
+pub fn before_results(kind: u8) -> bool {
+    kind == gh.career_state.INTER_WIN || kind == gh.career_state.INTER_ENCORE
+}
+
+pub fn finish(mut c: gh.career_state.CareerState) {
+    gh.career_state.queue_clear(mut c)
+    c.inter_active = 0u8
+    c.inter_kind = 0u8
+}
+
+pub fn begin(mut g: gh.Game) -> bool {
+    begin_on(mut g.career)
+}
+
+/// Called when the results phase starts.
+pub fn begin_pre_results(mut g: gh.Game) {
+    if before_results(gh.career_state.queue_peek(g.career)) { let _b = begin(mut g) }
+}
+
+fn advance(mut g: gh.Game) {
+    // Leaving any panel stops its ambient loop (encore intro /
+    // wingame latches are gated, so this is a no-op elsewhere).
+    gh.audio_events.encore_intro_stop(mut g)
+    gh.audio_events.wingame_loop_stop(mut g)
+    let was = g.career.inter_kind
+    if before_results(was) && !before_results(gh.career_state.queue_peek(g.career)) {
+        // On to the results newspaper; the rest waits for its CONTINUE.
+        g.career.inter_active = 0u8
+        g.career.inter_kind = 0u8
+        g.results_since_ms = g.anim_ms
+        return
+    }
+    let next = advance_on(mut g.career)
+    gh.career_state.hs_store(mut g.hs, g.career)
+    if next == 255u8 {
+        gh.game.leave_results_to_menu(mut g)
+        if was == gh.career_state.INTER_UNLOCK_GUITAR { gh.ui_flow.go_hub(mut g) }
+    }
+}
+
+/// campaign get_cur_encore: the fifth song of the played song's venue.
+pub fn encore_song(sid: u32) -> u32 { sid / 5u32 * 5u32 + 4u32 }
+
+fn encore_yes(mut g: gh.Game, charts: [u8]) {
+    // Play the venue's encore; it records like any career song.
+    // START_ENCORE (endgame.dtb): the world switches its crowd audio
+    // to the venue encore outro loop for the loading transition
+    // (audio_ready stops it when the song itself starts).
+    let venue = songs.VENUE_OF[g.cur_song.to_u64()].to_u32()
+    gh.audio_events.encore_intro_stop(mut g)
+    gh.audio_events.encore_outro_start(mut g, venue)
+    g.career.encore_attempt = 1u8
+    // The queue stays: it is shown after the encore's results.
+    g.career.inter_active = 0u8
+    g.career.inter_kind = 0u8
+    g.tab = 0u8
+    g.cursor = encore_song(g.cur_song.to_u32()).to_u16()
+    gh.game.update_selection(mut g)
+    gh.game.menu_to_play(mut g, charts)
+}
+
+/// complete_panel: comp_selsong reads CONTINUE in career unless the song
+/// was bought in the store.
+pub fn complete_label(g: gh.Game, i: u32) -> str {
+    if i == 1u32 { return "REPLAY" }
+    if i == 2u32 { return "EXIT" }
+    if g.menu_mode == 1u8 && g.multi_active == 0u8 && gh.career_state.store_song_idx_for_global(g.cur_song.to_u32()) < 0i32 {
+        "CONTINUE"
+    } else {
+        "NEW SONG"
+    }
+}
+
+fn complete_activate(mut g: gh.Game, charts: [u8], focus: u32) {
+    gh.audio_events.wingame_loop_stop(mut g)
+    let multi = g.multi_active != 0u8
+    // continue_screen is the career hub after a new venue.
+    let to_hub = g.menu_mode == 1u8 && !multi && g.career.last_unlock_venue != 255u8
+    finish(mut g.career)
+    gh.career_state.hs_store(mut g.hs, g.career)
+    if focus == 1u32 {
+        gh.game.restart_fast(mut g, charts)
+        return
+    }
+    if multi {
+        gh.game.multi_results_to_shell(mut g)
+    } else {
+        gh.game.leave_results_to_menu(mut g)
+    }
+    if focus == 2u32 {
+        gh.ui_flow.go_main(mut g)
+    } else if to_hub {
+        gh.ui_flow.go_hub(mut g)
+    }
+}
+
+/// On-screen keyboard cell at (mx, my), or -1.
+pub fn keyboard_cell(mx: i32, my: i32) -> i32 {
+    if mx < HS_KB_X || my < HS_KB_Y { return -1i32 }
+    let col = (mx - HS_KB_X) / 44
+    let row = (my - HS_KB_Y) / 18
+    if col >= gh.career_state.KB_COLS.to_i32() || row >= 4 { return -1i32 }
+    let i = row * gh.career_state.KB_COLS.to_i32() + col
+    if i < gh.career_state.KB_COUNT.to_i32() { i } else { -1i32 }
+}
+
+/// Screen centre y of poster button `i` (CONTINUE, REPLAY, EXIT).
+pub fn complete_button_cy(i: u32) -> i32 {
+    294 + i.to_i32() * 55
+}
+
+pub fn complete_button_at(mx: i32, my: i32) -> i32 {
+    let i = 0u32
+    while i < 3u32 {
+        if gh.ui_flow.button_hit(mx, my, 480, complete_button_cy(i), 260, 52) { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+fn toggle_encore(mut g: gh.Game, input: u32) {
+    if gh.ui_flow.want_up(input) || gh.ui_flow.want_down(input) || (input & (gh.ui_flow.IN_LEFT | gh.ui_flow.IN_RIGHT)) != 0u32 {
+        g.career.inter_focus = g.career.inter_focus ^ 1u8
+        gh.ui_flow.sfx_move(mut g)
+    }
+}
+
+fn toggle_focus(mut g: gh.Game, count: u32, input: u32) {
+    if gh.ui_flow.want_up(input) || (input & gh.ui_flow.IN_LEFT) != 0u32 {
+        g.career.inter_focus = gh.ui_flow.move_focus(g.career.inter_focus.to_u32(), count, -1i32).to_u8()
+    } else if gh.ui_flow.want_down(input) || (input & gh.ui_flow.IN_RIGHT) != 0u32 {
+        g.career.inter_focus = gh.ui_flow.move_focus(g.career.inter_focus.to_u32(), count, 1i32).to_u8()
+    }
+}
+
+pub fn update_interstitial(mut g: gh.Game, charts: [u8], input: u32, mx: i32, my: i32) {
+    let kind = g.career.inter_kind
+    let clicked = (input & gh.ui_flow.IN_CLICK) != 0u32
+    // Panel ambience (latched, fires once per panel entry): the
+    // venue encore-intro crowd loop under the encore offer, and the
+    // stone wingame stream under campaign complete (win_game_screen).
+    if kind == gh.career_state.INTER_ENCORE {
+        let venue = songs.VENUE_OF[g.cur_song.to_u64()].to_u32()
+        gh.audio_events.encore_intro_start(mut g, venue)
+    }
+    if kind == gh.career_state.INTER_WIN {
+        gh.audio_events.wingame_loop_start(mut g)
+    }
+    if kind == gh.career_state.INTER_ENCORE {
+        let step = encore_step(g.career.inter_focus)
+        let yes_click = clicked && encore_yes_hit(step, mx, my)
+        let no_click = clicked && encore_no_hit(step, mx, my)
+        if !yes_click && !no_click { toggle_encore(mut g, input) }
+        let pressed = gh.ui_flow.want_continue(input)
+        let no = (g.career.inter_focus & 1u8) != 0u8
+        if no_click || (pressed && no) {
+            advance(mut g)
+        } else if yes_click || pressed {
+            // Free Bird asks three more times before it starts.
+            if step >= 3u32 || encore_song(g.cur_song.to_u32()) != 39u32 {
+                encore_yes(mut g, charts)
+            } else {
+                g.career.inter_focus = ((step + 1u32) * 2u32).to_u8()
+                gh.ui_flow.sfx_confirm(mut g)
+            }
+        } else if gh.ui_flow.want_back(input) {
+            advance(mut g)
+        }
+        return
+    }
+    if kind == gh.career_state.INTER_COMPLETE {
+        if clicked {
+            let b = complete_button_at(mx, my)
+            if b >= 0i32 {
+                complete_activate(mut g, charts, b.to_u32())
+                return
+            }
+        }
+        toggle_focus(mut g, 3u32, input)
+        if gh.ui_flow.want_continue(input) {
+            complete_activate(mut g, charts, g.career.inter_focus.to_u32())
+        }
+        return
+    }
+    if kind == gh.career_state.INTER_HIGHSCORE {
+        // Free-text entry: typed host characters (queue) edit the name;
+        // arrows move the onscreen keyboard, CONTINUE presses the focused
+        // cell (DONE accepts). A typed ENTER (code 10) accepts directly.
+        // When a typed character was consumed this tick, the same key's
+        // fret/enter edge must not also press the focused cell.
+        if !gh.career_state.text_active(g.career) {
+            if gh.ui_flow.want_continue(input) || gh.ui_flow.want_back(input) || clicked {
+                advance(mut g)
+            }
+            return
+        }
+        let typed = gh.game.consume_text_queue(mut g)
+        if g.career.text_done != 0u8 {
+            advance(mut g)
+            return
+        }
+        if gh.ui_flow.want_up(input) || gh.ui_flow.want_down(input) || (input & gh.ui_flow.IN_LEFT) != 0u32 || (input & gh.ui_flow.IN_RIGHT) != 0u32 {
+            let dx = if (input & gh.ui_flow.IN_LEFT) != 0u32 { -1i32 } else if (input & gh.ui_flow.IN_RIGHT) != 0u32 { 1i32 } else { 0i32 }
+            let dy = if gh.ui_flow.want_up(input) { -1i32 } else if gh.ui_flow.want_down(input) { 1i32 } else { 0i32 }
+            g.career.text_focus = gh.career_state.kb_move(g.career.text_focus.to_u32(), dx, dy).to_u8()
+            gh.ui_flow.sfx_move(mut g)
+            return
+        }
+        if clicked {
+            let cell = keyboard_cell(mx, my)
+            if cell >= 0i32 {
+                g.career.text_focus = cell.to_u8()
+                gh.career_state.text_press_focused(mut g.career)
+                if g.career.text_done != 0u8 { advance(mut g) }
+            }
+            return
+        }
+        if gh.ui_flow.want_continue(input) && !typed {
+            gh.career_state.text_press_focused(mut g.career)
+            if g.career.text_done != 0u8 {
+                advance(mut g)
+            }
+            return
+        }
+        // BACK accepts+advances, unless this tick consumed a typed code
+        // (Backspace deletes a character and also raises the BACK bit).
+        if gh.ui_flow.want_back(input) && !typed {
+            advance(mut g)
+        }
+        return
+    }
+    if gh.ui_flow.want_continue(input) || gh.ui_flow.want_back(input) || clicked {
+        advance(mut g)
+    }
+}
+
+// ---- drawing -----------------------------------------------------------------
+// Places are the BandLabel / BandButton points and mesh rectangles of the
+// panel's milo scene, in the 4:3 picture.
+
+fn tex(mut g: gh.Game, id: str, x: i32, y: i32, w: i32, h: i32) {
+    gh.miloart.draw_tex(mut g, gh.ui_flow.tex_idx(id), x, y, w, h, 255u32)
+}
+
+fn ink() -> u32 { gh.draw.rgb(20u32, 18u32, 18u32) }
+fn blood_red() -> u32 { gh.draw.rgb(140u32, 8u32, 12u32) }
+fn paper() -> u32 { gh.draw.rgb(232u32, 230u32, 226u32) }
+
+fn label(mut g: gh.Game, face: u32, text: str, x: i32, y: i32, size: i32, maxw: i32, al: u32, c: u32) {
+    gh.ui_mesh_text.label(mut g, face, text, x, y, size, maxw, al, c)
+}
+
+/// The cinderblock wall behind the letters.
+fn draw_wall(mut g: gh.Game, id: str) {
+    if !gh.ui_flow.art_loaded(g) {
+        gh.game.draw_background(mut g, false)
+        return
+    }
+    let grey = gh.draw.rgb(150u32, 150u32, 146u32)
+    let idx = gh.ui_flow.tex_idx(id)
+    gh.miloart.draw_tex_tint(mut g, idx, 0, -20, 480, 580, 255u32, grey)
+    gh.miloart.draw_tex_tint(mut g, idx, 480, -20, 480, 580, 255u32, grey)
+}
+
+/// A crumpled letter taped to the wall.
+fn draw_letter(mut g: gh.Game, id: str, x: i32, w: i32) {
+    gh.draw.fill_rect(mut g, x, 0, w, 540, paper())
+    if gh.ui_flow.art_loaded(g) { tex(mut g, id, x, -20, w, 580) }
+}
+
+/// Sponsorship product photo for a newly-reached campaign status
+/// (sponsorship<status>'s *_pic, matching sponsor_blurb<status>:
+/// 1 Ernie Ball strings, 2 Line 6, 3 Orange, 4 VHT, 5 Krank,
+/// 6 Mesa Boogie, 7 Randall, 8 Boss (no photo), 9 Ernie Ball
+/// re-issue per sponsorship9). Status 0 never queues the panel;
+/// it maps to sponsorship1 harmlessly. "" = none.
+pub fn status_sponsor_pic_id(status: u32) -> str {
+    if status <= 1u32 || status >= 9u32 { return "xlocz_sponsorship1_ernieball_strings1" }
+    if status == 2u32 { return "xlocz_sponsorship2_line6_pic" }
+    if status == 3u32 { return "xlocz_sponsorship3_orange_pic" }
+    if status == 4u32 { return "xlocz_sponsorship4_vht_pic" }
+    if status == 5u32 { return "xlocz_sponsorship5_krank_pic" }
+    if status == 6u32 { return "xlocz_sponsorship6_mesaboogie_pic" }
+    if status == 7u32 { return "xlocz_sponsorship7_randall_pic" }
+    ""
+}
+
+/// Sponsorship _gw logo stencil for a newly-reached status (the
+/// gh.game rotation table indexed by status-1: its 0..7 entries
+/// are sponsorship1..8, and status 9 wraps back to Ernie Ball).
+pub fn status_sponsor_logo_id(status: u32) -> str {
+    if status == 0u32 { return gh.game.sponsor_logo_id(0u32) }
+    gh.game.sponsor_logo_id(status - 1u32)
+}
+
+/// Sponsorship product photos (torn and taped in the art) and their places.
+fn draw_sponsor_photos(mut g: gh.Game, status: u32) {
+    if status <= 1u32 || status >= 9u32 {
+        tex(mut g, "xlocz_sponsorship1_ernieball_strings2", 142, 408, 235, 150)
+        tex(mut g, "xlocz_sponsorship1_ernieball_strings1", 660, 280, 190, 220)
+        return
+    }
+    let pic = status_sponsor_pic_id(status)
+    if pic.len() == 0u64 { return }
+    if status == 2u32 { tex(mut g, pic, 600, 192, 240, 310) }
+    else if status == 3u32 { tex(mut g, pic, 120, 202, 250, 294) }
+    else if status == 4u32 { tex(mut g, pic, 607, 202, 233, 300) }
+    else if status == 5u32 { tex(mut g, pic, 127, 202, 255, 290) }
+    else if status == 6u32 { tex(mut g, pic, 585, 174, 255, 330) }
+    else { tex(mut g, pic, 120, 204, 240, 290) }
+}
+
+fn draw_status_panel(mut g: gh.Game) {
+    let status = g.career.last_new_status.to_u32()
+    let cl = gh.font_art.FACE_CLARENDON
+    draw_wall(mut g, "xlocz_complete_cinderblock")
+    draw_letter(mut g, "xloc_cashaward_letter", 232, 496)
+    if gh.ui_flow.art_loaded(g) {
+        // logo.mesh: centred for the two square logos, else alternating
+        // sides across the sponsorship scenes, clear of the photo.
+        let logo = gh.ui_flow.tex_idx(status_sponsor_logo_id(status))
+        let square = status <= 1u32 || status == 9u32
+        let x = if square { 412 } else if status % 2u32 == 0u32 { 342 } else { 344 }
+        if square {
+            gh.miloart.draw_tex_tint(mut g, logo, x, 140, 136, 136, 255u32, ink())
+        } else {
+            gh.miloart.draw_tex_tint(mut g, logo, x, 145, 273, 81, 255u32, ink())
+        }
+        draw_sponsor_photos(mut g, status)
+        tex(mut g, "endgame_maskingtape1", 696, -7, 62, 124)
+        tex(mut g, "endgame_masktingtape5", 232, -20, 148, 48)
+    }
+    label(mut g, cl, "YOU GOT SPONSORED!", 480, 90, 36, 430, gh.ui_mesh_text.AL_CENTRE, blood_red())
+    label(mut g, cl, gh.career_state.sponsor_sub(status), 480, 126, 20, 440, gh.ui_mesh_text.AL_CENTRE, ink())
+    // The blurb keeps to the side the photo leaves free.
+    let photo_left = status == 3u32 || status == 5u32 || status == 7u32
+    let bx = if photo_left { 388 } else { 268 }
+    let bw = if status >= 2u32 && status <= 7u32 { 320 } else { 394 }
+    gh.ui_mesh_text.para(mut g, cl, gh.career_state.sponsor_blurb(status), bx, 284, 18, bw, gh.ui_mesh_text.AL_TOP_LEFT, ink())
+    let cash = g.career.last_cash_award + g.career.last_status_award
+    if cash > 0u32 {
+        label(mut g, cl, "You milk your sponsor for:", 480, 446, 19, 300, gh.ui_mesh_text.AL_CENTRE, ink())
+        label(mut g, cl, "$$${cash}", 480, 476, 34, 200, gh.ui_mesh_text.AL_CENTRE, ink())
+    }
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_CONTINUE)
+}
+
+// ---- unlock venue: the unlockvenue<n>.milo route map ----
+
+fn map_tile(mut g: gh.Game, id: str, view: (i32, i32, i32), x: i32, y: i32, w: i32, h: i32) {
+    let (vx, vy, vw) = view
+    let x0 = (x - vx) * 960 / vw
+    let y0 = (y - vy) * 960 / vw
+    let x1 = (x + w - vx) * 960 / vw
+    let y1 = (y + h - vy) * 960 / vw
+    tex(mut g, id, x0, y0, x1 - x0, y1 - y0)
+}
+
+fn map_stencil(mut g: gh.Game, id: str, view: (i32, i32, i32), x: i32, y: i32, w: i32, h: i32) {
+    let (vx, vy, vw) = view
+    gh.miloart.draw_tex_tint(mut g, gh.ui_flow.tex_idx(id), (x - vx) * 960 / vw, (y - vy) * 960 / vw, w * 960 / vw, h * 960 / vw, 255u32, ink())
+}
+
+/// The box (x0, y0, x1, y1) the camera frames for destination `v`.
+pub fn route_box(v: u32) -> (i32, i32, i32, i32) {
+    if v <= 1u32 { return (445, 200, 801, 330) }
+    if v == 2u32 { return (716, 208, 805, 252) }
+    if v == 3u32 { return (716, 228, 784, 265) }
+    if v == 4u32 { return (607, 236, 783, 282) }
+    if v == 5u32 { return (494, 236, 656, 412) }
+    if v == 6u32 { return (162, 302, 578, 418) }
+    (200, 73, 972, 322)
+}
+
+/// 16:9 camera (left, top, width) over the map.
+pub fn route_view(v: u32) -> (i32, i32, i32) {
+    let (x0, y0, x1, y1) = route_box(v)
+    let w = (x1 - x0) * 3 / 2
+    let tall = (y1 - y0) * 3 / 2 * 16 / 9
+    let vw = if tall > w { tall } else { w }
+    let vw = if vw < 320 { 320 } else if vw > 1000 { 1000 } else { vw }
+    ((x0 + x1) / 2 - vw / 2, (y0 + y1) / 2 - vw * 9 / 32, vw)
+}
+
+/// Vehicle start (the mesh) and end (the new city), and its size.
+fn route_vehicle(v: u32) -> (i32, i32, i32, i32, i32, i32) {
+    if v <= 1u32 { return (524, 287, 750, 215, 27, 17) }
+    if v == 2u32 { return (745, 215, 742, 232, 12, 13) }
+    if v == 3u32 { return (737, 228, 718, 247, 17, 16) }
+    if v == 4u32 { return (710, 247, 625, 240, 23, 19) }
+    if v == 5u32 { return (576, 240, 500, 360, 56, 60) }
+    if v == 6u32 { return (470, 360, 230, 300, 74, 50) }
+    (255, 257, 850, 130, 83, 81)
+}
+
+fn draw_route_map(mut g: gh.Game, v: u32) {
+    let view = route_view(v)
+    let (vx, vy, vw) = view
+    gh.draw.fill_rect(mut g, 0, 0, 960, 540, gh.draw.rgb(108u32, 190u32, 214u32))
+    map_tile(mut g, "xlocz_unlockvenue7_map_waternorth", view, 86, -67, 1012, 112)
+    map_tile(mut g, "xlocz_unlockvenue6_map_waterwest", view, 86, 45, 168, 450)
+    map_tile(mut g, "xlocz_unlockvenue7_map_watereast", view, 930, 45, 168, 450)
+    map_tile(mut g, "xlocz_unlockvenue7_map_top", view, 423, 45, 337, 112)
+    map_tile(mut g, "xlocz_unlockvenue6_map_upperwest", view, 255, 45, 168, 225)
+    map_tile(mut g, "xlocz_unlockvenue5_map_cal", view, 255, 270, 168, 225)
+    map_tile(mut g, "xlocz_unlockvenue1_map_texas", view, 423, 270, 168, 225)
+    map_tile(mut g, "xlocz_unlockvenue4_map_midwest", view, 423, 157, 168, 112)
+    map_tile(mut g, "xlocz_unlockvenue3_map_mighigan", view, 592, 157, 84, 112)
+    map_tile(mut g, "xlocz_unlockvenue2_map_eastcoast", view, 676, 157, 84, 112)
+    map_tile(mut g, "xlocz_unlockvenue3_map_south", view, 592, 270, 168, 112)
+    map_tile(mut g, "xlocz_unlockvenue5_map_florida", view, 592, 382, 168, 112)
+    map_tile(mut g, "xlocz_unlockvenue2_map_england", view, 761, 45, 168, 225)
+    map_tile(mut g, "xlocz_unlockvenue4_map_lowereast", view, 761, 270, 168, 225)
+    if v <= 1u32 {
+        map_stencil(mut g, "xlocz_unlockvenue1_line1_2_gw", view, 519, 212, 249, 113)
+        map_stencil(mut g, "xlocz_unlockvenue1_midwest_gw", view, 445, 286, 84, 13)
+        map_stencil(mut g, "xlocz_unlockvenue1_boston_gw", view, 751, 212, 50, 13)
+    } else if v == 2u32 {
+        map_stencil(mut g, "xlocz_unlockvenue2_line2_3_gw", view, 740, 217, 18, 20)
+        map_stencil(mut g, "xlocz_unlockvenue2_boston_gw", view, 753, 215, 29, 8)
+        map_stencil(mut g, "xlocz_unlockvenue2_providence_gw", view, 736, 232, 50, 19)
+    } else if v == 3u32 {
+        map_stencil(mut g, "xlocz_unlockvenue3_line2_3_gw", view, 717, 232, 26, 22)
+        map_stencil(mut g, "xlocz_unlockvenue3_providence_gw", view, 737, 232, 40, 16)
+        map_stencil(mut g, "xlocz_unlockvenue3_nyc_gw", view, 718, 248, 65, 15)
+    } else if v == 4u32 {
+        map_stencil(mut g, "xlocz_unlockvenue4_line4_5_gw", view, 627, 249, 94, 33)
+        map_stencil(mut g, "xlocz_unlockvenue4_nyc_gw", view, 718, 249, 65, 12)
+        map_stencil(mut g, "xlocz_unlockvenue4_detroit_gw", view, 607, 236, 49, 16)
+    } else if v == 5u32 {
+        map_stencil(mut g, "xlocz_unlockvenue5_line5_6_gw", view, 498, 243, 133, 168)
+        map_stencil(mut g, "xlocz_unlockvenue5_detroit_gw", view, 607, 236, 49, 16)
+        map_stencil(mut g, "xlocz_unlockvenue5_austin_gw", view, 494, 396, 84, 16)
+    } else if v == 6u32 {
+        map_stencil(mut g, "xlocz_unlockvenue6_line6_7_gw", view, 278, 308, 230, 110)
+        map_stencil(mut g, "xlocz_unlockvenue6_austin_gw", view, 494, 396, 84, 16)
+        map_stencil(mut g, "xlocz_unlockvenue6_oakland_gw", view, 162, 302, 129, 25)
+    } else {
+        map_stencil(mut g, "xlocz_unlockvenue7_line7_8_gw", view, 253, 73, 640, 246)
+        map_stencil(mut g, "xlocz_unlockvenue7_oakland_gw", view, 200, 306, 86, 16)
+        map_stencil(mut g, "xlocz_unlockvenue7_stonehenge_gw", view, 871, 162, 101, 38)
+    }
+    // unlock_anim runs 3 s: the band's ride moves to the new city.
+    let elapsed = if g.anim_ms >= g.results_since_ms { g.anim_ms - g.results_since_ms } else { 3000u32 }
+    let t = if elapsed > 3000u32 { 3000 } else { elapsed.to_i32() }
+    let (sx, sy, ex, ey, w, h) = route_vehicle(v)
+    let x = sx + (ex - sx) * t / 3000
+    let y = sy + (ey - sy) * t / 3000
+    tex(mut g, gh.ui_flow.unlock_vehicle_id(v), (x - vx) * 960 / vw, (y - vy) * 960 / vw, w * 960 / vw, h * 960 / vw)
+}
+
+fn draw_unlock_venue_panel(mut g: gh.Game) {
+    let v = if g.career.last_unlock_venue == 255u8 { gh.ui_progress.latest_unlocked_venue(g) } else { g.career.last_unlock_venue.to_u32() }
+    let vv = if v >= 8u32 { 7u32 } else { v }
+    if gh.ui_flow.art_loaded(g) {
+        draw_route_map(mut g, vv)
+    } else {
+        gh.game.draw_background(mut g, false)
+        label(mut g, gh.font_art.FACE_CLARENDON, art_meta.VENUE_DISPLAY[vv.to_u64()], 480, 270, 40, 600, gh.ui_mesh_text.AL_CENTRE, paper())
+    }
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_CONTINUE)
+}
+
+/// Ink on the cash-award letter, at a ca_* label's place.
+fn letter_line(mut g: gh.Game, text: str, x: i32, baseline: i32, size: i32, c: u32) {
+    gh.font_art.draw_face_px_xy(mut g, gh.font_art.FACE_CLARENDON, text, x, baseline, size, size, c)
+}
+
+fn letter_centre(mut g: gh.Game, text: str, cx: i32, baseline: i32, size: i32, c: u32) {
+    let w = gh.font_art.text_width_px(gh.font_art.FACE_CLARENDON, text, size)
+    letter_line(mut g, text, cx - w / 2, baseline, size, c)
+}
+
+fn letter_right(mut g: gh.Game, text: str, right: i32, baseline: i32, size: i32, c: u32) {
+    let w = gh.font_art.text_width_px(gh.font_art.FACE_CLARENDON, text, size)
+    letter_line(mut g, text, right - w, baseline, size, c)
+}
+
+fn draw_cash_panel(mut g: gh.Game) {
+    // cashaward.milo: the letter taped up on the backstage wall (its
+    // wall texture dedupes to the encore screen's record). Label places
+    // are the ca_* BandLabels in the 4:3 picture.
+    let paper = gh.draw.rgb(236u32, 234u32, 230u32)
+    if gh.ui_flow.art_loaded(g) {
+        gh.miloart.draw_tex(mut g, gh.ui_flow.tex_idx("xlocz_endgame_encore_backstage"), 0, 0, 960, 540, 255u32)
+        gh.draw.fill_rect(mut g, 250, 0, 460, 540, paper)
+        gh.miloart.draw_tex(mut g, gh.ui_flow.tex_idx("xloc_cashaward_letter"), 250, -20, 460, 580, 255u32)
+    } else {
+        gh.game.draw_background(mut g, false)
+        gh.draw.fill_rect(mut g, 250, 0, 460, 540, paper)
+    }
+    let ink = gh.draw.rgb(30u32, 26u32, 26u32)
+    let grey = gh.draw.rgb(110u32, 100u32, 96u32)
+    let red = gh.draw.rgb(160u32, 30u32, 34u32)
+    let sid = g.cur_song.to_u32()
+    let stars = gh.ui_progress.stars_at(g, g.diff.to_u32(), sid)
+    let seed = g.career.last_ded_seed
+    let venue = if sid < 40u32 { art_meta.VENUE_DISPLAY[(sid / 5u32).to_u64()] } else { art_meta.VENUE_DISPLAY[g.career_venue.to_u64()] }
+    letter_centre(mut g, venue, 486, 88, 26, ink)
+    letter_centre(mut g, "GIG MONEY", 484, 143, 40, red)
+    gh.ui_mesh_text.para(mut g, gh.font_art.FACE_CLARENDON, gh.career_state.cash_reason(stars), 308, 156, 17, 372, gh.ui_mesh_text.AL_TOP_LEFT, ink)
+    letter_line(mut g, "PAY", 306, 214, 22, ink)
+    letter_right(mut g, "$$${gh.career_state.gross_pay(g.career.last_cash_award, seed)}", 682, 224, 22, ink)
+    letter_line(mut g, "MINUS DEDUCTIONS:", 305, 248, 18, grey)
+    let s = 0u32
+    while s < gh.career_state.DED_COUNT {
+        let y = 268 + s.to_i32() * 21
+        letter_line(mut g, gh.career_state.deduction_name(seed, s), 303, y, 17, ink)
+        letter_right(mut g, "-$$${gh.career_state.deduction_amount(seed, s)}", 682, y + 6, 17, ink)
+        s += 1u32
+    }
+    letter_line(mut g, "YOU GET:", 400, 400, 26, ink)
+    letter_line(mut g, "$$${g.career.last_cash_award}", 590, 402, 42, red)
+    letter_centre(mut g, "SPEND YOUR HARD-EARNED", 480, 430, 16, ink)
+    letter_centre(mut g, "CASH AT THE STORE.", 480, 448, 16, ink)
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_CONTINUE)
+}
+
+fn draw_unlock_guitar_panel(mut g: gh.Game) {
+    // unlock_guitar.milo: congratulations over the guitar on display,
+    // its name and where to get it below.
+    let cl = gh.font_art.FACE_CLARENDON
+    let hv = gh.font_art.FACE_HELVETICA_BLACK
+    let gtr = g.career.last_unlock_guitar.to_u32()
+    let name = if gtr == 255u32 { "REWARD GUITAR" } else { gh.career_state.item_name(gh.career_state.CAT_GUITAR, gtr) }
+    gh.draw.fill_rect(mut g, 0, 0, 960, 540, paper())
+    label(mut g, cl, "Congratulations!", 480, 120, 54, 500, gh.ui_mesh_text.AL_CENTRE, ink())
+    if gh.ui_flow.art_loaded(g) && gtr != 255u32 {
+        tex(mut g, gh.career_state.guitar_thumb_id(gtr.to_i32()), 240, 170, 480, 200)
+    }
+    label(mut g, hv, name, 480, 400, 34, 620, gh.ui_mesh_text.AL_CENTRE, ink())
+    label(mut g, hv, "Go buy it in The Store.", 480, 444, 24, 500, gh.ui_mesh_text.AL_CENTRE, ink())
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_CONTINUE)
+}
+
+/// Row of the pending entry in the table, 5 when it is off it.
+fn pending_rank(c: gh.career_state.CareerState) -> u32 {
+    let i = 0u32
+    while i < 5u32 {
+        if i >= c.hs_count.to_u32() || c.hs_pending_score > c.hs_scores[i.to_u64()] { return i }
+        i += 1u32
+    }
+    5u32
+}
+
+pub const HS_KB_X: i32 = 326
+pub const HS_KB_Y: i32 = 402
+
+fn draw_highscore_panel(mut g: gh.Game) {
+    // highscore.milo: names scratched on the bathroom wall.
+    let rock = gh.font_art.FACE_ROCKLETTERS
+    let mark = gh.font_art.FACE_DYINGMARKER
+    if gh.ui_flow.art_loaded(g) {
+        tex(mut g, "xloc_highscore_hs_wall", -38, -50, 992, 667)
+        tex(mut g, "xlocz_highscore_hs_urinaltop", 138, 146, 76, 117)
+        tex(mut g, "xlocz_highscore_hs_urinal", 88, 256, 183, 301)
+        tex(mut g, "xlocz_highscore_hs_handle", 204, 181, 65, 18)
+    } else {
+        gh.game.draw_background(mut g, false)
+    }
+    let black = gh.draw.rgb(0u32, 0u32, 0u32)
+    let c = g.career
+    let pending = c.hs_pending != 0u8
+    label(mut g, gh.font_art.FACE_BLOCKLETTERS_FILL, "TOP ROCKERS", 480, 76, 64, 520, gh.ui_mesh_text.AL_CENTRE, black)
+    let sid = g.cur_song.to_u64()
+    let song = if sid < 64u64 { songs.TITLES[sid] } else { "" }
+    let diffs: [str; 4] = ["EASY", "MEDIUM", "HARD", "EXPERT"]
+    label(mut g, rock, "${song} / ${diffs[g.diff.to_u64()]}", 480, 128, 28, 430, gh.ui_mesh_text.AL_CENTRE, black)
+    let rank = if pending { pending_rank(c) } else { 5u32 }
+    let rows: [i32; 5] = [174, 220, 266, 312, 358]
+    let i = 0u32
+    let held = 0u32
+    while i < 5u32 {
+        let y = rows[i.to_u64()]
+        label(mut g, rock, "${i + 1u32}.", 338, y, 30, 40, gh.ui_mesh_text.AL_LEFT, black)
+        if i == rank {
+            let active = gh.career_state.text_active(c)
+            let name = if active { gh.career_state.text_str(g.career) } else { gh.career_state.profile_name(g.career) }
+            let typed = if active { "${name}_" } else { name }
+            label(mut g, rock, typed, 382, y, 30, 230, gh.ui_mesh_text.AL_LEFT, blood_red())
+            label(mut g, mark, "${c.hs_pending_score}", 730, y, 28, 130, gh.ui_mesh_text.AL_RIGHT, blood_red())
+        } else if held < c.hs_count.to_u32() {
+            label(mut g, rock, gh.career_state.hs_name_str(g.career, held), 382, y, 30, 230, gh.ui_mesh_text.AL_LEFT, black)
+            label(mut g, mark, "${c.hs_scores[held.to_u64()]}", 730, y, 28, 130, gh.ui_mesh_text.AL_RIGHT, black)
+            held += 1u32
+        }
+        i += 1u32
+    }
+    if gh.career_state.text_active(c) {
+        // The port's on-screen keyboard: arrows move, CONTINUE presses.
+        let kb = 0u32
+        while kb < gh.career_state.KB_COUNT {
+            let cx = HS_KB_X + (kb % gh.career_state.KB_COLS).to_i32() * 44
+            let cy = HS_KB_Y + (kb / gh.career_state.KB_COLS).to_i32() * 18
+            let focused = c.text_focus.to_u32() == kb
+            if focused { gh.draw.fill_rect(mut g, cx, cy, 40, 17, black) }
+            gh.draw.draw_text_center(mut g, gh.career_state.kb_label_at(kb), cx + 20, cy + 2, 0u32, if focused { paper() } else { black })
+            kb += 1u32
+        }
+        gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_CONTINUE_UPDOWN)
+    } else {
+        gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_CONTINUE)
+    }
+}
+
+// ---- encore: endgame_encore.milo ----
+
+/// inter_focus packs the Free Bird confirmation: step * 2 + (1 for NO).
+pub fn encore_step(focus: u8) -> u32 { focus.to_u32() / 2u32 }
+
+/// Centre of the YES (`no` false) or NO button at a confirmation step.
+pub fn encore_button(step: u32, no: bool) -> (i32, i32) {
+    if step == 1u32 { if no { (495, 343) } else { (482, 298) } }
+    else if step == 2u32 { if no { (466, 363) } else { (475, 317) } }
+    else if step >= 3u32 { if no { (496, 351) } else { (481, 304) } }
+    else { if no { (484, 442) } else { (456, 396) } }
+}
+
+pub fn encore_yes_hit(step: u32, mx: i32, my: i32) -> bool {
+    let (cx, cy) = encore_button(step, false)
+    gh.ui_flow.button_hit(mx, my, cx, cy, ENCORE_BTN_W, ENCORE_BTN_H)
+}
+
+pub fn encore_no_hit(step: u32, mx: i32, my: i32) -> bool {
+    let (cx, cy) = encore_button(step, true)
+    gh.ui_flow.button_hit(mx, my, cx, cy, ENCORE_BTN_W, ENCORE_BTN_H)
+}
+
+fn encore_word(mut g: gh.Game, step: u32, no: bool, focused: bool) {
+    let (cx, cy) = encore_button(step, no)
+    let c = if focused { blood_red() } else { ink() }
+    let size = if focused { 46 } else { 40 }
+    label(mut g, gh.font_art.FACE_ROCKLETTERS, if no { "no" } else { "yes" }, cx, cy, size, 200, gh.ui_mesh_text.AL_CENTRE, c)
+}
+
+fn draw_encore_panel(mut g: gh.Game) {
+    let mark = gh.font_art.FACE_DYINGMARKER
+    if gh.ui_flow.art_loaded(g) {
+        tex(mut g, "xlocz_endgame_encore_backstage", 0, 0, 960, 540)
+        tex(mut g, "xlocz_endgame_encore_encorepaper", 237, -7, 485, 562)
+        tex(mut g, "endgame_maskingtape1", 680, 130, 48, 145)
+        tex(mut g, "endgame_masktingtape5", 228, 0, 148, 56)
+    } else {
+        gh.game.draw_background(mut g, false)
+        gh.draw.fill_rect(mut g, 237, 0, 485, 540, paper())
+    }
+    label(mut g, mark, "${g.score} points", 298, 70, 22, 170, gh.ui_mesh_text.AL_LEFT, blood_red())
+    label(mut g, mark, "${gh.ui_progress.stars_at(g, g.diff.to_u32(), g.cur_song.to_u32())} stars", 670, 76, 22, 140, gh.ui_mesh_text.AL_RIGHT, blood_red())
+    if g.career.last_cash_award > 0u32 {
+        label(mut g, mark, "$$${g.career.last_cash_award} earned", 483, 100, 22, 160, gh.ui_mesh_text.AL_CENTRE, blood_red())
+    }
+    label(mut g, mark, "GIVE YOUR AUDIENCE AN", 482, 138, 24, 340, gh.ui_mesh_text.AL_CENTRE, ink())
+    label(mut g, gh.font_art.FACE_ROCKLETTERS, "ENCORE?", 482, 176, 44, 320, gh.ui_mesh_text.AL_CENTRE, blood_red())
+    let step = encore_step(g.career.inter_focus)
+    let msg = if encore_song(g.cur_song.to_u32()) != 39u32 { "They are still shouting for more. Play the encore?" } else { "Looks like the time has come. They're chanting for Free Bird. You knew it would happen one day. You wanna do this?" }
+    gh.ui_mesh_text.para(mut g, mark, msg, 281, 206, 22, 396, gh.ui_mesh_text.AL_TOP_LEFT, ink())
+    if step > 0u32 {
+        // freebird<step>.grp: a second sheet asking again.
+        gh.draw.fill_rect(mut g, 300, 186, 360, 210, paper())
+        if gh.ui_flow.art_loaded(g) { tex(mut g, "xlocz_endgame_encore_encorepaper", 290, 176, 380, 230) }
+        let asks: [str; 3] = [
+            "Wait, you really want to play Free Bird?",
+            "This move can only be pulled off by a TRUE hero! \nYou still game?",
+            "Okay, last chance... \nYou really want to play Free Bird?",
+        ]
+        gh.ui_mesh_text.para(mut g, mark, asks[(step - 1u32).to_u64()], 480, 230, 22, 320, gh.ui_mesh_text.AL_TOP, ink())
+    }
+    let no = (g.career.inter_focus & 1u8) != 0u8
+    encore_word(mut g, step, false, !no)
+    encore_word(mut g, step, true, no)
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_CONTINUE_UPDOWN)
+}
+
+// ---- win game: win_<difficulty>.milo ----
+
+fn win_letter(diff: u32) -> str {
+    if diff == 0u32 { return "Dear ______________________,\n\nCongrats on beating Guitar Hero II on Easy. Time to step it up a notch, Ace.\n\nYou want cash awards? Play on MEDIUM, HARD, or EXPERT. You'll be able to buy new guitars, new songs, new finishes... whatever your little rock star heart desires. Who knows, maybe we'll even throw a new mode atcha'!\n\nWelcome to the big time, kiddo.\n\nKisses,\nThe Management" }
+    if diff == 1u32 { return "Dear ______________________,\n\nCongrats, you beat Guitar Hero II on Medium. Nicely done.\n\nSo you probably know that you can score more cash and buy more stuff if you play HARD or EXPERT, right? Buying stuff is good. Buying stuff makes people like you.\n\nSo let's take it up a level, shall we? Just keep sellin' out gigs and we'll keep sucking up to you.\n\nSmooches,\nThe Management" }
+    if diff == 2u32 { return "Dear ______________________,\n\nCongrats, you beat Guitar Hero II on Hard. That's no small feat.\n\nThink you've got what it takes to really blow their minds? Try this bad boy out on EXPERT. They call it EXPERT for a reason. There may be a reward waiting for you if you succeed.\n\nSo stretch out them stubby little fingers, Tex, you've got truckload of pain awaiting you. The power of ROCK compels you.\n\nHugs,\nThe Management" }
+    "Dear ______________________,\n\nWow... You just beat Guitar Hero II on EXPERT.\n\nYou've joined the ranks of... well... not very many people. You're kinda out there all alone, a legend among the common folk.\n\nHave you beaten every song with FIVE STARS? If not, get back to work, champ. You might just be rewarded for your efforts.\n\nAnd, uh, seriously? That was awesome. Congratulations.\n\nLove,\nThe Management"
+}
+
+fn win_art(diff: u32) -> (str, str, str, str) {
+    if diff == 0u32 { return ("xloc_win_easy_cinderblock", "xloc_win_easy_letter", "xloc_win_easy_sticker_mess", "xloc_win_easy_skull_gw") }
+    if diff == 1u32 { return ("xloc_win_medium_cinderblock", "xloc_win_medium_letter", "xloc_win_medium_sticker_mess", "xloc_win_medium_skull_gw") }
+    if diff == 2u32 { return ("xloc_win_hard_cinderblock", "xloc_win_hard_letter", "xloc_win_hard_sticker_mess", "xloc_win_hard_skull_gw") }
+    ("xloc_win_expert_cinderblock", "xloc_win_expert_letter", "xloc_win_expert_sticker_mess", "xloc_win_expert_skull_gw")
+}
+
+fn draw_win_panel(mut g: gh.Game) {
+    let diff = g.diff.to_u32()
+    let (wall, letter, stickers, skull) = win_art(diff)
+    draw_wall(mut g, wall)
+    if gh.ui_flow.art_loaded(g) { gh.miloart.draw_tex_tint(mut g, gh.ui_flow.tex_idx(stickers), 321, -11, 540, 450, 178u32, gh.draw.rgb(128u32, 128u32, 128u32)) } // we_stickers.mat
+    draw_letter(mut g, letter, 214, 532)
+    if gh.ui_flow.art_loaded(g) {
+        gh.miloart.draw_tex_tint(mut g, gh.ui_flow.tex_idx(skull), 265, 40, 62, 62, 255u32, ink())
+        tex(mut g, "endgame_maskingtape1", 705, 43, 71, 135)
+        tex(mut g, "endgame_masktingtape5", 202, -7, 161, 49)
+    }
+    gh.ui_mesh_text.para(mut g, gh.font_art.FACE_CLARENDON, win_letter(diff), 256, 123, 16, 440, gh.ui_mesh_text.AL_TOP_LEFT, ink())
+    label(mut g, gh.font_art.FACE_DYINGMARKER, gh.career_state.profile_name(g.career), 313, 143, 24, 200, gh.ui_mesh_text.AL_LEFT, gh.draw.rgb(64u32, 64u32, 64u32))
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_CONTINUE)
+}
+
+fn draw_complete_panel(mut g: gh.Game, mx: i32, my: i32) {
+    // complete.milo: the gunsho poster on the cinderblock wall with its
+    // three spray-painted buttons (comp_selsong / restart / quit).
+    if gh.ui_flow.art_loaded(g) {
+        gh.miloart.draw_tex_tint(mut g, gh.ui_flow.tex_idx("endgame_cinderblock"), 0, 0, 480, 540, 255u32, gh.draw.rgb(140u32, 140u32, 136u32))
+        gh.miloart.draw_tex_tint(mut g, gh.ui_flow.tex_idx("endgame_cinderblock"), 480, 0, 480, 540, 255u32, gh.draw.rgb(140u32, 140u32, 136u32))
+        gh.miloart.draw_tex(mut g, gh.ui_flow.tex_idx("xlocz_complete_gunsho"), 228, -22, 486, 562, 255u32)
+    } else {
+        gh.game.draw_background(mut g, false)
+    }
+    let i = 0u32
+    while i < 3u32 {
+        let focused = g.career.inter_focus.to_u32() == i || complete_button_at(mx, my) == i.to_i32()
+        let c = if focused { gh.draw.rgb(224u32, 218u32, 150u32) } else { gh.draw.rgb(196u32, 116u32, 196u32) }
+        let size = if focused { 52 } else { 48 }
+        let label = complete_label(g, i)
+        let w = gh.font_art.text_width_px(gh.font_art.FACE_GUNSHO, label, size)
+        gh.font_art.draw_face_px_xy(mut g, gh.font_art.FACE_GUNSHO, label, 480 - w / 2, complete_button_cy(i) + 17, size, size, c)
+        i += 1u32
+    }
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_CONTINUE_UPDOWN)
+}
+
+pub fn draw_interstitial(mut g: gh.Game, mx: i32, my: i32) {
+    let kind = g.career.inter_kind
+    if kind == gh.career_state.INTER_STATUS {
+        draw_status_panel(mut g)
+    } else if kind == gh.career_state.INTER_UNLOCK_VENUE {
+        draw_unlock_venue_panel(mut g)
+    } else if kind == gh.career_state.INTER_CASH {
+        draw_cash_panel(mut g)
+    } else if kind == gh.career_state.INTER_UNLOCK_GUITAR {
+        draw_unlock_guitar_panel(mut g)
+    } else if kind == gh.career_state.INTER_HIGHSCORE {
+        draw_highscore_panel(mut g)
+    } else if kind == gh.career_state.INTER_ENCORE {
+        draw_encore_panel(mut g)
+    } else if kind == gh.career_state.INTER_WIN {
+        draw_win_panel(mut g)
+    } else {
+        draw_complete_panel(mut g, mx, my)
+    }
+}
+
+test "ui_career_flows queue core begins advances and commits highscore" {
+    let c = gh.career_state.career_defaults()
+    assert !begin_on(mut c)
+    let _a = gh.career_state.queue_push(mut c, gh.career_state.INTER_CASH)
+    let _b = gh.career_state.queue_push(mut c, gh.career_state.INTER_HIGHSCORE)
+    c.hs_pending = 1u8
+    c.hs_pending_score = 12345u32
+    c.hs_pending_song = 0u16
+    c.hs_pending_name = 3u8
+    assert begin_on(mut c)
+    assert c.inter_kind == gh.career_state.INTER_CASH
+    assert advance_on(mut c) == gh.career_state.INTER_HIGHSCORE
+    assert advance_on(mut c) == 255u8
+    assert c.inter_active == 0u8
+    // Leaving the HS panel committed the entry exactly once.
+    assert c.hs_count == 1u8
+    assert c.hs_scores[0u64] == 12345u32
+    // Encore defaults to YES (DTB focus), the poster to CONTINUE.
+    assert default_focus(gh.career_state.INTER_ENCORE) == 0u8
+    assert default_focus(gh.career_state.INTER_COMPLETE) == 0u8
+    assert before_results(gh.career_state.INTER_ENCORE) && before_results(gh.career_state.INTER_WIN)
+    assert !before_results(gh.career_state.INTER_COMPLETE)
+    assert hs_name_cycle(0u32, -1i32) == 7u32
+    assert hs_name_cycle(7u32, 1i32) == 0u32
+    finish(mut c)
+    assert gh.career_state.queue_len(c) == 0u32
+}
+
+test "ui_career_flows button hit geometry" {
+    let step = 0u32
+    while step < 4u32 {
+        let (yx, yy) = encore_button(step, false)
+        let (nx, ny) = encore_button(step, true)
+        assert encore_yes_hit(step, yx, yy) && !encore_no_hit(step, yx, yy)
+        assert encore_no_hit(step, nx, ny) && !encore_yes_hit(step, nx, ny)
+        step += 1u32
+    }
+    assert keyboard_cell(HS_KB_X + 20, HS_KB_Y + 8) == 0i32
+    assert keyboard_cell(HS_KB_X + 44 * 8 + 20, HS_KB_Y + 18 * 3 + 8) == 38i32
+    assert keyboard_cell(HS_KB_X + 44 * 9 + 20, HS_KB_Y + 18 * 3 + 8) == -1i32
+    assert encore_step(6u8) == 3u32
+    // Every destination frames a camera inside the map.
+    let v = 1u32
+    while v < 8u32 {
+        let (vx, _vy, vw) = route_view(v)
+        assert vw >= 320 && vw <= 1000 && vx >= 0
+        v += 1u32
+    }
+    assert complete_button_at(480, complete_button_cy(0u32)) == 0i32
+    assert complete_button_at(480, complete_button_cy(1u32)) == 1i32
+    assert complete_button_at(480, complete_button_cy(2u32)) == 2i32
+    assert complete_button_at(480, 120) == -1i32
+    // Free Bird status art resolves for the encore panel.
+    assert art_meta.SONG_STATUS[39u64] < 19u16
+    assert gh.miloart.tex_index("endgame_newspaper") >= 0i32
+    assert gh.miloart.tex_index("endgame_maskingtape1") >= 0i32
+    // Sponsorship photos per status (sponsorship<status> matching
+    // sponsor_blurb<status>; Boss ships none; status 9 re-issues
+    // sponsorship1) and the encore/cash backstage art.
+    assert status_sponsor_pic_id(0u32) == "xlocz_sponsorship1_ernieball_strings1"
+    assert status_sponsor_pic_id(1u32) == "xlocz_sponsorship1_ernieball_strings1"
+    assert status_sponsor_pic_id(2u32) == "xlocz_sponsorship2_line6_pic"
+    assert status_sponsor_pic_id(7u32) == "xlocz_sponsorship7_randall_pic"
+    assert status_sponsor_pic_id(8u32) == ""
+    assert status_sponsor_pic_id(9u32) == "xlocz_sponsorship1_ernieball_strings1"
+    assert status_sponsor_logo_id(1u32) == "xloc_sponsorship1_ernieball_gw"
+    assert status_sponsor_logo_id(2u32) == "xloc_sponsorship2_line6"
+    assert status_sponsor_logo_id(8u32) == "xloc_sponsorship8_boss_gw"
+    assert status_sponsor_logo_id(9u32) == "xloc_sponsorship1_ernieball_gw"
+    let st = 0u32
+    while st < 10u32 {
+        assert gh.miloart.tex_index(status_sponsor_logo_id(st)) >= 0i32
+        let pic = status_sponsor_pic_id(st)
+        if pic.len() > 0u64 {
+            assert gh.miloart.tex_index(pic) >= 0i32
+        }
+        st += 1u32
+    }
+    assert gh.miloart.tex_index("xlocz_sponsorship6_mesaboogie_pic") >= 0i32
+    assert gh.miloart.tex_index("xlocz_endgame_encore_backstage") >= 0i32
+    assert gh.miloart.tex_index("xlocz_endgame_encore_encorepaper") >= 0i32
+    assert gh.miloart.tex_index("xlocz_complete_gunsho") >= 0i32
+    assert gh.miloart.tex_width(gh.miloart.tex_index("xlocz_complete_gunsho").to_u32()) == 256u32
+    assert gh.miloart.tex_height(gh.miloart.tex_index("xlocz_complete_gunsho").to_u32()) == 512u32
+    assert gh.miloart.tex_index("xlocz_highscore_hs_urinal") >= 0i32
+    assert gh.miloart.tex_index("xlocz_textentry_char_arrow_up") >= 0i32
+    assert gh.miloart.tex_index("xlocz_unlockvenue1_film_matte_gw") >= 0i32
+}

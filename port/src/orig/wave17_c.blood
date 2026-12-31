@@ -1,0 +1,2390 @@
+namespace gh.orig
+
+// Wave 17-C: dedicated faithful translations of eight previously
+// comment/callee-only originals. Pointer-heavy originals use explicit
+// word/array storage in the structs: name registries the lookup
+// helpers actually search, object tables whose words the getters
+// read, slot-dispatch tables whose handlers write object fields,
+// bump arenas and free/destroy lists. Indices past the fixed tables
+// set `overflow` instead of writing out of bounds (or, for polling
+// loops, stop the poll instead of spinning forever as the original
+// would).
+
+// Wrap an i32 to the signed-short range (the original reads these
+// values through `(short)` fields).
+pub fn w17c_s16(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffffu32
+    if u >= 0x8000u32 { u.to_i32() - 0x10000i32 } else { u.to_i32() }
+}
+
+// Low 32 bits of a 64-bit product/sum/difference, reinterpreted as
+// signed i32: the wrapping arithmetic the original PS2 code performs
+// on `int` / pointers.
+pub fn w17c_low32(v: i64) -> i32 {
+    let p = v & 4294967295i64
+    if p >= 2147483648i64 { (p - 4294967296i64).to_i32() } else { p.to_i32() }
+}
+
+pub fn w17c_wrap_add_i32(a: i32, b: i32) -> i32 {
+    w17c_low32(a.to_i64() + b.to_i64())
+}
+
+pub fn w17c_wrap_sub_i32(a: i32, b: i32) -> i32 {
+    w17c_low32(a.to_i64() - b.to_i64())
+}
+
+pub fn w17c_wrap_mul_i32(a: i32, b: i32) -> i32 {
+    w17c_low32(a.to_i64() * b.to_i64())
+}
+
+// The `diff * -0x55555555 >> 2` idiom used by FUN_0010c730: element
+// count of a 0xc-stride vector, with wrapping i32 multiplication and
+// an arithmetic shift.
+pub fn w17c_magic_count_0010c730(diff: i32) -> i32 {
+    let w = w17c_low32(diff.to_i64() * (0i64 - 1431655765i64))
+    (w.to_i64() >> 2i64).to_i32()
+}
+
+// ---------------------------------------------------------------------
+// FUN_00225ce0: resolve a named object, report it through vtable
+// slot +0xdc, then for indices 0 and 1 resolve four sub-objects and
+// report them through vtable slots +0x9c/+0xac/+0xbc/+0xcc.
+// ---------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17Lookup00225ce0 {
+    pub this_addr: i32 = 0x5000i32,
+    // Vtable shorts used to adjust `this` for each virtual call.
+    pub vt_short_d8: i32 = 0i32,
+    pub vt_short_98: i32 = 0i32,
+    pub vt_short_a8: i32 = 0i32,
+    pub vt_short_b8: i32 = 0i32,
+    pub vt_short_c8: i32 = 0i32,
+    // Intern cache for FUN_002d34d0(&cell, code): string-address code
+    // -> name id; a miss interns a fresh id from next_name_id.
+    pub name_codes: [i32; 8] = [0i32; 8],
+    pub name_ids: [i32; 8] = [0i32; 8],
+    pub name_len: i32 = 0i32,
+    pub next_name_id: i32 = 508i32,
+    // FUN_00312b28(0x4317a0, i) name-code table indexed by i.
+    pub name312_codes: [i32; 2] = [0i32; 2],
+    // FUN_002afa10(root, name, 1) registry keyed by (root, name id).
+    pub reg_roots: [i32; 16] = [0i32; 16],
+    pub reg_names: [i32; 16] = [0i32; 16],
+    pub reg_objs: [i32; 16] = [0i32; 16],
+    pub reg_len: i32 = 0i32,
+    // Object table keyed by object id: word0 read by FUN_002b7810,
+    // float pair (f0, f1) read by FUN_002b78f8 (f1 == 0 selects the
+    // int conversion of f0's bits, as in the original).
+    pub obj_keys: [i32; 16] = [0i32; 16],
+    pub obj_word0: [i32; 16] = [0i32; 16],
+    pub obj_f0: [f32; 16] = [0.0f32; 16],
+    pub obj_f1: [f32; 16] = [0.0f32; 16],
+    pub obj_len: i32 = 0i32,
+    // Slot-dispatch report state on `this`: slot +0xdc stored its
+    // present flag, and slots +0x9c/+0xac/+0xbc/+0xcc (by iteration
+    // index) stored the reported this-adjustments and values.
+    pub dc_this_adj: i32 = 0i32,
+    pub dc_flag: bool = false,
+    pub call_idx: [i32; 2] = [0i32; 2],
+    pub v9c_this: [i32; 2] = [0i32; 2],
+    pub v9c_val: [i32; 2] = [0i32; 2],
+    pub vac_this: [i32; 2] = [0i32; 2],
+    pub vac_val: [f32; 2] = [0.0f32; 2],
+    pub vbc_this: [i32; 2] = [0i32; 2],
+    pub vbc_val: [f32; 2] = [0.0f32; 2],
+    pub vcc_this: [i32; 2] = [0i32; 2],
+    pub vcc_val: [f32; 2] = [0.0f32; 2],
+    pub overflow: bool = false,
+}
+
+pub fn w17c_intern_00225ce0(mut s: W17Lookup00225ce0, code: i32) -> i32 {
+    // FUN_002d34d0(&cell, code): intern cache searched by code.
+    let i = 0i32
+    while i < s.name_len {
+        if s.name_codes[i.to_u64()] == code { return s.name_ids[i.to_u64()] }
+        i = i + 1i32
+    }
+    let id = s.next_name_id
+    s.next_name_id = s.next_name_id + 1i32
+    if s.name_len >= 0i32 && s.name_len < 8i32 {
+        s.name_codes[s.name_len.to_u64()] = code
+        s.name_ids[s.name_len.to_u64()] = id
+        s.name_len = s.name_len + 1i32
+    } else {
+        s.overflow = true
+    }
+    id
+}
+
+pub fn w17c_lookup_obj_00225ce0(mut s: W17Lookup00225ce0, root: i32, name: i32) -> i32 {
+    // FUN_002afa10(root, name, 1): registry searched by (root, name).
+    let i = 0i32
+    while i < s.reg_len {
+        if s.reg_roots[i.to_u64()] == root && s.reg_names[i.to_u64()] == name {
+            return s.reg_objs[i.to_u64()]
+        }
+        i = i + 1i32
+    }
+    0i32
+}
+
+pub fn w17c_obj_word0_00225ce0(s: W17Lookup00225ce0, obj: i32) -> i32 {
+    // FUN_002b7810(*obj + 8, obj): the object's first word.
+    let i = 0i32
+    while i < s.obj_len {
+        if s.obj_keys[i.to_u64()] == obj { return s.obj_word0[i.to_u64()] }
+        i = i + 1i32
+    }
+    0i32
+}
+
+pub fn w17c_obj_float_00225ce0(s: W17Lookup00225ce0, obj: i32) -> f32 {
+    // FUN_002b78f8(*obj + 8, obj): f1 == 0 selects (float)(int)f0.
+    let i = 0i32
+    while i < s.obj_len {
+        if s.obj_keys[i.to_u64()] == obj {
+            let f0 = s.obj_f0[i.to_u64()]
+            if s.obj_f1[i.to_u64()] == 0.0f32 { return f0.to_i32().to_f32() }
+            return f0
+        }
+        i = i + 1i32
+    }
+    0.0f32
+}
+
+/// FUN_00225ce0(param_1, param_2):
+///   FUN_002d34d0(&name, 0x431798); init = FUN_002afa10(param_2, name, 1)
+///   (registry searched by (param_2, interned name)); present =
+///   FUN_002b7810(*init + 8, init) (init's first word); virtual call
+///   at *param_1 + 0xdc with (param_1 + (short)(*param_1 + 0xd8),
+///   present != 0), whose handler stores the flag on `this`. Then a
+///   do-while over i = 0, 1: name_i = FUN_00312b28(0x4317a0, i),
+///   FUN_002d34d0(&uStack_dc, name_i), parent = FUN_002afa10(param_2,
+///   name_i, 1). Four lookups from parent -- 0x4317a8 via
+///   FUN_002b7810, and 0x431708 / 0x4317b0 / 0x4317b8 via
+///   FUN_002b78f8, each called with (*child + 8, child). Calls: slot
+///   +0x9c with (this + short98, i, 7810 result); slot +0xac with
+///   (78f8 value at 0x431708, this + short_a8, i); slot +0xbc with
+///   (78f8 value at 0x4317b0, this + short_b8, i); then iVar6 = i + 1
+///   and slot +0xcc with (78f8 value at 0x4317b8, this + short_c8, i)
+///   -- the index argument is still the old i. Each handler writes
+///   its reported values into the `this` report arrays. Loop while
+///   iVar6 < 2.
+pub fn lookup_and_dispatch_00225ce0(mut s: W17Lookup00225ce0, param2_addr: i32) {
+    let name0 = w17c_intern_00225ce0(mut s, 0x431798i32)
+    let init_obj = w17c_lookup_obj_00225ce0(mut s, param2_addr, name0)
+    let first = w17c_obj_word0_00225ce0(s, init_obj)
+    // Slot +0xdc handler: store the present flag on `this`.
+    s.dc_this_adj = w17c_wrap_add_i32(s.this_addr, w17c_s16(s.vt_short_d8))
+    s.dc_flag = first != 0i32
+    let i_var5 = 0i32
+    while true {
+        let idx = i_var5
+        let in_range = idx >= 0i32 && idx < 2i32
+        if !in_range { s.overflow = true }
+        let iu = if in_range { idx.to_u64() } else { 0u64 }
+        let name_i_code = if in_range { s.name312_codes[iu] } else { 0i32 }
+        let name_i = w17c_intern_00225ce0(mut s, name_i_code)
+        let parent = w17c_lookup_obj_00225ce0(mut s, param2_addr, name_i)
+        let name_7a8 = w17c_intern_00225ce0(mut s, 0x4317a8i32)
+        let child_7a8 = w17c_lookup_obj_00225ce0(mut s, parent, name_7a8)
+        let val_7810 = w17c_obj_word0_00225ce0(s, child_7a8)
+        let name_708 = w17c_intern_00225ce0(mut s, 0x431708i32)
+        let child_708 = w17c_lookup_obj_00225ce0(mut s, parent, name_708)
+        let val_708 = w17c_obj_float_00225ce0(s, child_708)
+        let name_7b0 = w17c_intern_00225ce0(mut s, 0x4317b0i32)
+        let child_7b0 = w17c_lookup_obj_00225ce0(mut s, parent, name_7b0)
+        let val_7b0 = w17c_obj_float_00225ce0(s, child_7b0)
+        let name_7b8 = w17c_intern_00225ce0(mut s, 0x4317b8i32)
+        let child_7b8 = w17c_lookup_obj_00225ce0(mut s, parent, name_7b8)
+        let val_7b8 = w17c_obj_float_00225ce0(s, child_7b8)
+        if in_range {
+            // Slot handlers +0x9c/+0xac/+0xbc/+0xcc write their
+            // reported this-adjustments and values on `this`.
+            s.call_idx[iu] = idx
+            s.v9c_this[iu] = w17c_wrap_add_i32(s.this_addr, w17c_s16(s.vt_short_98))
+            s.v9c_val[iu] = val_7810
+            s.vac_this[iu] = w17c_wrap_add_i32(s.this_addr, w17c_s16(s.vt_short_a8))
+            s.vac_val[iu] = val_708
+            s.vbc_this[iu] = w17c_wrap_add_i32(s.this_addr, w17c_s16(s.vt_short_b8))
+            s.vbc_val[iu] = val_7b0
+            let i_var6 = idx + 1i32
+            s.vcc_this[iu] = w17c_wrap_add_i32(s.this_addr, w17c_s16(s.vt_short_c8))
+            s.vcc_val[iu] = val_7b8
+            i_var5 = i_var6
+        }
+        if !(idx + 1i32 < 2i32) { break }
+    }
+}
+
+fn w17c_lookup_fixture_00225ce0() -> W17Lookup00225ce0 {
+    let s = W17Lookup00225ce0 {}
+    s.this_addr = 0x5000i32
+    s.vt_short_d8 = 0x10i32
+    s.vt_short_98 = 0x20i32
+    s.vt_short_a8 = -4i32
+    s.vt_short_b8 = 8i32
+    s.vt_short_c8 = 0x10004i32
+    // Intern cache: init name 501, per-index names 502/503, child
+    // names 504..507.
+    s.name_codes[0] = 0x431798i32
+    s.name_ids[0] = 501i32
+    s.name_codes[1] = 0x7010i32
+    s.name_ids[1] = 502i32
+    s.name_codes[2] = 0x7020i32
+    s.name_ids[2] = 503i32
+    s.name_codes[3] = 0x4317a8i32
+    s.name_ids[3] = 504i32
+    s.name_codes[4] = 0x431708i32
+    s.name_ids[4] = 505i32
+    s.name_codes[5] = 0x4317b0i32
+    s.name_ids[5] = 506i32
+    s.name_codes[6] = 0x4317b8i32
+    s.name_ids[6] = 507i32
+    s.name_len = 7i32
+    s.next_name_id = 508i32
+    s.name312_codes[0] = 0x7010i32
+    s.name312_codes[1] = 0x7020i32
+    // Registry: init under root 0x4000; parents 0x8000/0x8100 under
+    // the per-index names; children under each parent.
+    s.reg_roots[0] = 0x4000i32
+    s.reg_names[0] = 501i32
+    s.reg_objs[0] = 0x6000i32
+    s.reg_roots[1] = 0x4000i32
+    s.reg_names[1] = 502i32
+    s.reg_objs[1] = 0x8000i32
+    s.reg_roots[2] = 0x4000i32
+    s.reg_names[2] = 503i32
+    s.reg_objs[2] = 0x8100i32
+    s.reg_roots[3] = 0x8000i32
+    s.reg_names[3] = 504i32
+    s.reg_objs[3] = 0x8200i32
+    s.reg_roots[4] = 0x8000i32
+    s.reg_names[4] = 505i32
+    s.reg_objs[4] = 0x8300i32
+    s.reg_roots[5] = 0x8000i32
+    s.reg_names[5] = 506i32
+    s.reg_objs[5] = 0x8400i32
+    s.reg_roots[6] = 0x8000i32
+    s.reg_names[6] = 507i32
+    s.reg_objs[6] = 0x8500i32
+    s.reg_roots[7] = 0x8100i32
+    s.reg_names[7] = 504i32
+    s.reg_objs[7] = 0x8600i32
+    s.reg_roots[8] = 0x8100i32
+    s.reg_names[8] = 505i32
+    s.reg_objs[8] = 0x8700i32
+    s.reg_roots[9] = 0x8100i32
+    s.reg_names[9] = 506i32
+    s.reg_objs[9] = 0x8800i32
+    s.reg_roots[10] = 0x8100i32
+    s.reg_names[10] = 507i32
+    s.reg_objs[10] = 0x8900i32
+    s.reg_len = 11i32
+    // Objects: entry 0 is init (word0 0), then per index the 7810
+    // child (word0 111/222) and the three float children.
+    s.obj_keys[0] = 0x6000i32
+    s.obj_word0[0] = 0i32
+    s.obj_keys[1] = 0x8200i32
+    s.obj_word0[1] = 111i32
+    s.obj_keys[2] = 0x8300i32
+    s.obj_f0[2] = 1.5f32
+    s.obj_f1[2] = 1.0f32
+    s.obj_keys[3] = 0x8400i32
+    s.obj_f0[3] = 2.5f32
+    s.obj_f1[3] = 1.0f32
+    s.obj_keys[4] = 0x8500i32
+    s.obj_f0[4] = 3.5f32
+    s.obj_f1[4] = 1.0f32
+    s.obj_keys[5] = 0x8600i32
+    s.obj_word0[5] = 222i32
+    s.obj_keys[6] = 0x8700i32
+    s.obj_f0[6] = 4.5f32
+    s.obj_f1[6] = 1.0f32
+    s.obj_keys[7] = 0x8800i32
+    s.obj_f0[7] = 5.5f32
+    s.obj_f1[7] = 1.0f32
+    s.obj_keys[8] = 0x8900i32
+    s.obj_f0[8] = 6.5f32
+    s.obj_f1[8] = 1.0f32
+    s.obj_len = 9i32
+    s
+}
+
+test "wave17c FUN_00225ce0 resolves init then two iterations through four slots" {
+    let s = w17c_lookup_fixture_00225ce0()
+    lookup_and_dispatch_00225ce0(mut s, 0x4000i32)
+    assert s.dc_this_adj == 0x5010i32 && s.dc_flag == false
+    assert s.name_len == 7i32 && s.reg_len == 11i32
+    assert s.call_idx[0] == 0i32 && s.call_idx[1] == 1i32
+    assert s.v9c_this[0] == 0x5020i32 && s.v9c_val[0] == 111i32 && s.v9c_val[1] == 222i32
+    assert s.vac_val[0] == 1.5 && s.vbc_val[1] == 5.5 && s.vcc_val[1] == 6.5
+    assert s.vac_this[1] == 0x4ffci32 && s.vbc_this[1] == 0x5008i32 && s.vcc_this[1] == 0x5004i32
+    assert !s.overflow
+}
+
+test "wave17c FUN_00225ce0 first lookup nonzero sets dc flag and short wraps" {
+    let s = w17c_lookup_fixture_00225ce0()
+    s.vt_short_d8 = 0xffffi32
+    s.obj_word0[0] = 77i32
+    lookup_and_dispatch_00225ce0(mut s, 0x4000i32)
+    assert s.dc_flag == true && s.dc_this_adj == 0x4fffi32
+}
+
+// ---------------------------------------------------------------------
+// FUN_002e5568: poll/advance a stream sub-object, with the callback
+// packet branch when the early condition is false.
+// ---------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17Stream002e5568 {
+    pub owner_word8: i32 = 0i32,
+    pub sub_id: i32 = 0i32,
+    pub sub_w4: i32 = 0i32,
+    pub sub_w8: i32 = 0i32,
+    pub sub_wc0: i32 = 0i32,
+    pub sub_w108: i32 = 0i32,
+    pub sub_w128: i32 = 0i32,
+    pub sub_w130: i32 = 0i32,
+    pub sub_w160: i32 = 0i32,
+    pub sub_w184: i32 = 0i32,
+    pub sub_w878: i32 = 0i32,
+    pub sub_w1c8: i32 = 0i32,
+    pub sub_w1d4: i32 = 0i32,
+    pub sub_w1d8: i32 = 0i32,
+    pub sub_w1e4: i32 = 0i32,
+    pub sub_w1e8: i32 = 0i32,
+    pub sub_w1f4: i32 = 0i32,
+    pub sub_w1d0: i32 = 0i32,
+    pub sub_w1e0: i32 = 0i32,
+    pub sub_w1f0: i32 = 0i32,
+    pub cb_sub_id: i32 = 0i32,
+    pub cb_sub_present: bool = true,
+    pub cb_present: bool = false,
+    pub cb_word1c: i32 = 0i32,
+    // FUN_002e52b0 device poll: each poll advances poll_tick; the
+    // poll returns poll_value once poll_tick reaches poll_ready_at.
+    pub poll_tick: i32 = 0i32,
+    pub poll_ready_at: i32 = 1i32,
+    pub poll_value: u64 = 0u64,
+    // FUN_002eb078 under FUN_002e5c48: same tick/ready model, and on
+    // ready the mode target object's flag word (+0x28) is set.
+    pub poll2_tick: i32 = 0i32,
+    pub poll2_ready_at: i32 = 1i32,
+    pub modeflag_word: i32 = 0i32,
+    pub packet_word0: i32 = 0i32,
+    // FUN_002e6840 dispatch state on the sub-object: the active
+    // advance handler (0 none, 1 = FUN_002e60a0, 2 = FUN_002e6360)
+    // and the descriptor words it wrote (source word(s), cursor).
+    pub active_handler: i32 = 0i32,
+    pub desc_src: i32 = 0i32,
+    pub desc_src2: i32 = 0i32,
+    pub desc_cursor: i32 = 0i32,
+    // Callback invocation state recorded on the reloaded sub-object.
+    pub cb_invoked: bool = false,
+    pub cb_seen_packet: i32 = 0i32,
+    pub cb_seen_tag: i32 = 0i32,
+}
+
+pub fn w17c_poll_52b0_002e5568(mut s: W17Stream002e5568) -> u64 {
+    // FUN_002e52b0(sub, 0): device poll against the ready tick.
+    s.poll_tick = s.poll_tick + 1i32
+    if s.poll_tick >= s.poll_ready_at { return s.poll_value }
+    0u64
+}
+
+pub fn w17c_poll_5c48_002e5568(mut s: W17Stream002e5568) -> i64 {
+    // FUN_002e5c48(sub): mode +0x184 picks the target object word
+    // (+0x1f0 for mode 2, +0x1e0 for mode 1, +0x1d0 otherwise; mode 3
+    // with +0x130 set first clears +0x130); FUN_002eb078 then reports
+    // ready by the poll2 tick model and flags the target (+0x28 = 1).
+    if s.sub_w184 == 3i32 && s.sub_w130 != 0i32 { s.sub_w130 = 0i32 }
+    let target = if s.sub_w184 == 2i32 {
+        s.sub_w1f0
+    } else if s.sub_w184 == 1i32 {
+        s.sub_w1e0
+    } else {
+        s.sub_w1d0
+    }
+    s.poll2_tick = s.poll2_tick + 1i32
+    if s.poll2_tick >= s.poll2_ready_at && target != 0i32 {
+        s.modeflag_word = 1i32
+        return 1i64
+    }
+    0i64
+}
+
+// FUN_002e6840 from its own body: a nonzero third argument
+// dispatches FUN_002e60a0 (mode +0x184 == 3; source word picked by
+// +0x160 == 3) or FUN_002e6360 (otherwise; two source words picked
+// by +0x160), always with (arg2 - 1) as the handler cursor; the
+// handler writes those descriptor words on the sub-object. Then
+// +0x108: 1 -> 2.
+pub fn w17c_call_6840_002e5568(mut s: W17Stream002e5568, arg2: i32, arg3: i32) {
+    s.active_handler = 0i32
+    if arg3 != 0i32 {
+        if s.sub_w184 == 3i32 {
+            s.active_handler = 1i32
+            s.desc_src = if s.sub_w160 == 3i32 { s.sub_w1d4 } else { s.sub_w1c8 }
+            s.desc_cursor = arg2 - 1i32
+        } else {
+            s.active_handler = 2i32
+            if s.sub_w160 == 3i32 {
+                s.desc_src = s.sub_w1e4
+                s.desc_src2 = s.sub_w1f4
+            } else {
+                s.desc_src = s.sub_w1d8
+                s.desc_src2 = s.sub_w1e8
+            }
+            s.desc_cursor = arg2 - 1i32
+        }
+    }
+    if s.sub_w108 == 1i32 { s.sub_w108 = 2i32 }
+}
+
+/// FUN_002e5568(param_1, param_2, param_3):
+///   sub = *(param_1 + 0x40); bVar2 = false.
+///   Early branch (param_3 == -1 || param_2 < param_3): when
+///   *(sub + 8) == 0 store 0 to *(param_1 + 8) and 1 to *(sub + 8);
+///   r = FUN_002e52b0(sub, 0) (device poll, see w17c_poll_52b0);
+///   result = 0, and when r != 0, result = (FUN_002e5c48(sub) != 0).
+///   Then the LAB_002e5644 tail value is *(sub + 0x878).
+///   Late branch: result = FUN_002e52b0(sub, 0) raw; packet[0] = 1;
+///   when param_1 != 0, bVar2 = true and the reloaded sub at
+///   param_1 + 0x40 either is null (goto tail), has a null +0x18
+///   callback (goto tail with *(sub + 0x878)), or invokes its
+///   callback with (param_1, packet, *(cb_sub + 0x1c)), which records
+///   the packet word and tag on the reloaded sub; bVar2 is then set
+///   true regardless. Tail value is *(sub + 0x878).
+///   When the tail value is nonzero return 0. Otherwise run
+///   FUN_002e6840(sub, *(sub + 0x128), *(sub + 4));
+///   iVar3 = *(sub + 0xc0) in every case, but only the
+///   mode(+0x184) != 3 && !bVar2 case first toggles *(sub + 0x130)
+///   between 0 and 1. *(param_1 + 8) = *(sub + 0x128) - iVar3; the
+///   return value becomes the branch result; when *(sub + 0x130)
+///   is now 0, both *(sub + 0x128) and *(sub + 4) increment.
+pub fn stream_poll_002e5568(mut s: W17Stream002e5568, param1: i64, param2: i64, param3: i64) -> u64 {
+    let early = param3 == -1i64 || param2 < param3
+    let b_var2 = false
+    let u_var6 = 0u64
+    let tail878 = 0i32
+    if early {
+        if s.sub_w8 == 0i32 {
+            s.owner_word8 = 0i32
+            s.sub_w8 = 1i32
+        }
+        let r52 = w17c_poll_52b0_002e5568(mut s)
+        if r52 != 0u64 {
+            if w17c_poll_5c48_002e5568(mut s) != 0i64 { u_var6 = 1u64 }
+        }
+        tail878 = s.sub_w878
+    } else {
+        u_var6 = w17c_poll_52b0_002e5568(mut s)
+        s.packet_word0 = 1i32
+        if param1 != 0i64 {
+            b_var2 = true
+            if !s.cb_sub_present {
+                tail878 = s.sub_w878
+            } else if !s.cb_present {
+                tail878 = s.sub_w878
+            } else {
+                // Callback(param_1, packet, *(cb_sub + 0x1c)): record
+                // the seen packet word and tag on the reloaded sub.
+                s.cb_invoked = true
+                s.cb_seen_packet = s.packet_word0
+                s.cb_seen_tag = s.cb_word1c
+                tail878 = s.sub_w878
+            }
+        }
+        b_var2 = true
+        tail878 = s.sub_w878
+    }
+    if tail878 != 0i32 { return 0u64 }
+    w17c_call_6840_002e5568(mut s, s.sub_w128, s.sub_w4)
+    let i_var3 = 0i32
+    if s.sub_w184 == 3i32 {
+        i_var3 = s.sub_wc0
+    } else if b_var2 {
+        i_var3 = s.sub_wc0
+    } else {
+        let toggled = if s.sub_w130 == 0i32 { 1i32 } else { 0i32 }
+        s.sub_w130 = toggled
+        i_var3 = s.sub_wc0
+    }
+    s.owner_word8 = s.sub_w128 - i_var3
+    let ret = u_var6
+    if s.sub_w130 == 0i32 {
+        s.sub_w128 += 1i32
+        s.sub_w4 += 1i32
+    }
+    ret
+}
+
+test "wave17c FUN_002e5568 early branch toggles 130 then increments and returns bool" {
+    let s = W17Stream002e5568 {}
+    s.owner_word8 = 55i32
+    s.sub_id = 0x6000i32
+    s.sub_w4 = 7i32
+    s.sub_w8 = 0i32
+    s.sub_wc0 = 6i32
+    s.sub_w108 = 1i32
+    s.sub_w128 = 20i32
+    s.sub_w130 = 1i32
+    s.sub_w184 = 1i32
+    s.sub_w1d8 = 301i32
+    s.sub_w1e8 = 302i32
+    s.sub_w1e0 = 7001i32
+    s.poll_ready_at = 1i32
+    s.poll_value = 5u64
+    s.poll2_ready_at = 1i32
+    let r = stream_poll_002e5568(mut s, 0x5000i64, 1i64, 9i64)
+    assert r == 1u64
+    assert s.owner_word8 == 14i32 && s.sub_w8 == 1i32
+    assert s.sub_w130 == 0i32 && s.sub_w128 == 21i32 && s.sub_w4 == 8i32
+    assert s.poll_tick == 1i32 && s.poll2_tick == 1i32 && s.modeflag_word == 1i32
+    assert s.packet_word0 == 0i32 && s.cb_invoked == false
+    assert s.active_handler == 2i32 && s.desc_src == 301i32 && s.desc_src2 == 302i32 && s.desc_cursor == 19i32
+    assert s.sub_w108 == 2i32
+}
+
+test "wave17c FUN_002e5568 early mode 3 does not toggle and zero poll returns zero" {
+    let s = W17Stream002e5568 {}
+    s.sub_w8 = 1i32
+    s.sub_w4 = 0i32
+    s.sub_wc0 = 4i32
+    s.sub_w128 = 10i32
+    s.sub_w130 = 0i32
+    s.sub_w184 = 3i32
+    s.sub_w160 = 3i32
+    s.sub_w108 = 1i32
+    s.sub_w1d4 = 401i32
+    s.poll_ready_at = 99i32
+    s.poll_value = 9u64
+    let r = stream_poll_002e5568(mut s, 0x5000i64, 0i64, -1i64)
+    assert r == 0u64 && s.poll2_tick == 0i32 && s.modeflag_word == 0i32
+    assert s.sub_w130 == 0i32 && s.sub_w128 == 11i32 && s.sub_w4 == 1i32 && s.owner_word8 == 6i32
+    assert s.active_handler == 0i32 && s.desc_cursor == 0i32 && s.sub_w108 == 2i32
+}
+
+test "wave17c FUN_002e5568 late branch callback raw return and no toggle" {
+    let s = W17Stream002e5568 {}
+    s.sub_w4 = 3i32
+    s.sub_w8 = 1i32
+    s.sub_wc0 = 5i32
+    s.sub_w128 = 30i32
+    s.sub_w130 = 0i32
+    s.sub_w184 = 1i32
+    s.cb_sub_id = 0x6100i32
+    s.cb_sub_present = true
+    s.cb_present = true
+    s.cb_word1c = 4242i32
+    s.poll_ready_at = 1i32
+    s.poll_value = 42u64
+    let r = stream_poll_002e5568(mut s, 0x5000i64, 9i64, 5i64)
+    assert r == 42u64 && s.packet_word0 == 1i32
+    assert s.cb_invoked == true && s.cb_seen_packet == 1i32 && s.cb_seen_tag == 4242i32
+    assert s.sub_w130 == 0i32 && s.sub_w128 == 31i32 && s.sub_w4 == 4i32 && s.owner_word8 == 25i32
+    assert s.poll2_tick == 0i32 && s.active_handler == 2i32 && s.desc_cursor == 29i32
+    let nocb = W17Stream002e5568 {}
+    nocb.sub_w128 = 12i32
+    nocb.sub_wc0 = 2i32
+    nocb.poll_ready_at = 1i32
+    nocb.poll_value = 7u64
+    let r2 = stream_poll_002e5568(mut nocb, 0x5000i64, 9i64, 5i64)
+    assert r2 == 7u64 && nocb.cb_invoked == false && nocb.packet_word0 == 1i32 && nocb.owner_word8 == 10i32 && nocb.sub_w128 == 13i32
+    let nosub = W17Stream002e5568 {}
+    nosub.cb_sub_present = false
+    nosub.poll_ready_at = 1i32
+    nosub.poll_value = 3u64
+    nosub.sub_w878 = 8i32
+    assert stream_poll_002e5568(mut nosub, 0x5000i64, 9i64, 5i64) == 0u64
+    assert nosub.active_handler == 0i32 && nosub.cb_invoked == false && nosub.sub_w878 == 8i32
+}
+
+test "wave17c FUN_002e5568 late branch zero owner sets packet but skips callback early out" {
+    let s = W17Stream002e5568 {}
+    s.cb_present = true
+    s.poll_ready_at = 1i32
+    s.poll_value = 9u64
+    s.sub_w878 = 1i32
+    assert stream_poll_002e5568(mut s, 0i64, 9i64, 5i64) == 0u64
+    assert s.packet_word0 == 1i32 && s.cb_invoked == false && s.active_handler == 0i32
+}
+
+// ---------------------------------------------------------------------
+// FUN_001b60d8: type-id dispatch storing a float, a bool, or copying
+// a pair through FUN_002b7c80 with the tag&0x10 release check.
+// ---------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17Field001b60d8 {
+    pub param2_first_word: i32 = 0i32,
+    // FUN_002b7838 type table keyed by *param_2.
+    pub type_keys: [i32; 4] = [0i32; 4],
+    pub type_vals: [i32; 4] = [0i32; 4],
+    pub type_len: i32 = 0i32,
+    pub type_ee60: i32 = 0i32,
+    pub type_ee68: i32 = 0i32,
+    pub type_ee70: i32 = 0i32,
+    pub dat_ee64: i32 = 0i32,
+    pub dat_ee6c: i32 = 0i32,
+    pub dat_ee74: i32 = 0i32,
+    pub word8: i32 = 0i32,
+    pub word30_obj: i32 = 0i32,
+    pub word30_float: f32 = 0.0f32,
+    pub dest_obj: i32 = 0i32,
+    pub dest_tag: i32 = 0i32,
+    pub stack_pair_addr: i32 = 0x7a00i32,
+    // Intern cache for the lazy DAT_0046ee60/68/70 name ids, keyed by
+    // string code; a miss interns a fresh id from next_name_id.
+    pub name_codes: [i32; 8] = [0i32; 8],
+    pub name_ids: [i32; 8] = [0i32; 8],
+    pub name_len: i32 = 0i32,
+    pub next_name_id: i32 = 7004i32,
+    // Object value tables keyed by param_3 address: FUN_002b78f8
+    // float and FUN_002b7810 word of the object at param_3.
+    pub objf_keys: [i32; 4] = [0i32; 4],
+    pub objf_vals: [f32; 4] = [0.0f32; 4],
+    pub objf_len: i32 = 0i32,
+    pub objw_keys: [i32; 4] = [0i32; 4],
+    pub objw_vals: [i32; 4] = [0i32; 4],
+    pub objw_len: i32 = 0i32,
+    // FUN_002c3440 delegate table keyed by its full argument tuple
+    // (dest+0x10, param_3, param_2, mode 1, param_4).
+    pub del_p1: [i32; 4] = [0i32; 4],
+    pub del_p2: [i32; 4] = [0i32; 4],
+    pub del_p3: [i32; 4] = [0i32; 4],
+    pub del_p5: [i64; 4] = [0i64; 4],
+    pub del_rets: [i64; 4] = [0i64; 4],
+    pub del_len: i32 = 0i32,
+    pub ref_ids: [i32; 8] = [0i32; 8],
+    pub ref_shorts: [i32; 8] = [0i32; 8],
+    pub ref_count: u32 = 0u32,
+    // Objects destroyed by the refcount reaching zero (FUN_002b01b8).
+    pub destroyed_ids: [i32; 8] = [0i32; 8],
+    pub destroyed_len: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+pub fn w17c_find_ref_001b60d8(s: W17Field001b60d8, id: i32) -> i32 {
+    let cap = if s.ref_count > 8u32 { 8u32 } else { s.ref_count }
+    let i = 0u32
+    while i < cap {
+        if s.ref_ids[i.to_u64()] == id { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+pub fn w17c_intern_001b60d8(mut s: W17Field001b60d8, code: i32) -> i32 {
+    // FUN_002d34d0(cell, code): intern cache searched by code.
+    let i = 0i32
+    while i < s.name_len {
+        if s.name_codes[i.to_u64()] == code { return s.name_ids[i.to_u64()] }
+        i = i + 1i32
+    }
+    let id = s.next_name_id
+    s.next_name_id = s.next_name_id + 1i32
+    if s.name_len >= 0i32 && s.name_len < 8i32 {
+        s.name_codes[s.name_len.to_u64()] = code
+        s.name_ids[s.name_len.to_u64()] = id
+        s.name_len = s.name_len + 1i32
+    } else {
+        s.overflow = true
+    }
+    id
+}
+
+pub fn w17c_type_of_001b60d8(s: W17Field001b60d8, first_word: i32) -> i32 {
+    // FUN_002b7838(*param_2): type table searched by first word.
+    let i = 0i32
+    while i < s.type_len {
+        if s.type_keys[i.to_u64()] == first_word { return s.type_vals[i.to_u64()] }
+        i = i + 1i32
+    }
+    0i32
+}
+
+pub fn w17c_obj_float_001b60d8(s: W17Field001b60d8, obj_addr: i32) -> f32 {
+    // FUN_002b78f8(param_3, 0): float table searched by param_3.
+    let i = 0i32
+    while i < s.objf_len {
+        if s.objf_keys[i.to_u64()] == obj_addr { return s.objf_vals[i.to_u64()] }
+        i = i + 1i32
+    }
+    0.0f32
+}
+
+pub fn w17c_obj_word_001b60d8(s: W17Field001b60d8, obj_addr: i32) -> i32 {
+    // FUN_002b7810(param_3, 0): word table searched by param_3.
+    let i = 0i32
+    while i < s.objw_len {
+        if s.objw_keys[i.to_u64()] == obj_addr { return s.objw_vals[i.to_u64()] }
+        i = i + 1i32
+    }
+    0i32
+}
+
+pub fn w17c_deleg_001b60d8(s: W17Field001b60d8, p1: i32, p2: i32, p3: i32, p5: i64) -> i64 {
+    // FUN_002c3440(p1, p2, p3, 1, p5): delegate table searched by the
+    // full request tuple; no matching handler returns 0.
+    let i = 0i32
+    while i < s.del_len {
+        if s.del_p1[i.to_u64()] == p1 && s.del_p2[i.to_u64()] == p2 && s.del_p3[i.to_u64()] == p3 && s.del_p5[i.to_u64()] == p5 {
+            return s.del_rets[i.to_u64()]
+        }
+        i = i + 1i32
+    }
+    0i64
+}
+
+// Refcount decrement at obj+10 (short): returns the previous value.
+// A previous value of exactly 1 on a nonzero obj destroys it via
+// FUN_002b01b8(obj, 3) -- the shared tail of both FUN_002b7c80's
+// old-destination release and this function's own release check.
+pub fn w17c_ref_dec_001b60d8(mut s: W17Field001b60d8, obj: i32) -> i32 {
+    let idx = w17c_find_ref_001b60d8(s, obj)
+    if idx < 0i32 {
+        s.overflow = true
+        return 0i32
+    }
+    let old = s.ref_shorts[idx.to_u64()]
+    s.ref_shorts[idx.to_u64()] = w17c_s16(old - 1i32)
+    if old == 1i32 && obj != 0i32 {
+        // FUN_002b01b8(obj, 3): destroyed, pushed onto the destroy list.
+        if s.destroyed_len >= 0i32 && s.destroyed_len < 8i32 {
+            s.destroyed_ids[s.destroyed_len.to_u64()] = obj
+            s.destroyed_len = s.destroyed_len + 1i32
+        } else {
+            s.overflow = true
+        }
+    }
+    old
+}
+
+pub fn w17c_ref_inc_001b60d8(mut s: W17Field001b60d8, obj: i32) {
+    let idx = w17c_find_ref_001b60d8(s, obj)
+    if idx >= 0i32 {
+        s.ref_shorts[idx.to_u64()] = w17c_s16(s.ref_shorts[idx.to_u64()] + 1i32)
+        return
+    }
+    if s.ref_count < 8u32 {
+        s.ref_ids[s.ref_count.to_u64()] = obj
+        s.ref_shorts[s.ref_count.to_u64()] = 1i32
+        s.ref_count += 1u32
+    } else {
+        s.overflow = true
+    }
+}
+
+/// FUN_001b60d8(param_1, param_2, param_3, param_4):
+///   type = FUN_002b7838(*param_2) (type table searched by the first
+///   word of param_2). Lazily intern the name id at DAT_0046ee60
+///   (FUN_002d34d0(0x46ee60, 0x41ee50), once; the interned id is what
+///   the type is compared against).
+///   type == ee60: param_4 != 1 stores FUN_002b78f8(param_3, 0)
+///   (float table searched by param_3) at param_1 + 0x30 and returns
+///   1; param_4 == 1 falls to the pair tail with (word at +0x30,
+///   tag 1).
+///   type != ee60 lazily builds ee68 (0x46ee68 / 0x41ee00). When type
+///   also differs from ee68 it lazily builds ee70 (0x46ee70 /
+///   0x41ee60): equal returns FUN_002c3440(param_1 + 0x10, param_3,
+///   param_2, 1, param_4) (delegate table searched by that tuple);
+///   otherwise returns 0.
+///   type == ee68: param_4 != 1 stores (FUN_002b7810(param_3, 0) != 0)
+///   at param_1 + 8 and returns 1; param_4 == 1 falls to the pair
+///   tail with (word at +8, tag 0).
+///   Pair tail: FUN_002b7c80(param_3, &stack_pair) from its body
+///   (same address is a no-op; a flagged old destination is
+///   decremented/destroyed first, then the stack pair is stored and
+///   its object incremented when tag has 0x10). Release check: the
+///   (tag & 0x10) == 0 test short-circuits, so with tags 1 and 0 the
+///   check returns 1 without touching the refcount; the decrement /
+///   destroy-on-previous-1 path is kept for completeness. Returns 1
+///   on every pair-tail path.
+pub fn deserialize_field_001b60d8(mut s: W17Field001b60d8, param1_addr: i32, param2_addr: i32, param3_addr: i32, param4: i64) -> i64 {
+    let i_var2 = w17c_type_of_001b60d8(s, s.param2_first_word)
+    if s.dat_ee64 == 0i32 {
+        s.type_ee60 = w17c_intern_001b60d8(mut s, 0x41ee50i32)
+        s.dat_ee64 = 1i32
+    }
+    let stack_obj = 0i32
+    let stack_tag = 0i32
+    if i_var2 == s.type_ee60 {
+        if param4 != 1i64 {
+            s.word30_float = w17c_obj_float_001b60d8(s, param3_addr)
+            return 1i64
+        }
+        stack_obj = s.word30_obj
+        stack_tag = 1i32
+    } else {
+        if s.dat_ee6c == 0i32 {
+            s.type_ee68 = w17c_intern_001b60d8(mut s, 0x41ee00i32)
+            s.dat_ee6c = 1i32
+        }
+        if i_var2 != s.type_ee68 {
+            if s.dat_ee74 == 0i32 {
+                s.type_ee70 = w17c_intern_001b60d8(mut s, 0x41ee60i32)
+                s.dat_ee74 = 1i32
+            }
+            if i_var2 == s.type_ee70 {
+                return w17c_deleg_001b60d8(s, w17c_wrap_add_i32(param1_addr, 0x10i32), param3_addr, param2_addr, param4)
+            }
+            return 0i64
+        }
+        if param4 != 1i64 {
+            let flag = if w17c_obj_word_001b60d8(s, param3_addr) != 0i32 { 1i32 } else { 0i32 }
+            s.word8 = flag
+            return 1i64
+        }
+        stack_obj = s.word8
+        stack_tag = 0i32
+    }
+    // FUN_002b7c80(param_3, &stack_pair): same address is a no-op; a
+    // flagged old destination is decremented first, then the pair is
+    // stored and incremented when the tag has 0x10.
+    if param3_addr != s.stack_pair_addr {
+        if (s.dest_tag & 16i32) != 0i32 {
+            let _old_dest = w17c_ref_dec_001b60d8(mut s, s.dest_obj)
+        }
+        s.dest_obj = stack_obj
+        s.dest_tag = stack_tag
+        if (s.dest_tag & 16i32) != 0i32 { w17c_ref_inc_001b60d8(mut s, s.dest_obj) }
+    }
+    if (stack_tag & 16i32) == 0i32 { return 1i64 }
+    let _old_stack = w17c_ref_dec_001b60d8(mut s, stack_obj)
+    1i64
+}
+
+fn w17c_seed_types_001b60d8(mut s: W17Field001b60d8) {
+    // Intern cache for the three lazy name ids, plus the ee60/ee68/
+    // ee70 type-code words they intern to.
+    s.name_codes[0] = 0x41ee50i32
+    s.name_ids[0] = 101i32
+    s.name_codes[1] = 0x41ee00i32
+    s.name_ids[1] = 102i32
+    s.name_codes[2] = 0x41ee60i32
+    s.name_ids[2] = 103i32
+    s.name_len = 3i32
+    s.type_ee60 = 101i32
+    s.type_ee68 = 102i32
+    s.type_ee70 = 103i32
+}
+
+test "wave17c FUN_001b60d8 ee60 non-1 stores float at word30 and returns 1" {
+    let s = W17Field001b60d8 {}
+    w17c_seed_types_001b60d8(mut s)
+    s.param2_first_word = 0x3100i32
+    s.type_keys[0] = 0x3100i32
+    s.type_vals[0] = 101i32
+    s.type_len = 1i32
+    s.objf_keys[0] = 0x3200i32
+    s.objf_vals[0] = 2.5f32
+    s.objf_len = 1i32
+    let r = deserialize_field_001b60d8(mut s, 0x5000i32, 0x3000i32, 0x3200i32, 0i64)
+    assert r == 1i64 && s.word30_float == 2.5f32
+    assert s.dat_ee64 == 1i32 && s.dat_ee6c == 0i32 && s.type_ee60 == 101i32 && s.name_len == 3i32
+    assert s.dest_obj == 0i32 && s.destroyed_len == 0i32
+}
+
+test "wave17c FUN_001b60d8 ee60 mode 1 copies pair destroying flagged old dest" {
+    let s = W17Field001b60d8 {}
+    w17c_seed_types_001b60d8(mut s)
+    s.type_keys[0] = 0i32
+    s.type_vals[0] = 101i32
+    s.type_len = 1i32
+    s.word30_obj = 800i32
+    s.dest_obj = 900i32
+    s.dest_tag = 16i32
+    s.ref_ids[0] = 900i32
+    s.ref_shorts[0] = 1i32
+    s.ref_count = 1u32
+    let r = deserialize_field_001b60d8(mut s, 0x5000i32, 0x3000i32, 0x3200i32, 1i64)
+    assert r == 1i64 && s.dest_obj == 800i32 && s.dest_tag == 1i32
+    assert s.ref_shorts[0] == 0i32 && s.destroyed_len == 1i32 && s.destroyed_ids[0] == 900i32
+    assert s.ref_count == 1u32 && !s.overflow
+}
+
+test "wave17c FUN_001b60d8 ee68 bool store and mode 1 pair with tag 0" {
+    let s = W17Field001b60d8 {}
+    w17c_seed_types_001b60d8(mut s)
+    s.type_keys[0] = 0i32
+    s.type_vals[0] = 102i32
+    s.type_len = 1i32
+    s.objw_keys[0] = 0x3200i32
+    s.objw_vals[0] = 0i32
+    s.objw_len = 1i32
+    assert deserialize_field_001b60d8(mut s, 0x5000i32, 0x3000i32, 0x3200i32, 7i64) == 1i64
+    assert s.word8 == 0i32 && s.dat_ee64 == 1i32 && s.dat_ee6c == 1i32 && s.dat_ee74 == 0i32
+    s.objw_vals[0] = 55i32
+    s.word8 = 1i32
+    s.dest_obj = 700i32
+    s.dest_tag = 16i32
+    s.ref_ids[0] = 700i32
+    s.ref_shorts[0] = 3i32
+    s.ref_count = 1u32
+    assert deserialize_field_001b60d8(mut s, 0x5000i32, 0x3000i32, 0x3200i32, 1i64) == 1i64
+    assert s.word8 == 1i32 && s.dest_obj == 1i32 && s.dest_tag == 0i32
+    assert s.ref_shorts[0] == 2i32 && s.destroyed_len == 0i32 && s.name_len == 3i32
+}
+
+test "wave17c FUN_001b60d8 ee70 delegates to 3440 and unknown type returns 0" {
+    let s = W17Field001b60d8 {}
+    w17c_seed_types_001b60d8(mut s)
+    s.type_keys[0] = 0i32
+    s.type_vals[0] = 103i32
+    s.type_len = 1i32
+    s.del_p1[0] = 0x5010i32
+    s.del_p2[0] = 0x3200i32
+    s.del_p3[0] = 0x3000i32
+    s.del_p5[0] = 9i64
+    s.del_rets[0] = -77i64
+    s.del_len = 1i32
+    let r = deserialize_field_001b60d8(mut s, 0x5000i32, 0x3000i32, 0x3200i32, 9i64)
+    assert r == -77i64
+    assert s.dat_ee64 == 1i32 && s.dat_ee6c == 1i32 && s.dat_ee74 == 1i32 && s.name_len == 3i32
+    assert s.dest_obj == 0i32 && s.destroyed_len == 0i32
+    let u = W17Field001b60d8 {}
+    u.type_keys[0] = 0i32
+    u.type_vals[0] = 999i32
+    u.type_len = 1i32
+    u.type_ee60 = 101i32
+    u.type_ee68 = 102i32
+    u.type_ee70 = 103i32
+    u.dat_ee64 = 1i32
+    u.dat_ee6c = 1i32
+    u.dat_ee74 = 1i32
+    assert deserialize_field_001b60d8(mut u, 0x5000i32, 0x3000i32, 0x3200i32, 1i64) == 0i64
+    assert u.name_len == 0i32 && u.dest_obj == 0i32 && u.destroyed_len == 0i32
+}
+
+// ---------------------------------------------------------------------
+// FUN_002cf548: hash find, optional logger chain, bucket decrement,
+// erase, then direct destroy or free-list push for the entry.
+// ---------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17Bucket002cf548 {
+    pub count: i32 = 0i32,
+    pub word1: i32 = 0i32,
+    pub word2: i32 = 0i32,
+}
+
+@repr(C) @derive(Copy)
+pub struct W17Cache002cf548 {
+    pub param1_addr: i32 = 0x10000i32,
+    pub hash_at8: i32 = 0i32,
+    pub logger_at_18190: i32 = 0i32,
+    pub short_at_c: i32 = 0i32,
+    pub free_holder_at_18188: i32 = 0i32,
+    pub free_target_word: i32 = 0i32,
+    // FUN_003c9040 hash find table keyed by key (param_2), and the
+    // node -> entry table keyed by node id (*node).
+    pub find_keys: [i32; 8] = [0i32; 8],
+    pub find_nodes: [i32; 8] = [0i32; 8],
+    pub find_len: i32 = 0i32,
+    pub node_keys: [i32; 8] = [0i32; 8],
+    pub node_entries: [i32; 8] = [0i32; 8],
+    pub node_len: i32 = 0i32,
+    pub entry_id: i32 = 0i32,
+    pub entry_word0: i32 = 0i32,
+    pub entry_word1: i32 = 0i32,
+    pub entry_short16: i32 = 0i32,
+    pub entry_byte20: i32 = 0i32,
+    pub entry_byte17: i32 = 0i32,
+    pub entry_short18: i32 = 0i32,
+    pub entry_char16: i32 = 0i32,
+    pub buckets: [W17Bucket002cf548; 16] = [W17Bucket002cf548 {}; 16],
+    // Logger chain entries (FUN_002d1ed0 codes, the FUN_002d1f40 key
+    // and the FUN_002d4998 entry) in append order.
+    pub log_codes: [i32; 8] = [0i32; 8],
+    pub log_args: [i32; 8] = [0i32; 8],
+    pub log_len: i32 = 0i32,
+    pub erased: bool = false,
+    // Entries released through FUN_002d46a0 on the destroy path.
+    pub released_ids: [i32; 4] = [0i32; 4],
+    pub released_len: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+pub fn w17c_log_1ed0_002cf548(mut s: W17Cache002cf548, code: i32, arg: i32) {
+    // One logger-chain append (FUN_002d1ed0 / FUN_002d1f40 /
+    // FUN_002d4998 all append to the logger and return it).
+    if s.log_len >= 0i32 && s.log_len < 8i32 {
+        s.log_codes[s.log_len.to_u64()] = code
+        s.log_args[s.log_len.to_u64()] = arg
+        s.log_len = s.log_len + 1i32
+    } else {
+        s.overflow = true
+    }
+}
+
+/// FUN_002cf548(param_1, param_2):
+///   key[0] = param_2; node = FUN_003c9040(*(param_1 + 8), key)
+///   (hash find table searched by key); a null result returns at
+///   once. entry = *node (node table searched by node id);
+///   FUN_002d4848(entry) is an empty function. cVar3 (entry byte at
+///   +0x11) is read on every path, but the logger chain runs only
+///   when a logger is present (*(param_1 + 0x18190) != 0),
+///   *(short *)(entry + 0x10) (entry + 4 words) is 0, and entry byte
+///   at +0x14 (entry + 5 words) is 0: FUN_002d1ed0(logger, 0x455560),
+///   then FUN_002d1ed0(u, 0x455570), FUN_002d1f40(u, param_2),
+///   FUN_002d1ed0(u, 0x455550), FUN_002d4998(u, entry), and
+///   FUN_002d1ed0(u, 0x455558) (each appends a log entry here).
+///   When cVar3 == 0: FUN_002d0570(param_1 + (char)(entry + 0x10)
+///   * 0x14 + 0x10, entry[1], entry[0]) decrements the bucket
+///   (count -= 1, word1 -= entry[1], word2 -= entry[0]; a bucket
+///   index outside the table sets `overflow`). Then
+///   FUN_003c90e8(*(param_1 + 8), node) erases the find entry.
+///   Finally, when *(short *)(entry + 0x12) equals
+///   *(short *)(param_1 + 0xc), FUN_002d46a0(entry) releases it onto
+///   the released list; otherwise **(param_1 + 0x18188) = entry (the
+///   free-target word) and *(param_1 + 0x18188) += 4.
+pub fn cache_release_002cf548(mut s: W17Cache002cf548, param2: i32) {
+    // FUN_003c9040(hash, key): find table searched by param_2.
+    let l_var4 = 0i32
+    let find_idx = -1i32
+    let fi = 0i32
+    while fi < s.find_len {
+        if s.find_keys[fi.to_u64()] == param2 {
+            l_var4 = s.find_nodes[fi.to_u64()]
+            find_idx = fi
+        }
+        fi = fi + 1i32
+    }
+    if l_var4 == 0i32 { return }
+    // entry = *node: node table searched by node id.
+    let entry = 0i32
+    let ni = 0i32
+    while ni < s.node_len {
+        if s.node_keys[ni.to_u64()] == l_var4 { entry = s.node_entries[ni.to_u64()] }
+        ni = ni + 1i32
+    }
+    // FUN_002d4848(entry) is empty.
+    let c_var3 = s.entry_byte17
+    if s.logger_at_18190 != 0i32 && s.entry_short16 == 0i32 && s.entry_byte20 == 0i32 {
+        w17c_log_1ed0_002cf548(mut s, 0x455560i32, s.logger_at_18190)
+        w17c_log_1ed0_002cf548(mut s, 0x455570i32, s.logger_at_18190)
+        w17c_log_1ed0_002cf548(mut s, 0i32, param2)
+        w17c_log_1ed0_002cf548(mut s, 0x455550i32, s.logger_at_18190)
+        w17c_log_1ed0_002cf548(mut s, 0i32, entry)
+        w17c_log_1ed0_002cf548(mut s, 0x455558i32, s.logger_at_18190)
+    }
+    if c_var3 == 0i32 {
+        // FUN_002d0570(bucket, entry[1], entry[0]): bucket decrement.
+        let idx = s.entry_char16
+        if idx >= 0i32 && idx < 16i32 {
+            s.buckets[idx.to_u64()].count = w17c_wrap_sub_i32(s.buckets[idx.to_u64()].count, 1i32)
+            s.buckets[idx.to_u64()].word1 = w17c_wrap_sub_i32(s.buckets[idx.to_u64()].word1, s.entry_word1)
+            s.buckets[idx.to_u64()].word2 = w17c_wrap_sub_i32(s.buckets[idx.to_u64()].word2, s.entry_word0)
+        } else {
+            s.overflow = true
+        }
+    }
+    // FUN_003c90e8(hash, node): erase the find entry.
+    s.erased = true
+    if find_idx >= 0i32 {
+        let k = find_idx
+        while k + 1i32 < s.find_len {
+            s.find_keys[k.to_u64()] = s.find_keys[(k + 1i32).to_u64()]
+            s.find_nodes[k.to_u64()] = s.find_nodes[(k + 1i32).to_u64()]
+            k = k + 1i32
+        }
+        s.find_len = s.find_len - 1i32
+    }
+    if s.entry_short18 == s.short_at_c {
+        // FUN_002d46a0(entry): release onto the released list.
+        if s.released_len >= 0i32 && s.released_len < 4i32 {
+            s.released_ids[s.released_len.to_u64()] = entry
+            s.released_len = s.released_len + 1i32
+        }
+    } else {
+        s.free_target_word = entry
+        s.free_holder_at_18188 = w17c_wrap_add_i32(s.free_holder_at_18188, 4i32)
+    }
+}
+
+fn w17c_cache_seed_002cf548(mut s: W17Cache002cf548, key: i32, node: i32, entry: i32) {
+    s.find_keys[0] = key
+    s.find_nodes[0] = node
+    s.find_len = 1i32
+    s.node_keys[0] = node
+    s.node_entries[0] = entry
+    s.node_len = 1i32
+    s.entry_id = entry
+}
+
+test "wave17c FUN_002cf548 find miss does nothing beyond the lookup" {
+    let s = W17Cache002cf548 {}
+    s.hash_at8 = 0x2000i32
+    cache_release_002cf548(mut s, 1234i32)
+    assert s.erased == false && s.find_len == 0i32 && s.log_len == 0i32 && s.released_len == 0i32
+    assert s.free_holder_at_18188 == 0i32 && !s.overflow
+}
+
+test "wave17c FUN_002cf548 logged match decrements bucket erases and destroys" {
+    let s = W17Cache002cf548 {}
+    s.param1_addr = 0x10000i32
+    s.hash_at8 = 0x2000i32
+    s.logger_at_18190 = 0x3000i32
+    s.short_at_c = 7i32
+    w17c_cache_seed_002cf548(mut s, 999i32, 0x4000i32, 0x5000i32)
+    s.entry_word0 = 20i32
+    s.entry_word1 = 30i32
+    s.entry_short16 = 0i32
+    s.entry_byte20 = 0i32
+    s.entry_byte17 = 0i32
+    s.entry_short18 = 7i32
+    s.entry_char16 = 2i32
+    s.buckets[2].count = 10i32
+    s.buckets[2].word1 = 100i32
+    s.buckets[2].word2 = 50i32
+    cache_release_002cf548(mut s, 999i32)
+    assert s.log_len == 6i32 && s.log_codes[0] == 0x455560i32 && s.log_codes[1] == 0x455570i32 && s.log_codes[3] == 0x455550i32 && s.log_codes[5] == 0x455558i32
+    assert s.log_args[0] == 0x3000i32 && s.log_args[2] == 999i32 && s.log_args[4] == 0x5000i32
+    assert s.buckets[2].count == 9i32 && s.buckets[2].word1 == 70i32 && s.buckets[2].word2 == 30i32
+    assert s.erased == true && s.find_len == 0i32
+    assert s.released_len == 1i32 && s.released_ids[0] == 0x5000i32 && !s.overflow
+}
+
+test "wave17c FUN_002cf548 nonzero flag byte skips bucket and pushes free list" {
+    let s = W17Cache002cf548 {}
+    s.hash_at8 = 0x2000i32
+    s.logger_at_18190 = 0x3000i32
+    s.short_at_c = 7i32
+    s.free_holder_at_18188 = 0x9000i32
+    w17c_cache_seed_002cf548(mut s, 55i32, 0x4000i32, 0x5000i32)
+    s.entry_short16 = 3i32
+    s.entry_byte17 = 1i32
+    s.entry_short18 = 8i32
+    s.entry_char16 = 2i32
+    s.buckets[2].count = 10i32
+    cache_release_002cf548(mut s, 55i32)
+    assert s.log_len == 0i32 && s.buckets[2].count == 10i32
+    assert s.erased == true && s.find_len == 0i32
+    assert s.released_len == 0i32
+    assert s.free_target_word == 0x5000i32 && s.free_holder_at_18188 == 0x9004i32
+}
+
+test "wave17c FUN_002cf548 no logger or byte20 set suppresses only the log chain" {
+    let s = W17Cache002cf548 {}
+    s.hash_at8 = 0x2000i32
+    s.logger_at_18190 = 0i32
+    s.short_at_c = 7i32
+    w17c_cache_seed_002cf548(mut s, 77i32, 0x4000i32, 0x5000i32)
+    s.entry_short16 = 0i32
+    s.entry_word0 = 4i32
+    s.entry_word1 = 6i32
+    s.entry_short18 = 7i32
+    s.entry_char16 = 1i32
+    s.buckets[1].count = 5i32
+    s.buckets[1].word1 = 50i32
+    s.buckets[1].word2 = 40i32
+    cache_release_002cf548(mut s, 77i32)
+    assert s.log_len == 0i32
+    assert s.buckets[1].count == 4i32 && s.buckets[1].word1 == 44i32 && s.buckets[1].word2 == 36i32
+    assert s.released_len == 1i32 && s.released_ids[0] == 0x5000i32
+    let t = W17Cache002cf548 {}
+    t.hash_at8 = 0x2000i32
+    t.logger_at_18190 = 0x3000i32
+    t.short_at_c = 9i32
+    w17c_cache_seed_002cf548(mut t, 78i32, 0x4000i32, 0x5100i32)
+    t.entry_short16 = 0i32
+    t.entry_byte20 = 2i32
+    t.entry_byte17 = 0i32
+    t.entry_short18 = 1i32
+    t.entry_char16 = -1i32
+    t.free_holder_at_18188 = 0x9100i32
+    cache_release_002cf548(mut t, 78i32)
+    assert t.log_len == 0i32 && t.overflow
+    assert t.free_target_word == 0x5100i32 && t.free_holder_at_18188 == 0x9104i32
+}
+
+// ---------------------------------------------------------------------
+// FUN_0020a300: accumulate a bounds box from three source objects
+// and a pointer list, then hand identity matrices to FUN_001e9420.
+// ---------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17Bounds0020a300 {
+    pub obj20_id: i32 = 0i32,
+    pub obj24_id: i32 = 0i32,
+    pub obj28_id: i32 = 0i32,
+    pub vec20: [f32; 4] = [0.0f32; 4],
+    pub vec24: [f32; 4] = [0.0f32; 4],
+    pub vec28: [f32; 4] = [0.0f32; 4],
+    pub zero_vec: [f32; 4] = [0.0f32; 4],
+    pub child_list_begin: i32 = 0i32,
+    pub child_list_end: i32 = 0i32,
+    pub child_ids: [i32; 16] = [0i32; 16],
+    pub child_vecs: [f32; 64] = [0.0f32; 64],
+    pub bounds: [f32; 8] = [0.0f32; 8],
+    pub in_vf0: [f32; 4] = [0.0f32; 4],
+    pub mat_d0: f32 = 0.0f32,
+    pub mat_cc: f32 = 0.0f32,
+    pub mat_c8: f32 = 0.0f32,
+    pub mat_c0: f32 = 0.0f32,
+    pub mat_bc: f32 = 0.0f32,
+    pub mat_b8: f32 = 0.0f32,
+    pub mat_b0: f32 = 0.0f32,
+    pub mat_ac: f32 = 0.0f32,
+    pub mat_a8: f32 = 0.0f32,
+    pub mat_a0_vec: [f32; 4] = [0.0f32; 4],
+    pub mat_90: f32 = 0.0f32,
+    pub mat_8c: f32 = 0.0f32,
+    pub mat_88: f32 = 0.0f32,
+    pub mat_84: f32 = 0.0f32,
+    pub bounds_addr: i32 = 0x7120i32,
+    pub mat_addr: i32 = 0x7d00i32,
+    pub vec90_addr: i32 = 0x7900i32,
+    // FUN_001e9420 output vector at &mat_90 (the transformed bounds
+    // min corner plus its w component).
+    pub vec90_out: [f32; 4] = [0.0f32; 4],
+    pub child_cursor: i32 = 0i32,
+    pub child_counter: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+// FUN_002d59f8 from its body: a nonzero flag copies all
+// four components into both halves of the destination box; otherwise
+// it merges only the first three components (counter 2, 1, 0) into
+// the min half (indices 0..2) or the max half (indices 4..6).
+pub fn w17c_bounds_merge_0020a300(mut s: W17Bounds0020a300, src: [f32; 4], flag: i64) {
+    if flag != 0i64 {
+        let i = 0u32
+        while i < 4u32 {
+            s.bounds[i.to_u64()] = src[i.to_u64()]
+            s.bounds[(i + 4u32).to_u64()] = src[i.to_u64()]
+            i += 1u32
+        }
+        return
+    }
+    let i_var2 = 2i32
+    let idx = 0u32
+    while true {
+        let f = src[idx.to_u64()]
+        if f < s.bounds[idx.to_u64()] {
+            s.bounds[idx.to_u64()] = f
+        } else if s.bounds[(idx + 4u32).to_u64()] < f {
+            s.bounds[(idx + 4u32).to_u64()] = f
+        }
+        idx += 1u32
+        i_var2 -= 1i32
+        if !(-1i32 < i_var2) { break }
+    }
+}
+
+pub fn w17c_collect_0020a300(mut s: W17Bounds0020a300, src_id: i32, vec: [f32; 4], flag: i64) {
+    // FUN_001e6c18(src_obj, buf) fills buf from the source object's
+    // vector (the vec fields here), then FUN_002d59f8 merges it.
+    let _src = src_id
+    w17c_bounds_merge_0020a300(mut s, vec, flag)
+}
+
+/// FUN_0020a300(param_1):
+///   FUN_001e6c18(*(param_1 + 0x20), buf) (the vec20 object vector)
+///   then FUN_002d59f8(bounds, buf, 1) (the only flag-1 merge,
+///   seeding both bounds halves); FUN_002d59f8(bounds, zero_buf, 0)
+///   with the never-written auStack_f0 buffer as zero_vec. The same
+///   collect+merge+zero-merge triple runs for the objects at +0x24
+///   and +0x28 with flag 0. Then, while the pointer at +0x3c differs
+///   from *(+0x40): FUN_0020b760(*cursor, buf) (the per-child vec),
+///   merge flag 0, merge zero flag 0, cursor += 1 word, counter += 1
+///   (do-while form). Finally the stack matrices are the identity
+///   (1.0 bits at d0/bc/a8 and at 90/8c/88/84, zeros elsewhere,
+///   auStack_a0 = the in_vf0 register vector) and
+///   FUN_001e9420(&mat_d0, bounds, &mat_90, 1) transforms the bounds
+///   min corner by that matrix into the vec90 output vector
+///   (diagonal scale plus the in_vf0 translation row).
+pub fn bounds_collect_0020a300(mut s: W17Bounds0020a300) {
+    w17c_collect_0020a300(mut s, s.obj20_id, s.vec20, 1i64)
+    w17c_bounds_merge_0020a300(mut s, s.zero_vec, 0i64)
+    w17c_collect_0020a300(mut s, s.obj24_id, s.vec24, 0i64)
+    w17c_bounds_merge_0020a300(mut s, s.zero_vec, 0i64)
+    w17c_collect_0020a300(mut s, s.obj28_id, s.vec28, 0i64)
+    w17c_bounds_merge_0020a300(mut s, s.zero_vec, 0i64)
+    let cursor = s.child_list_begin
+    let counter = 0i32
+    if cursor != s.child_list_end {
+        while true {
+            let cidx = counter
+            let child_id = 0i32
+            if cidx >= 0i32 && cidx < 16i32 {
+                child_id = s.child_ids[cidx.to_u64()]
+            } else {
+                s.overflow = true
+            }
+            let _child = child_id
+            let buf = [0.0f32; 4]
+            if cidx >= 0i32 && cidx < 16i32 {
+                let base = (cidx * 4i32).to_u64()
+                buf[0] = s.child_vecs[base]
+                buf[1] = s.child_vecs[base + 1u64]
+                buf[2] = s.child_vecs[base + 2u64]
+                buf[3] = s.child_vecs[base + 3u64]
+            }
+            w17c_bounds_merge_0020a300(mut s, buf, 0i64)
+            w17c_bounds_merge_0020a300(mut s, s.zero_vec, 0i64)
+            cursor = w17c_wrap_add_i32(cursor, 4i32)
+            counter += 1i32
+            s.child_cursor = cursor
+            s.child_counter = counter
+            if cursor == s.child_list_end { break }
+            if counter > 16i32 {
+                s.overflow = true
+                break
+            }
+        }
+    }
+    s.child_cursor = cursor
+    s.child_counter = counter
+    s.mat_cc = 0.0f32
+    s.mat_d0 = 1.0f32
+    s.mat_c8 = 0.0f32
+    s.mat_c0 = 0.0f32
+    s.mat_bc = 1.0f32
+    s.mat_b8 = 0.0f32
+    s.mat_b0 = 0.0f32
+    s.mat_ac = 0.0f32
+    s.mat_a8 = 1.0f32
+    s.mat_a0_vec = s.in_vf0
+    s.mat_90 = 1.0f32
+    s.mat_84 = 1.0f32
+    s.mat_8c = 1.0f32
+    s.mat_88 = 1.0f32
+    // FUN_001e9420(&mat_d0, bounds, &mat_90, 1): transform the bounds
+    // min corner by the (identity) matrix into the vec90 output:
+    // out[i] = diag[i] * bounds[i] + translation[i], w carried over.
+    s.vec90_out[0] = s.mat_d0 * s.bounds[0] + s.mat_a0_vec[0]
+    s.vec90_out[1] = s.mat_bc * s.bounds[1] + s.mat_a0_vec[1]
+    s.vec90_out[2] = s.mat_a8 * s.bounds[2] + s.mat_a0_vec[2]
+    s.vec90_out[3] = s.bounds[3]
+}
+
+test "wave17c FUN_0020a300 three sources seed merge and zero merges without children" {
+    let s = W17Bounds0020a300 {}
+    s.obj20_id = 0x2000i32
+    s.obj24_id = 0x2400i32
+    s.obj28_id = 0x2800i32
+    s.vec20[0] = 1.0
+    s.vec20[1] = 2.0
+    s.vec20[2] = 3.0
+    s.vec20[3] = 9.0
+    s.vec24[0] = 0.0
+    s.vec24[1] = 5.0
+    s.vec24[2] = 2.0
+    s.vec24[3] = 100.0
+    s.vec28[0] = -1.0
+    s.vec28[1] = 4.0
+    s.vec28[2] = 10.0
+    s.child_list_begin = 0x9000i32
+    s.child_list_end = 0x9000i32
+    s.in_vf0[0] = 9.0
+    s.in_vf0[1] = 8.0
+    s.in_vf0[2] = 7.0
+    s.in_vf0[3] = 6.0
+    bounds_collect_0020a300(mut s)
+    assert s.bounds[0] == -1.0 && s.bounds[1] == 0.0 && s.bounds[2] == 0.0 && s.bounds[3] == 9.0
+    assert s.bounds[4] == 1.0 && s.bounds[5] == 5.0 && s.bounds[6] == 10.0 && s.bounds[7] == 9.0
+    assert s.child_counter == 0i32 && s.child_cursor == 0x9000i32
+    assert s.mat_d0 == 1.0 && s.mat_bc == 1.0 && s.mat_a8 == 1.0 && s.mat_cc == 0.0 && s.mat_b8 == 0.0
+    assert s.mat_90 == 1.0 && s.mat_8c == 1.0 && s.mat_88 == 1.0 && s.mat_84 == 1.0
+    assert s.mat_a0_vec[0] == 9.0 && s.mat_a0_vec[3] == 6.0
+    assert s.vec90_out[0] == 8.0 && s.vec90_out[1] == 8.0 && s.vec90_out[2] == 7.0 && s.vec90_out[3] == 9.0
+    assert !s.overflow
+}
+
+test "wave17c FUN_0020a300 child list merges each child vec and zero vec" {
+    let s = W17Bounds0020a300 {}
+    s.vec20[0] = 1.0
+    s.vec20[1] = 2.0
+    s.vec20[2] = 3.0
+    s.vec20[3] = 9.0
+    s.vec24[1] = 5.0
+    s.vec28[0] = -1.0
+    s.vec28[2] = 10.0
+    s.child_list_begin = 0x9000i32
+    s.child_list_end = 0x9008i32
+    s.child_ids[0] = 0xa000i32
+    s.child_ids[1] = 0xa100i32
+    s.child_vecs[0] = 2.0
+    s.child_vecs[1] = -3.0
+    s.child_vecs[2] = 4.0
+    s.child_vecs[4] = 7.0
+    s.child_vecs[5] = 1.0
+    s.child_vecs[6] = 1.0
+    bounds_collect_0020a300(mut s)
+    assert s.bounds[0] == -1.0 && s.bounds[1] == -3.0 && s.bounds[2] == 0.0 && s.bounds[3] == 9.0
+    assert s.bounds[4] == 7.0 && s.bounds[5] == 5.0 && s.bounds[6] == 10.0 && s.bounds[7] == 9.0
+    assert s.child_counter == 2i32 && s.child_cursor == 0x9008i32 && !s.overflow
+    assert s.vec90_out[0] == -1.0 && s.vec90_out[1] == -3.0 && s.vec90_out[2] == 0.0 && s.vec90_out[3] == 9.0
+}
+
+// ---------------------------------------------------------------------
+// FUN_002ac9a0: allocate, register, query word11 through a vtable,
+// and conditionally run the word11 > 3 poll sequence.
+// ---------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17Slot002ac9a0 {
+    pub obj_addr: i32 = 0x5000i32,
+    pub w0_vt: i32 = 0i32,
+    pub w2_flags: i32 = 0i32,
+    pub w3: i32 = 0i32,
+    pub w9: i32 = 0i32,
+    pub w10: i32 = 0i32,
+    pub w11: i32 = 0i32,
+    pub w12: i32 = 0i32,
+    pub w13: i32 = 0i32,
+    pub vt_short_70: i32 = 0i32,
+    pub vt_short_80: i32 = 0i32,
+    pub vt_short_88: i32 = 0i32,
+    pub vt_short_90: i32 = 0i32,
+    pub dat_dca70: i32 = 0i32,
+    // Bump arena for FUN_002ce548 allocation (word13 result).
+    pub alloc_next: i32 = 0x7700i32,
+    // FUN_002a8648/8658 context register: a8648 reads it, a8658 sets
+    // it; the FUN_002a2ca8 copy captures it into the dest object.
+    pub ctx_reg: i64 = 0i64,
+    pub dest_obj: i32 = 0i32,
+    pub dest_ctx: i64 = 0i64,
+    // Slot +0x74 dispatch table keyed by adjusted this.
+    pub slot74_keys: [i32; 4] = [0i32; 4],
+    pub slot74_vals: [i32; 4] = [0i32; 4],
+    pub slot74_len: i32 = 0i32,
+    pub slot74_adj: i32 = 0i32,
+    // FUN_002a3558 name registry keyed by param_2 -> string address,
+    // and the string bytes at that address vs the target string at
+    // 0x44d970 for FUN_00303ed4 (real strcmp over both byte arrays).
+    pub name_str_keys: [i32; 4] = [0i32; 4],
+    pub name_str_vals: [i32; 4] = [0i32; 4],
+    pub name_str_len: i32 = 0i32,
+    pub str_bytes: [u8; 16] = [0u8; 16],
+    pub str_len: i32 = 0i32,
+    pub tgt_bytes: [u8; 16] = [0u8; 16],
+    pub tgt_len: i32 = 0i32,
+    // Slot +0x84 handler state: active flag toggled by each call and
+    // the adjusted this it ran on.
+    pub active84: bool = false,
+    pub slot84_this: i32 = 0i32,
+    // Slot +0x8c dispatch table keyed by adjusted this: the handler
+    // writes its output word into word12.
+    pub slot8c_keys: [i32; 4] = [0i32; 4],
+    pub slot8c_vals: [i32; 4] = [0i32; 4],
+    pub slot8c_len: i32 = 0i32,
+    pub slot8c_adj: i32 = 0i32,
+    // Slot +0x94 poll device: each poll advances poll_tick; ready
+    // (nonzero result) once the tick reaches poll_ready_at.
+    pub poll_tick: i32 = 0i32,
+    pub poll_ready_at: i32 = 3i32,
+    pub poll_value: i64 = 4i64,
+    pub slot94_adj: i32 = 0i32,
+    pub slot94_value: i64 = 0i64,
+    // FUN_002ad068 tail registration state.
+    pub registered: bool = false,
+    pub overflow: bool = false,
+}
+
+pub fn w17c_slot84_002ac9a0(mut s: W17Slot002ac9a0) {
+    // Virtual call at vtable+0x84 on this + short at vtable+0x80:
+    // the handler toggles the object's active flag.
+    s.slot84_this = w17c_wrap_add_i32(s.obj_addr, w17c_s16(s.vt_short_80))
+    s.active84 = !s.active84
+}
+
+pub fn w17c_strcmp_002ac9a0(s: W17Slot002ac9a0) -> i64 {
+    // FUN_00303ed4(base, 0x44d970): byte-wise strcmp of the base
+    // string against the target string, returning the first
+    // differing byte difference (0 when equal).
+    let n = if s.str_len < s.tgt_len { s.str_len } else { s.tgt_len }
+    let i = 0i32
+    while i < n {
+        let a = s.str_bytes[i.to_u64()].to_i32()
+        let b = s.tgt_bytes[i.to_u64()].to_i32()
+        if a != b { return (a - b).to_i64() }
+        i = i + 1i32
+    }
+    if s.str_len == s.tgt_len { return 0i64 }
+    if s.str_len < s.tgt_len {
+        let b = s.tgt_bytes[s.str_len.to_u64()].to_i32()
+        return (0i32 - b).to_i64()
+    }
+    s.str_bytes[s.tgt_len.to_u64()].to_i64()
+}
+
+
+/// FUN_002ac9a0(param_1, param_2):
+///   word13 = FUN_002ce548(DAT_003dca70, 0x44d960, 0) (bump arena).
+///   When word2 bit 1 is clear: FUN_002a2ca8(pi + 4, param_2) copies
+///   param_2 into the dest object at pi+4, capturing the context
+///   register. When set: saved = FUN_002a8648() (read ctx_reg);
+///   FUN_002a8658(0) (clear it); the same FUN_002a2ca8;
+///   FUN_002a8658(saved) (restore). Then word11 = virtual call at
+///   *pi + 0x74 with pi + (short)(*pi + 0x70) (slot table searched
+///   by the adjusted this).
+///   When word3 == 0: base = FUN_002a3558(param_2) (name registry
+///   searched by param_2); r = FUN_00303ed4(base, 0x44d970) (real
+///   strcmp over the string bytes). r != 0: word12 = 0, goto tail.
+///   ((word2 ^ 1) & 1) != 0 (bit 0 clear): word12 = 0, goto tail.
+///   (uint)word11 > 3: word9 = word11 - 4; vcall +0x84 (this +
+///   short80, toggles the active flag); vcall +0x8c (this + short88,
+///   pi + 0xc, 4) whose handler writes word12 from the slot table;
+///   poll vcall +0x94 (this + short90, vtable reloaded each pass,
+///   device tick model) until nonzero (a poll that never readies
+///   within the attempt bound sets `overflow` and stops, where the
+///   original would keep calling); word9 = 0; vcall +0x84 again;
+///   word11 -= 4; goto tail WITHOUT clearing word12. word11 <= 3
+///   falls through to word12 = 0. word3 != 0 also sets word12 = 0.
+///   Tail: when word2 bit 0 is set, word10 = DAT_003dca70 and
+///   FUN_002ad068(param_1) registers the object.
+pub fn slot_init_002ac9a0(mut s: W17Slot002ac9a0, param1_addr: i32, param2: i32) {
+    let _p1 = param1_addr
+    // FUN_002ce548(DAT_003dca70, 0x44d960, 0): bump allocation.
+    s.w13 = s.alloc_next
+    s.alloc_next = s.alloc_next + 64i32
+    if (s.w2_flags & 2i32) == 0i32 {
+        // FUN_002a2ca8(pi + 4, param_2) with the current ctx register.
+        s.dest_obj = param2
+        s.dest_ctx = s.ctx_reg
+    } else {
+        let saved = s.ctx_reg
+        s.ctx_reg = 0i64
+        s.dest_obj = param2
+        s.dest_ctx = s.ctx_reg
+        s.ctx_reg = saved
+    }
+    // Slot +0x74 on pi + short70: dispatch by adjusted this.
+    let adj74 = w17c_wrap_add_i32(s.obj_addr, w17c_s16(s.vt_short_70))
+    s.slot74_adj = adj74
+    let r74 = 0i32
+    let i74 = 0i32
+    while i74 < s.slot74_len {
+        if s.slot74_keys[i74.to_u64()] == adj74 { r74 = s.slot74_vals[i74.to_u64()] }
+        i74 = i74 + 1i32
+    }
+    s.w11 = r74
+    let goto_tail = false
+    if s.w3 == 0i32 {
+        // FUN_002a3558(param_2): name registry searched by param_2
+        // (a miss yields the empty string at addr 0).
+        let base = 0i32
+        let ni = 0i32
+        while ni < s.name_str_len {
+            if s.name_str_keys[ni.to_u64()] == param2 { base = s.name_str_vals[ni.to_u64()] }
+            ni = ni + 1i32
+        }
+        let _base = base
+        let l_var3 = w17c_strcmp_002ac9a0(s)
+        if l_var3 != 0i64 {
+            s.w12 = 0i32
+            goto_tail = true
+        } else if (s.w2_flags & 1i32) == 0i32 {
+            s.w12 = 0i32
+            goto_tail = true
+        } else if 3u32 < s.w11.to_u32() {
+            s.w9 = w17c_wrap_sub_i32(s.w11, 4i32)
+            w17c_slot84_002ac9a0(mut s)
+            // Slot +0x8c handler writes word12 (its output word).
+            let adj8c = w17c_wrap_add_i32(s.obj_addr, w17c_s16(s.vt_short_88))
+            s.slot8c_adj = adj8c
+            let si = 0i32
+            while si < s.slot8c_len {
+                if s.slot8c_keys[si.to_u64()] == adj8c { s.w12 = s.slot8c_vals[si.to_u64()] }
+                si = si + 1i32
+            }
+            // Slot +0x94 poll until the device readies (bounded).
+            let attempts = 0i32
+            while true {
+                s.slot94_adj = w17c_wrap_add_i32(s.obj_addr, w17c_s16(s.vt_short_90))
+                s.poll_tick = s.poll_tick + 1i32
+                let result = if s.poll_tick >= s.poll_ready_at { s.poll_value } else { 0i64 }
+                s.slot94_value = result
+                attempts = attempts + 1i32
+                if result != 0i64 { break }
+                if attempts >= 16i32 {
+                    s.overflow = true
+                    break
+                }
+            }
+            s.w9 = 0i32
+            w17c_slot84_002ac9a0(mut s)
+            s.w11 = w17c_wrap_sub_i32(s.w11, 4i32)
+            goto_tail = true
+        }
+        if !goto_tail { s.w12 = 0i32 }
+    } else {
+        s.w12 = 0i32
+    }
+    if (s.w2_flags & 1i32) != 0i32 {
+        s.w10 = s.dat_dca70
+        // FUN_002ad068(param_1): register the object.
+        s.registered = true
+    }
+}
+
+fn w17c_slot_seed_002ac9a0(mut s: W17Slot002ac9a0, adj74_val: i32) {
+    s.slot74_keys[0] = 0x5000i32
+    s.slot74_vals[0] = adj74_val
+    s.slot74_len = 1i32
+    s.name_str_keys[0] = 0x6000i32
+    s.name_str_vals[0] = 0x6100i32
+    s.name_str_len = 1i32
+    // Base string "OBJ" at 0x6100; target string "XYZ" at 0x44d970.
+    s.str_bytes[0] = 79u8
+    s.str_bytes[1] = 66u8
+    s.str_bytes[2] = 74u8
+    s.str_len = 3i32
+    s.tgt_bytes[0] = 88u8
+    s.tgt_bytes[1] = 89u8
+    s.tgt_bytes[2] = 90u8
+    s.tgt_len = 3i32
+}
+
+test "wave17c FUN_002ac9a0 plain flags skip bracket and word3 nonzero clears w12" {
+    let s = W17Slot002ac9a0 {}
+    s.obj_addr = 0x5000i32
+    s.w2_flags = 0i32
+    s.w3 = 1i32
+    s.w12 = 99i32
+    s.vt_short_70 = 0x10i32
+    s.dat_dca70 = 0x6600i32
+    s.alloc_next = 0x7700i32
+    s.ctx_reg = 777i64
+    w17c_slot_seed_002ac9a0(mut s, 0i32)
+    s.slot74_keys[0] = 0x5010i32
+    s.slot74_vals[0] = 2i32
+    slot_init_002ac9a0(mut s, 0x5000i32, 0x6000i32)
+    assert s.w13 == 0x7700i32 && s.alloc_next == 0x7740i32
+    assert s.dest_obj == 0x6000i32 && s.dest_ctx == 777i64 && s.ctx_reg == 777i64
+    assert s.slot74_adj == 0x5010i32 && s.w11 == 2i32
+    assert s.w12 == 0i32 && s.registered == false && s.w10 == 0i32
+}
+
+test "wave17c FUN_002ac9a0 bracketed register strcmp mismatch goes to tail with ad068" {
+    let s = W17Slot002ac9a0 {}
+    s.obj_addr = 0x5000i32
+    s.w2_flags = 3i32
+    s.w3 = 0i32
+    s.w12 = 99i32
+    s.dat_dca70 = 0x6600i32
+    s.ctx_reg = 123456i64
+    w17c_slot_seed_002ac9a0(mut s, 9i32)
+    slot_init_002ac9a0(mut s, 0x5000i32, 0x6000i32)
+    assert s.dest_obj == 0x6000i32 && s.dest_ctx == 0i64 && s.ctx_reg == 123456i64
+    assert s.w12 == 0i32 && s.active84 == false && s.poll_tick == 0i32 && s.w11 == 9i32 && s.w9 == 0i32
+    assert s.w10 == 0x6600i32 && s.registered == true
+}
+
+test "wave17c FUN_002ac9a0 word11 over three polls then subtracts four keeping w12" {
+    let s = W17Slot002ac9a0 {}
+    s.obj_addr = 0x5000i32
+    s.w2_flags = 1i32
+    s.w3 = 0i32
+    s.vt_short_80 = 4i32
+    s.vt_short_88 = 8i32
+    s.vt_short_90 = -4i32
+    s.dat_dca70 = 0x6600i32
+    w17c_slot_seed_002ac9a0(mut s, 9i32)
+    // Make the strings equal so strcmp returns 0.
+    s.tgt_bytes[0] = 79u8
+    s.tgt_bytes[1] = 66u8
+    s.tgt_bytes[2] = 74u8
+    s.slot8c_keys[0] = 0x5008i32
+    s.slot8c_vals[0] = 77i32
+    s.slot8c_len = 1i32
+    s.poll_ready_at = 3i32
+    s.poll_value = 4i64
+    slot_init_002ac9a0(mut s, 0x5000i32, 0x6000i32)
+    assert s.w9 == 0i32 && s.w11 == 5i32 && s.w12 == 77i32
+    assert s.slot84_this == 0x5004i32 && s.active84 == false
+    assert s.slot8c_adj == 0x5008i32
+    assert s.poll_tick == 3i32 && s.slot94_adj == 0x4ffci32 && s.slot94_value == 4i64
+    assert s.w10 == 0x6600i32 && s.registered == true && !s.overflow
+}
+
+test "wave17c FUN_002ac9a0 flag bit0 clear or small word11 clears w12 without poll" {
+    let s = W17Slot002ac9a0 {}
+    s.w2_flags = 0i32
+    s.w3 = 0i32
+    s.w12 = 99i32
+    w17c_slot_seed_002ac9a0(mut s, 9i32)
+    s.tgt_bytes[0] = 79u8
+    s.tgt_bytes[1] = 66u8
+    s.tgt_bytes[2] = 74u8
+    slot_init_002ac9a0(mut s, 0x5000i32, 0x6000i32)
+    assert s.w12 == 0i32 && s.active84 == false && s.w11 == 9i32 && s.registered == false
+    let t = W17Slot002ac9a0 {}
+    t.w2_flags = 1i32
+    t.w3 = 0i32
+    t.w12 = 99i32
+    w17c_slot_seed_002ac9a0(mut t, 3i32)
+    t.tgt_bytes[0] = 79u8
+    t.tgt_bytes[1] = 66u8
+    t.tgt_bytes[2] = 74u8
+    t.dat_dca70 = 0x6600i32
+    slot_init_002ac9a0(mut t, 0x5000i32, 0x6000i32)
+    assert t.w12 == 0i32 && t.poll_tick == 0i32 && t.w11 == 3i32 && t.w10 == 0x6600i32 && t.registered == true
+    let u = W17Slot002ac9a0 {}
+    u.w2_flags = 1i32
+    w17c_slot_seed_002ac9a0(mut u, 9i32)
+    u.tgt_bytes[0] = 79u8
+    u.tgt_bytes[1] = 66u8
+    u.tgt_bytes[2] = 74u8
+    u.poll_ready_at = 999i32
+    slot_init_002ac9a0(mut u, 0x5000i32, 0x6000i32)
+    assert u.overflow && u.poll_tick == 16i32 && u.w11 == 5i32 && u.w9 == 0i32
+}
+
+// ---------------------------------------------------------------------
+// FUN_0010c730: guarded name lookup, pair-58 vtable check, detach,
+// and the 0xc-stride vector count gate for FUN_00171300.
+// ---------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17Name0010c730 {
+    pub inner244_id: i32 = 0i32,
+    pub inner244_plus50: i32 = 0i32,
+    pub holder_ptr: i32 = 0i32,
+    pub holder_obj: i32 = 0i32,
+    pub holder_vt: i32 = 0i32,
+    pub holder_vt_short8: i32 = 0i32,
+    pub dat_8688: i32 = 0i32,
+    // FUN_0010b9e8(param_1): 0.0 < FUN_00171c38(inner244, 0x80000).
+    pub inner_float_b9e8: f32 = 0.0f32,
+    // FUN_00126098(DAT_003d8688): 1 < *(global + 0x260).
+    pub global260: i32 = 0i32,
+    // String bytes at param_2 and the two target strings at
+    // 0x3f3a58 / 0x3f3a48 (second half of tgt_bytes) for the real
+    // FUN_00303ed4 strcmp in the guard.
+    pub str_bytes: [u8; 16] = [0u8; 16],
+    pub str_len: i32 = 0i32,
+    pub tgt_bytes: [u8; 32] = [0u8; 32],
+    pub tgt58_len: i32 = 0i32,
+    pub tgt48_len: i32 = 0i32,
+    // FUN_002baed8(holder_slot, param_2, 0) find table keyed by
+    // (holder_ptr, param_2); a miss yields found 0.
+    pub find_holders: [i32; 4] = [0i32; 4],
+    pub find_names: [i32; 4] = [0i32; 4],
+    pub find_vals: [i32; 4] = [0i32; 4],
+    pub find_len: i32 = 0i32,
+    pub found_first_short: i32 = 0i32,
+    pub found_word_plus4: i32 = 0i32,
+    // FUN_00101ec0 cast type table keyed by the source object word
+    // (found +8): success (type == 0x333dc8) returns found + short.
+    pub type_keys: [i32; 4] = [0i32; 4],
+    pub type_vals: [i32; 4] = [0i32; 4],
+    pub type_len: i32 = 0i32,
+    // Words at cast-result +4 / +8 for the count gate.
+    pub res_word4: i32 = 0i32,
+    pub res_word8: i32 = 0i32,
+    // Stack pair word at -0x58 and its object (vtable at +0x14 with
+    // shorts at +0x10 / +8); slot +0x14 dispatch table keyed by the
+    // adjusted pair pointer, slot +0xc destroys the pair object.
+    pub pair58: i32 = 0i32,
+    pub pair58_alive: bool = true,
+    pub pair58_vt14: i32 = 0i32,
+    pub pair58_vt_short10: i32 = 0i32,
+    pub pair58_vt_short8: i32 = 0i32,
+    pub slot14_keys: [i32; 4] = [0i32; 4],
+    pub slot14_vals: [i64; 4] = [0i64; 4],
+    pub slot14_len: i32 = 0i32,
+    pub stack1570_addr: i32 = 0x3e1570i32,
+    pub stack1350_addr: i32 = 0x3e1350i32,
+    pub pu_stack: i32 = 0i32,
+    // Holder child-link table (FUN_002c1738 attach / FUN_002c17e0
+    // detach): (holder_obj, pu_stack pair addr) entries. FUN_002c1a80
+    // reports 1 while any entry for the holder remains.
+    pub link_holders: [i32; 4] = [0i32; 4],
+    pub link_pairs: [i32; 4] = [0i32; 4],
+    pub link_len: i32 = 0i32,
+    pub holder_alive: bool = true,
+    pub magic_count: i32 = 0i32,
+    // FUN_00171300 effect: the cast object it processed, stored on
+    // the inner object at +0x244.
+    pub inner_processed: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+pub fn w17c_strcmp_0010c730(s: W17Name0010c730, which48: bool) -> i32 {
+    // FUN_00303ed4(param_2, target): byte-wise strcmp of str_bytes
+    // against the selected target string.
+    let off = if which48 { 16i32 } else { 0i32 }
+    let tlen = if which48 { s.tgt48_len } else { s.tgt58_len }
+    let n = if s.str_len < tlen { s.str_len } else { tlen }
+    let i = 0i32
+    while i < n {
+        let a = s.str_bytes[i.to_u64()].to_i32()
+        let b = s.tgt_bytes[(off + i).to_u64()].to_i32()
+        if a != b { return a - b }
+        i = i + 1i32
+    }
+    if s.str_len == tlen { return 0i32 }
+    if s.str_len < tlen { return 0i32 - s.tgt_bytes[(off + s.str_len).to_u64()].to_i32() }
+    s.str_bytes[(tlen).to_u64()].to_i32()
+}
+
+/// FUN_0010c730(param_1, param_2):
+///   mode = *(*(param_1 + 0x244) + 0x50). Guard, in original
+///   short-circuit order: (mode == 0 || mode == 2) &&
+///   FUN_0010b9e8(param_1) == 0 (the inner float getter) &&
+///   (FUN_00126098(DAT_003d8688) != 0 (global word at +0x260 > 1;
+///   when true the strcmp calls are skipped) ||
+///   (FUN_00303ed4(param_2, 0x3f3a58) != 0 &&
+///    FUN_00303ed4(param_2, 0x3f3a48) != 0) (real strcmp).
+///   A failed guard returns at once. Body: puStack = &DAT_003e1570;
+///   holder slot = *(*(param_1 + 0x244) + 0x30); when the slot is
+///   non-null FUN_002c1738(holder_obj, &puStack) attaches the stack
+///   pair into the holder's link table. found =
+///   FUN_002baed8(holder_slot, param_2, 0) (find table searched by
+///   (slot, param_2)): null gives uVar4 = 0; otherwise
+///   FUN_00101ec0(*(short *)(found_obj) + 2 words, 0x333dc8, 1,
+///   found + (short)*found_obj, 0x3c6e30, found) (type table
+///   searched by the source object; success returns found + short).
+///   The stack pair word at -0x58 is tested: when nonzero, vcall at
+///   *(pair58 + 0x14) + 0x14 with (pair58 + (short)(vt + 0x10))
+///   (slot table searched by the adjusted pointer); on a zero
+///   result and pair58 still nonzero, vcall at vt + 0xc with
+///   (pair58 + (short)(vt + 8), 3) destroys the pair object.
+///   iStack_58 is then zeroed. When the holder slot is non-null:
+///   FUN_002c17e0(holder_obj, &puStack) (puStack reset to
+///   &DAT_003e1570 first) removes the link entry; FUN_002c1a80
+///   (holder_obj) reports 1 while other links remain; on zero,
+///   vcall at *holder_obj + 0xc with (holder_obj + (short)(*holder_obj
+///   + 8), 3) destroys the holder object. Finally puStack =
+///   &DAT_003e1350 and when (*(uVar4 + 8) - *(uVar4 + 4)) *
+///   -0x55555555 >> 2 != 0, FUN_00171300(0x7149f2ca, 0,
+///   *(param_1 + 0x244), uVar4, 8) runs (its cast object is stored
+///   on the inner object).
+pub fn name_lookup_dispatch_0010c730(mut s: W17Name0010c730, param2: i32) {
+    let mode = s.inner244_plus50
+    let guard = false
+    if mode == 0i32 || mode == 2i32 {
+        // FUN_0010b9e8(param_1) == 0: the inner float is not positive.
+        if !(s.inner_float_b9e8 > 0.0f32) {
+            // FUN_00126098(DAT_003d8688): 1 < *(global + 0x260).
+            if s.global260 > 1i32 {
+                guard = true
+            } else if w17c_strcmp_0010c730(s, false) != 0i32 {
+                if w17c_strcmp_0010c730(s, true) != 0i32 { guard = true }
+            }
+        }
+    }
+    if !guard { return }
+    s.pu_stack = s.stack1570_addr
+    let holder_ptr = s.holder_ptr
+    if holder_ptr != 0i32 {
+        // FUN_002c1738(holder_obj, &puStack): attach the stack pair.
+        if s.link_len >= 0i32 && s.link_len < 4i32 {
+            s.link_holders[s.link_len.to_u64()] = s.holder_obj
+            s.link_pairs[s.link_len.to_u64()] = s.pu_stack
+            s.link_len = s.link_len + 1i32
+        } else {
+            s.overflow = true
+        }
+    }
+    // FUN_002baed8(holder_slot, param_2, 0): find table searched by
+    // (holder_ptr, param_2).
+    let found = 0i32
+    let fi = 0i32
+    while fi < s.find_len {
+        if s.find_holders[fi.to_u64()] == holder_ptr && s.find_names[fi.to_u64()] == param2 {
+            found = s.find_vals[fi.to_u64()]
+        }
+        fi = fi + 1i32
+    }
+    let u_var4 = 0i32
+    if found != 0i32 {
+        // FUN_00101ec0(src, 0x333dc8, 1, found + short, 0x3c6e30,
+        // found): type table searched by the source object word.
+        let ti = 0i32
+        while ti < s.type_len {
+            if s.type_keys[ti.to_u64()] == s.found_word_plus4 && s.type_vals[ti.to_u64()] == 0x333dc8i32 {
+                u_var4 = w17c_wrap_add_i32(found, w17c_s16(s.found_first_short))
+            }
+            ti = ti + 1i32
+        }
+    }
+    s.pu_stack = s.stack1570_addr
+    let i_stack_58 = s.pair58
+    if i_stack_58 != 0i32 {
+        // Slot +0x14 on the pair object: dispatch by adjusted pointer.
+        let adj14 = w17c_wrap_add_i32(i_stack_58, w17c_s16(s.pair58_vt_short10))
+        let r14 = 0i64
+        let si = 0i32
+        while si < s.slot14_len {
+            if s.slot14_keys[si.to_u64()] == adj14 { r14 = s.slot14_vals[si.to_u64()] }
+            si = si + 1i32
+        }
+        if r14 == 0i64 && i_stack_58 != 0i32 {
+            // Slot +0xc with argument 3 destroys the pair object.
+            s.pair58_alive = false
+        }
+    }
+    s.pair58 = 0i32
+    if holder_ptr != 0i32 {
+        // FUN_002c17e0(holder_obj, &puStack): remove the link entry.
+        let di = 0i32
+        let remove_at = -1i32
+        while di < s.link_len {
+            if s.link_holders[di.to_u64()] == s.holder_obj && s.link_pairs[di.to_u64()] == s.pu_stack {
+                remove_at = di
+            }
+            di = di + 1i32
+        }
+        if remove_at >= 0i32 {
+            let k = remove_at
+            while k + 1i32 < s.link_len {
+                s.link_holders[k.to_u64()] = s.link_holders[(k + 1i32).to_u64()]
+                s.link_pairs[k.to_u64()] = s.link_pairs[(k + 1i32).to_u64()]
+                k = k + 1i32
+            }
+            s.link_len = s.link_len - 1i32
+        }
+        // FUN_002c1a80(holder_obj): 1 while other links remain.
+        let c1a80 = 0i64
+        let ci = 0i32
+        while ci < s.link_len {
+            if s.link_holders[ci.to_u64()] == s.holder_obj { c1a80 = 1i64 }
+            ci = ci + 1i32
+        }
+        if c1a80 == 0i64 {
+            // Slot +0xc on the holder object destroys it.
+            s.holder_alive = false
+        }
+    }
+    s.pu_stack = s.stack1350_addr
+    let diff = w17c_wrap_sub_i32(s.res_word8, s.res_word4)
+    let cnt = w17c_magic_count_0010c730(diff)
+    s.magic_count = cnt
+    if cnt != 0i32 {
+        // FUN_00171300(0x7149f2ca, 0, inner244, uVar4, 8).
+        s.inner_processed = u_var4
+    }
+}
+
+fn w17c_seed_str_0010c730(mut s: W17Name0010c730) {
+    // Input string "ABC"; target 0x3f3a58 "XYZ", target 0x3f3a48 "QQ".
+    s.str_bytes[0] = 65u8
+    s.str_bytes[1] = 66u8
+    s.str_bytes[2] = 67u8
+    s.str_len = 3i32
+    s.tgt_bytes[0] = 88u8
+    s.tgt_bytes[1] = 89u8
+    s.tgt_bytes[2] = 90u8
+    s.tgt58_len = 3i32
+    s.tgt_bytes[16] = 81u8
+    s.tgt_bytes[17] = 81u8
+    s.tgt48_len = 2i32
+}
+
+test "wave17c FUN_0010c730 guard short circuits in original order" {
+    let bad_mode = W17Name0010c730 {}
+    w17c_seed_str_0010c730(mut bad_mode)
+    bad_mode.inner244_plus50 = 1i32
+    bad_mode.holder_ptr = 0x7000i32
+    name_lookup_dispatch_0010c730(mut bad_mode, 0x6000i32)
+    assert bad_mode.pu_stack == 0i32 && bad_mode.link_len == 0i32 && bad_mode.holder_alive == true
+    let busy = W17Name0010c730 {}
+    w17c_seed_str_0010c730(mut busy)
+    busy.inner244_plus50 = 0i32
+    busy.inner_float_b9e8 = 1.5f32
+    busy.holder_ptr = 0x7000i32
+    name_lookup_dispatch_0010c730(mut busy, 0x6000i32)
+    assert busy.pu_stack == 0i32 && busy.link_len == 0i32 && busy.holder_alive == true
+    let cmp = W17Name0010c730 {}
+    w17c_seed_str_0010c730(mut cmp)
+    // Make param_2 equal the 0x3f3a58 target: first strcmp is 0.
+    cmp.tgt_bytes[0] = 65u8
+    cmp.tgt_bytes[1] = 66u8
+    cmp.tgt_bytes[2] = 67u8
+    cmp.inner244_plus50 = 2i32
+    cmp.holder_ptr = 0x7000i32
+    name_lookup_dispatch_0010c730(mut cmp, 0x6000i32)
+    assert cmp.pu_stack == 0i32 && cmp.link_len == 0i32 && cmp.holder_alive == true
+}
+
+test "wave17c FUN_0010c730 126098 true skips strcmp body runs with find miss" {
+    let s = W17Name0010c730 {}
+    w17c_seed_str_0010c730(mut s)
+    s.inner244_plus50 = 2i32
+    s.global260 = 5i32
+    s.dat_8688 = 0x8688i32
+    s.holder_ptr = 0x7000i32
+    s.holder_obj = 0x7100i32
+    // A pre-existing foreign link keeps FUN_002c1a80 at 1.
+    s.link_holders[0] = 0x7100i32
+    s.link_pairs[0] = 0x9999i32
+    s.link_len = 1i32
+    s.res_word4 = 0x100i32
+    s.res_word8 = 0x100i32
+    name_lookup_dispatch_0010c730(mut s, 0x6000i32)
+    assert s.link_len == 1i32 && s.link_holders[0] == 0x7100i32 && s.link_pairs[0] == 0x9999i32
+    assert s.holder_alive == true && s.pair58_alive == true
+    assert s.magic_count == 0i32 && s.inner_processed == 0i32 && s.pu_stack == 0x3e1350i32
+}
+
+test "wave17c FUN_0010c730 full path cast pair58 holder vcall and 71300 gate" {
+    let s = W17Name0010c730 {}
+    w17c_seed_str_0010c730(mut s)
+    s.inner244_plus50 = 0i32
+    s.inner244_id = 0x7200i32
+    s.holder_ptr = 0x7000i32
+    s.holder_obj = 0x7100i32
+    s.holder_vt = 0x9000i32
+    s.holder_vt_short8 = 0x10i32
+    s.find_holders[0] = 0x7000i32
+    s.find_names[0] = 0x6000i32
+    s.find_vals[0] = 0x8000i32
+    s.find_len = 1i32
+    s.found_first_short = 0x20i32
+    s.found_word_plus4 = 0x8100i32
+    s.type_keys[0] = 0x8100i32
+    s.type_vals[0] = 0x333dc8i32
+    s.type_len = 1i32
+    s.res_word4 = 0x100i32
+    s.res_word8 = 0x100i32 + 12i32
+    s.pair58 = 0xa000i32
+    s.pair58_vt14 = 0xb000i32
+    s.pair58_vt_short10 = 0x14i32
+    s.pair58_vt_short8 = 8i32
+    s.slot14_keys[0] = 0xa014i32
+    s.slot14_vals[0] = 0i64
+    s.slot14_len = 1i32
+    name_lookup_dispatch_0010c730(mut s, 0x6000i32)
+    assert s.pair58 == 0i32 && s.pair58_alive == false
+    assert s.holder_alive == false && s.link_len == 0i32
+    assert s.magic_count == 1i32 && s.inner_processed == 0x8020i32
+    assert s.pu_stack == 0x3e1350i32
+    let no_c = W17Name0010c730 {}
+    w17c_seed_str_0010c730(mut no_c)
+    no_c.inner244_plus50 = 0i32
+    no_c.global260 = 5i32
+    no_c.pair58 = 0xa000i32
+    no_c.pair58_vt14 = 0xb000i32
+    no_c.pair58_vt_short10 = 0x14i32
+    no_c.slot14_keys[0] = 0xa014i32
+    no_c.slot14_vals[0] = 5i64
+    no_c.slot14_len = 1i32
+    name_lookup_dispatch_0010c730(mut no_c, 0x6000i32)
+    assert no_c.pair58_alive == true && no_c.holder_ptr == 0i32
+    assert no_c.link_len == 0i32 && no_c.pu_stack == 0x3e1350i32
+}
+
+// ---------------------------------------------------------------------
+// FUN_0021fbe8: two-phase list destructor (vtable +0xc calls along
+// the word0 chain, then registry-node unlink/free), then the
+// FUN_0022b878 / FUN_002c0aa8 tail.
+// ---------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W17Node0021fbe8 {
+    pub id: i32 = 0i32,
+    pub w0: i32 = 0i32,
+    pub w1: i32 = 0i32,
+    pub w2: i32 = 0i32,
+    pub vt: i32 = 0i32,
+    pub vt_short8: i32 = 0i32,
+    // Set by the slot +0xc (argument 3) destroy call in phase one.
+    pub destroyed: bool = false,
+}
+
+@repr(C) @derive(Copy)
+pub struct W17Destroy0021fbe8 {
+    pub owner_addr: i32 = 0x5000i32,
+    pub w0: i32 = 0i32,
+    pub w2: i32 = 0i32,
+    pub w11: i32 = 0i32,
+    pub w12: i32 = 0i32,
+    pub w13_count: i32 = 0i32,
+    pub w14_head: i32 = 0i32,
+    pub nodes: [W17Node0021fbe8; 16] = [W17Node0021fbe8 {}; 16],
+    pub node_count: u32 = 0u32,
+    // FUN_002c17e0 detach list: objects detached from the owner,
+    // and the head word14 the detach writes for a given object.
+    pub detach_objs: [i32; 8] = [0i32; 8],
+    pub detach_len: i32 = 0i32,
+    pub detach_keys: [i32; 8] = [0i32; 8],
+    pub detach_newheads: [i32; 8] = [0i32; 8],
+    pub detach_key_len: i32 = 0i32,
+    // FUN_002d1710 free list of unlinked registry nodes.
+    pub free_ids: [i32; 16] = [0i32; 16],
+    pub free_len: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+pub fn w17c_find_node_0021fbe8(s: W17Destroy0021fbe8, id: i32) -> i32 {
+    let cap = if s.node_count > 16u32 { 16u32 } else { s.node_count }
+    let i = 0u32
+    while i < cap {
+        if s.nodes[i.to_u64()].id == id { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+/// FUN_0021fbe8(param_1, param_2):
+///   word11 = &DAT_003ec130; word0 = &DAT_003ec150. When word13
+///   (count) is nonzero, the word0 chain starting at *word14 is
+///   walked: each non-null node gets the vtable call at *node + 0xc
+///   with (node + (short)(*node + 8), 3), which destroys the node
+///   (its destroyed flag). The original re-reads *word14 after every
+///   call, expecting that call to unlink the current first node;
+///   this walk follows the word0 links captured before each call
+///   (and keeps the count == 0 exit check after each step),
+///   stopping at a null link or after 32 steps (`overflow`). Then
+///   word12 = &DAT_003ec1d8 and, when word13 is still nonzero, each
+///   pass takes reg = *(head_element + 8) (the head word14 a
+///   FUN_002c17e0 detach may replace from the detach table): when
+///   *reg != 0, FUN_002c17e0(*reg, param_1 + 0xc words) runs and the
+///   object joins the detach list. Unlink: reg == head -- when
+///   reg.word1 == 0, word14 = 0; else *(reg.word1 + 8) = reg.word2
+///   and word14 = *(word14 + 4). reg == head.word2 -- head.word2 =
+///   reg.word2 and the new first node's word1 is zeroed. Otherwise
+///   the middle splice reg.word2.word1 = reg.word1;
+///   reg.word1.word2 = reg.word2. word13 -= 1; FUN_002d1710(0xc, reg)
+///   pushes reg onto the free list; the loop repeats from word14
+///   until word13 == 0. Finally word12 = &DAT_003e1350;
+///   FUN_0022b878(param_1 + 10 words, 0) from its body stores
+///   &DAT_003ec958 at word11, overwriting the first assignment, and
+///   its bit-0 free is skipped for the constant 0 argument;
+///   FUN_002c0aa8(param_1, param_2) from its body leaves
+///   word0 = word2 = &DAT_003e1350.
+pub fn list_destructor_0021fbe8(mut s: W17Destroy0021fbe8, param2: i64) {
+    s.w11 = 0x3ec130i32
+    s.w0 = 0x3ec150i32
+    if s.w13_count != 0i32 {
+        let head_idx = w17c_find_node_0021fbe8(s, s.w14_head)
+        if head_idx >= 0i32 {
+            let cursor = s.nodes[head_idx.to_u64()].w0
+            let steps = 0u32
+            while cursor != 0i32 {
+                let idx = w17c_find_node_0021fbe8(s, cursor)
+                if idx < 0i32 {
+                    s.overflow = true
+                    break
+                }
+                let node = s.nodes[idx.to_u64()]
+                // Slot +0xc (argument 3) on node + short destroys it.
+                let _adj = w17c_wrap_add_i32(node.id, w17c_s16(node.vt_short8))
+                let _slot = w17c_wrap_add_i32(node.vt, 12i32)
+                s.nodes[idx.to_u64()].destroyed = true
+                cursor = node.w0
+                if s.w13_count == 0i32 { break }
+                steps += 1u32
+                if steps > 32u32 {
+                    s.overflow = true
+                    break
+                }
+            }
+        } else if s.w14_head != 0i32 {
+            s.overflow = true
+        }
+    }
+    s.w12 = 0x3ec1d8i32
+    if s.w13_count != 0i32 {
+        let i_var3 = s.w14_head
+        let steps = 0u32
+        while true {
+            if steps > 32u32 {
+                s.overflow = true
+                break
+            }
+            let head_idx = w17c_find_node_0021fbe8(s, i_var3)
+            if head_idx < 0i32 {
+                s.overflow = true
+                break
+            }
+            let reg_id = s.nodes[head_idx.to_u64()].w2
+            let reg_idx = w17c_find_node_0021fbe8(s, reg_id)
+            if reg_idx < 0i32 {
+                s.overflow = true
+                break
+            }
+            let reg = s.nodes[reg_idx.to_u64()]
+            let head1 = 0i32
+            if reg.w0 == 0i32 {
+                head1 = s.w14_head
+            } else {
+                // FUN_002c17e0(*reg, owner+0x30): detach the object
+                // (onto the detach list); its head-word14 effect is
+                // searched in the detach table by object.
+                if s.detach_len >= 0i32 && s.detach_len < 8i32 {
+                    s.detach_objs[s.detach_len.to_u64()] = reg.w0
+                    s.detach_len = s.detach_len + 1i32
+                }
+                let dki = 0i32
+                while dki < s.detach_key_len {
+                    if s.detach_keys[dki.to_u64()] == reg.w0 {
+                        s.w14_head = s.detach_newheads[dki.to_u64()]
+                    }
+                    dki = dki + 1i32
+                }
+                head1 = s.w14_head
+            }
+            if reg_id == head1 {
+                if reg.w1 == 0i32 {
+                    s.w14_head = 0i32
+                } else {
+                    let prev_idx = w17c_find_node_0021fbe8(s, reg.w1)
+                    if prev_idx >= 0i32 {
+                        s.nodes[prev_idx.to_u64()].w2 = reg.w2
+                    } else {
+                        s.overflow = true
+                    }
+                    let cur_head_idx = w17c_find_node_0021fbe8(s, s.w14_head)
+                    if cur_head_idx >= 0i32 {
+                        s.w14_head = s.nodes[cur_head_idx.to_u64()].w1
+                    } else {
+                        s.overflow = true
+                    }
+                }
+            } else {
+                let hidx = w17c_find_node_0021fbe8(s, head1)
+                if hidx < 0i32 {
+                    s.overflow = true
+                } else if reg_id == s.nodes[hidx.to_u64()].w2 {
+                    s.nodes[hidx.to_u64()].w2 = reg.w2
+                    let cur_head_idx = w17c_find_node_0021fbe8(s, s.w14_head)
+                    if cur_head_idx >= 0i32 {
+                        let nxt_id = s.nodes[cur_head_idx.to_u64()].w2
+                        let nidx = w17c_find_node_0021fbe8(s, nxt_id)
+                        if nidx >= 0i32 {
+                            s.nodes[nidx.to_u64()].w1 = 0i32
+                        } else {
+                            s.overflow = true
+                        }
+                    } else {
+                        s.overflow = true
+                    }
+                } else {
+                    let next_idx = w17c_find_node_0021fbe8(s, reg.w2)
+                    if next_idx >= 0i32 {
+                        s.nodes[next_idx.to_u64()].w1 = reg.w1
+                    } else {
+                        s.overflow = true
+                    }
+                    let prev_idx = w17c_find_node_0021fbe8(s, reg.w1)
+                    if prev_idx >= 0i32 {
+                        s.nodes[prev_idx.to_u64()].w2 = reg.w2
+                    } else {
+                        s.overflow = true
+                    }
+                }
+            }
+            s.w13_count = w17c_wrap_sub_i32(s.w13_count, 1i32)
+            // FUN_002d1710(0xc, reg): push onto the free list.
+            if s.free_len >= 0i32 && s.free_len < 16i32 {
+                s.free_ids[s.free_len.to_u64()] = reg_id
+                s.free_len = s.free_len + 1i32
+            } else {
+                s.overflow = true
+            }
+            if s.w13_count == 0i32 { break }
+            i_var3 = s.w14_head
+            steps += 1u32
+        }
+    }
+    s.w12 = 0x3e1350i32
+    // FUN_0022b878(owner + 10 words, 0) stores &DAT_003ec958 at
+    // word11; FUN_002c0aa8(owner, param_2) leaves these final words.
+    let _p2 = param2
+    s.w11 = 0x3ec958i32
+    s.w0 = 0x3e1350i32
+    s.w2 = 0x3e1350i32
+}
+
+test "wave17c FUN_0021fbe8 zero count only resets vtables and runs tail" {
+    let s = W17Destroy0021fbe8 {}
+    s.w13_count = 0i32
+    s.w14_head = 0i32
+    list_destructor_0021fbe8(mut s, 77i64)
+    assert s.w11 == 0x3ec958i32 && s.w0 == 0x3e1350i32 && s.w2 == 0x3e1350i32 && s.w12 == 0x3e1350i32
+    assert s.detach_len == 0i32 && s.free_len == 0i32 && !s.overflow
+}
+
+test "wave17c FUN_0021fbe8 first-reg unlink chain walks word0 then frees regs" {
+    let s = W17Destroy0021fbe8 {}
+    s.owner_addr = 0x5000i32
+    s.w13_count = 2i32
+    s.w14_head = 0x6000i32
+    s.nodes[0].id = 0x6000i32
+    s.nodes[0].w0 = 0x6010i32
+    s.nodes[0].w2 = 0x7000i32
+    s.nodes[1].id = 0x6010i32
+    s.nodes[1].w0 = 0x6020i32
+    s.nodes[1].vt = 0x9000i32
+    s.nodes[1].vt_short8 = 4i32
+    s.nodes[2].id = 0x6020i32
+    s.nodes[2].w0 = 0i32
+    s.nodes[2].vt = 0x9100i32
+    s.nodes[2].vt_short8 = -4i32
+    s.nodes[3].id = 0x7000i32
+    s.nodes[3].w0 = 0x8000i32
+    s.nodes[3].w1 = 0i32
+    s.nodes[3].w2 = 0x7010i32
+    s.nodes[4].id = 0x7010i32
+    s.nodes[4].w0 = 0i32
+    s.nodes[4].w1 = 0x7000i32
+    s.nodes[4].w2 = 0x7020i32
+    s.nodes[5].id = 0x7020i32
+    s.nodes[5].w1 = 555i32
+    s.node_count = 6u32
+    list_destructor_0021fbe8(mut s, 0i64)
+    assert s.nodes[0].destroyed == false && s.nodes[1].destroyed == true && s.nodes[2].destroyed == true
+    assert s.detach_len == 1i32 && s.detach_objs[0] == 0x8000i32
+    assert s.free_len == 2i32 && s.free_ids[0] == 0x7000i32 && s.free_ids[1] == 0x7010i32
+    assert s.w13_count == 0i32 && s.w14_head == 0x6000i32 && s.nodes[0].w2 == 0x7020i32
+    assert s.nodes[4].w1 == 0i32 && s.nodes[5].w1 == 0i32
+    assert s.w11 == 0x3ec958i32 && s.w12 == 0x3e1350i32 && !s.overflow
+}
+
+test "wave17c FUN_0021fbe8 head-equal unlink advances head through word1" {
+    let s = W17Destroy0021fbe8 {}
+    s.w13_count = 1i32
+    s.w14_head = 0x6000i32
+    s.nodes[0].id = 0x6000i32
+    s.nodes[0].w0 = 0i32
+    s.nodes[0].w1 = 0x6100i32
+    s.nodes[0].w2 = 0x6000i32
+    s.nodes[1].id = 0x6100i32
+    s.nodes[1].w2 = 0x6200i32
+    s.node_count = 2u32
+    list_destructor_0021fbe8(mut s, 0i64)
+    assert s.detach_len == 0i32 && s.w14_head == 0x6100i32 && s.nodes[1].w2 == 0x6000i32
+    assert s.free_len == 1i32 && s.free_ids[0] == 0x6000i32 && s.w13_count == 0i32 && !s.overflow
+    let z = W17Destroy0021fbe8 {}
+    z.w13_count = 1i32
+    z.w14_head = 0x6000i32
+    z.nodes[0].id = 0x6000i32
+    z.nodes[0].w2 = 0x6000i32
+    z.node_count = 1u32
+    list_destructor_0021fbe8(mut z, 0i64)
+    assert z.w14_head == 0i32 && z.free_len == 1i32 && !z.overflow
+}
+
+test "wave17c FUN_0021fbe8 middle unlink splices prev and next when head changes" {
+    let s = W17Destroy0021fbe8 {}
+    s.w13_count = 1i32
+    s.w14_head = 0x6000i32
+    s.detach_keys[0] = 0x8000i32
+    s.detach_newheads[0] = 0x6100i32
+    s.detach_key_len = 1i32
+    s.nodes[0].id = 0x6000i32
+    s.nodes[0].w2 = 0x7000i32
+    s.nodes[1].id = 0x6100i32
+    s.nodes[1].w2 = 0x7100i32
+    s.nodes[2].id = 0x7000i32
+    s.nodes[2].w0 = 0x8000i32
+    s.nodes[2].w1 = 0x7200i32
+    s.nodes[2].w2 = 0x7300i32
+    s.nodes[3].id = 0x7200i32
+    s.nodes[3].w2 = 999i32
+    s.nodes[4].id = 0x7300i32
+    s.nodes[4].w1 = 888i32
+    s.node_count = 5u32
+    list_destructor_0021fbe8(mut s, 3i64)
+    assert s.detach_len == 1i32 && s.detach_objs[0] == 0x8000i32
+    assert s.nodes[4].w1 == 0x7200i32 && s.nodes[3].w2 == 0x7300i32
+    assert s.free_len == 1i32 && s.free_ids[0] == 0x7000i32 && s.w14_head == 0x6100i32 && !s.overflow
+}

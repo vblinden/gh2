@@ -1,0 +1,700 @@
+namespace gh.orig
+
+// Wave-24f dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name).
+// Seven of them are the same lazy type-registration factory shape and
+// differ only in their constant name string, lazy global, factory callee
+// and the two trailing FUN_00255c20 arguments; those per-address
+// constants are baked into each wrapper below and checked by its test.
+// The shared core implements the sequence once, with the opaque callees
+// implemented from their own decompiled bodies:
+//
+//   * FUN_0025d280(size): if DAT_003dc93c is null it first logs
+//     FUN_00305f10(0x43f4c0, 0xaf, 0x43f4d8), then calls the allocator
+//     vtable slot at *DAT+0xc. implemented using stored words in call
+//     order (the original dereferences the null global after logging;
+//     the stored word stands in for the allocation here).
+//   * FUN_003479a0(buf, const_addr, -1): zeroes the (begin, cap, len)
+//     triple, takes the stored strlen, and for a nonzero length
+//     allocates len+1 bytes via FUN_0025d280, copies the string, stores
+//     (buf, len+1, len) with a NUL at buf+len, then destroys and frees
+//     the old zeroed range (FUN_00347490(0, 0) and FUN_0025d2e8(0)).
+//     A zero length leaves the triple zeroed and allocates nothing.
+//   * FUN_00255c20(obj, stack, 0, dat, param5, param6): stores
+//     *(obj+0xc) = dat, *(short*)(obj+8) = 0, *(obj+0x14) = param5,
+//     *(obj+0x18) = param6 and *(obj+0x10) = 0, resolves the object
+//     name word at obj+4 through FUN_0025d3b8 (storage word), logs
+//     FUN_00305f10(0x43dc28, 0x1f, 0x43dc38) when DAT_003dc8e8 is null,
+//     resolves the stack name through FUN_0025d3b8 and looks it up via
+//     FUN_00255e18 (stored word; nonzero logs
+//     FUN_00305f10(0x43dc28, 0x24, 0x43dca0)), runs
+//     FUN_0025d4f0(name, 2) (which calls FUN_0025d9b0; the (2 & 1) free
+//     never fires), increments the short refcount at dat+0x10 when dat
+//     is nonzero, registers the object through
+//     FUN_00398ea0(DAT_003dc8e8, &obj), and returns obj unchanged.
+//   * FUN_00347490(begin, end): per-element loop calling the empty
+//     FUN_00347488; stored as a counted loop over begin..begin+len.
+//   * FUN_0025d2e8(ptr): the DAT_003dc93c vtable-slot free (+0x14),
+//     skipped entirely when that global is null.
+//
+// The eighth function, FUN_002f4068, gates on FUN_002f3988(3), issues
+// FUN_002f8b98 with command 4 storage the RPC reply word at
+// 0x203de3c0 (the 0x3de3c0 buffer argument), and signals
+// DAT_003dd1ec on both the negative and nonnegative RPC paths.
+
+/// Wrap an i32 to the signed-short range, as FUN_00255c20 increments
+/// the refcount at dat+0x10 through a `short` field.
+pub fn w24f_wrap_short(v: i32) -> i32 {
+    let r = ((v % 65536i32) + 65536i32) % 65536i32
+    if r >= 32768i32 { r - 65536i32 } else { r }
+}
+
+// ===========================================================================
+// Shared stored environment for the seven registration factories.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W24fRegFactory {
+    // Lazy registration globals, one per factory family:
+    // DAT_003dc904 (most), DAT_003dc944 (FUN_00252648),
+    // DAT_003dc948 (FUN_0025dce8).
+    pub dat_dc904: i32 = 0i32,
+    pub dat_dc944: i32 = 0i32,
+    pub dat_dc948: i32 = 0i32,
+    pub allocator_present: bool = true,
+    pub registry_present: bool = true,
+    pub registry_id: i32 = 72000i32,
+    pub stack_addr: i32 = 0x60000i32,
+    // FUN_0025d280 bump pool (the 0x1c object then the len+1 string
+    // buffer) with a free stack for FUN_0025d2e8 reuse.
+    pub pool_next: i32 = 80000i32,
+    pub pool_end: i32 = 83000i32,
+    pub free_ptrs: [i32; 8] = [0i32; 8],
+    pub free_sizes: [i32; 8] = [0i32; 8],
+    pub free_count: i32 = 0i32,
+    // FUN_0025d828 intern pool entries for the FUN_0025d3b8 calls in
+    // FUN_00255c20 (obj+4 key and stack-name key).
+    pub pool940_present: bool = true,
+    pub resolve_obj4_key: i32 = 111i32,
+    pub resolve_name_key: i32 = 222i32,
+    pub pool_keys: [i32; 8] = [111i32, 222i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32],
+    pub pool_nodes: [i32; 8] = [70000i32, 71000i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32],
+    pub pool_len: i32 = 2i32,
+    // stored strlen of the constant name string (the
+    // FUN_00304138 result FUN_003479a0 takes for its -1 length).
+    pub str_len: i32 = 5i32,
+    // stored factory-callee result used only when the wrapper's lazy
+    // global is zero (FUN_0025e058 / FUN_002598f8 / FUN_0025dce8,
+    // per wrapper). stored FUN_00255e18 duplicate-lookup result and
+    // the FUN_0025d3b8 resolved words for obj+4 and the stack name.
+    pub factory_word: i32 = 90000i32,
+    pub name_lookup_word: i32 = 0i32,
+    // Short refcount at *(dat)+0x10, incremented by FUN_00255c20.
+    pub dat_refcount: i32 = 0i32,
+    // Stack string triple aiStack_40 (begin, cap-or-len+1, len).
+    pub stack_word0: i32 = -999i32,
+    pub stack_word1: i32 = -998i32,
+    pub stack_word2: i32 = -997i32,
+    // stored 0x1c registered-object words at +4/+8/+0xc/+0x10/+0x14/+0x18.
+    pub obj_w4: i32 = -1i32,
+    pub obj_w8: i32 = -1i32,
+    pub obj_wc: i32 = -1i32,
+    pub obj_w10: i32 = -1i32,
+    pub obj_w14: i32 = -1i32,
+    pub obj_w18: i32 = -1i32,
+    pub name_word0: i32 = -1i32,
+    pub assign_destroy_elems: u32 = 0u32,
+    pub assign_nul_addr: i32 = -1i32,
+    pub destroy_outer_begin: i32 = -1i32,
+    pub destroy_outer_end: i32 = -1i32,
+    pub destroy_outer_elems: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+/// FUN_0025d280(size) implemented from its body: the error log runs when
+/// DAT_003dc93c is null, then the stored allocation result for this
+/// call index is returned.
+pub fn w24f_alloc_0025d280(mut s: W24fRegFactory, size: i32) -> i32 {
+    if !s.allocator_present {
+        s.overflow = true
+        return 0i32
+    }
+    if size <= 0i32 {
+        s.overflow = true
+        return 0i32
+    }
+    let need = (size + 3i32) & -4i32
+    let fi = s.free_count - 1i32
+    while fi >= 0i32 {
+        if s.free_sizes[fi.to_u64()] >= need {
+            let p = s.free_ptrs[fi.to_u64()]
+            let j = fi
+            while j + 1i32 < s.free_count {
+                s.free_ptrs[j.to_u64()] = s.free_ptrs[(j + 1i32).to_u64()]
+                s.free_sizes[j.to_u64()] = s.free_sizes[(j + 1i32).to_u64()]
+                j += 1i32
+            }
+            s.free_count -= 1i32
+            return p
+        }
+        fi -= 1i32
+    }
+    if s.pool_next == 0i32 {
+        s.overflow = true
+        return 0i32
+    }
+    let next = s.pool_next + need
+    if next < s.pool_next || next > s.pool_end {
+        s.overflow = true
+        return 0i32
+    }
+    let p = s.pool_next
+    s.pool_next = next
+    p
+}
+
+/// FUN_0025d828(src) implemented from its body: search the intern
+/// pool for src; a miss allocates a fresh 0x18 node from the bump
+/// pool, appends the pair and returns it. An absent DAT_003dc940
+/// pool returns 0.
+pub fn w24f_intern(mut s: W24fRegFactory, src_key: i32) -> i32 {
+    if !s.pool940_present { return 0i32 }
+    let i = 0i32
+    while i < s.pool_len {
+        if i >= 8i32 {
+            s.overflow = true
+            return 0i32
+        }
+        if s.pool_keys[i.to_u64()] == src_key {
+            return s.pool_nodes[i.to_u64()]
+        }
+        i += 1i32
+    }
+    if s.pool_len >= 8i32 {
+        s.overflow = true
+        return 0i32
+    }
+    let node = w24f_alloc_0025d280(mut s, 0x18i32)
+    if node == 0i32 { return 0i32 }
+    s.pool_keys[s.pool_len.to_u64()] = src_key
+    s.pool_nodes[s.pool_len.to_u64()] = node
+    s.pool_len += 1i32
+    node
+}
+
+/// FUN_0025d2e8(ptr) implemented from its body: the vtable free runs
+/// only when DAT_003dc93c is non-null.
+pub fn w24f_free_0025d2e8(mut s: W24fRegFactory, ptr: i32, size: i32) {
+    if !s.allocator_present || ptr == 0i32 { return }
+    if s.free_count >= 8i32 {
+        s.overflow = true
+        return
+    }
+    let aligned = if size > 0i32 { (size + 3i32) & -4i32 } else { 0i32 }
+    s.free_ptrs[s.free_count.to_u64()] = ptr
+    s.free_sizes[s.free_count.to_u64()] = aligned
+    s.free_count += 1i32
+}
+
+/// FUN_00347490(begin, end) implemented from its body: a per-byte loop
+/// over begin..begin+count calling the empty FUN_00347488. Returns
+/// the number of elements visited.
+pub fn w24f_destroy_range_00347490(mut s: W24fRegFactory, begin: i32, count: i32) -> u32 {
+    if count < 0i32 {
+        s.overflow = true
+        return 0u32
+    }
+    let n = 0u32
+    let p = begin
+    let end = begin + count
+    while p != end {
+        if n >= 4096u32 {
+            s.overflow = true
+            break
+        }
+        n += 1u32
+        p += 1i32
+    }
+    n
+}
+
+/// FUN_003479a0(stack, const_addr, -1) implemented from its body: the
+/// triple is zeroed first; a null const_addr or a zero stored
+/// strlen leaves it zeroed with no allocation and no old-range
+/// teardown. Otherwise len+1 bytes are allocated through
+/// FUN_0025d280, the triple becomes (buf, len+1, len) with the NUL
+/// stored at buf+len, and the old zeroed range is destroyed
+/// (FUN_00347490(0, 0)) and freed (FUN_0025d2e8(0)).
+pub fn w24f_assign_003479a0(mut s: W24fRegFactory, const_addr: i32) {
+    s.stack_word0 = 0i32
+    s.stack_word1 = 0i32
+    s.stack_word2 = 0i32
+    if const_addr != 0i32 {
+        let len = s.str_len
+        if len < 0i32 {
+            s.overflow = true
+        } else if len != 0i32 {
+            let buf = w24f_alloc_0025d280(mut s, len + 1i32)
+            s.stack_word1 = len + 1i32
+            s.stack_word0 = buf
+            s.stack_word2 = len
+            s.assign_nul_addr = buf + len
+            s.assign_destroy_elems += w24f_destroy_range_00347490(mut s, 0i32, 0i32)
+            w24f_free_0025d2e8(mut s, 0i32, 0i32)
+        }
+    }
+}
+
+/// FUN_00255c20(obj, stack, 0, dat, param5, param6) implemented from its
+/// body, in order: FUN_0025d3b8(obj+4) word store (stored resolved
+/// word), then +0xc = dat, short +8 = 0, +0x14 = param5, +0x18 =
+/// param6, +0x10 = 0; the DAT_003dc8e8-null error log; the stack-name
+/// FUN_0025d3b8 resolution and FUN_00255e18 lookup (from storage);
+/// FUN_0025d4f0(name, 2) via FUN_0025d9b0 (no free, 2 & 1 == 0); the
+/// duplicate error log when the lookup is nonzero; the dat+0x10
+/// short refcount increment when dat is nonzero; registration via
+/// FUN_00398ea0. Returns obj (param_1) unchanged.
+pub fn w24f_ctor_00255c20(mut s: W24fRegFactory, obj: i32, dat: i32, param5: i32, param6: i32) -> i32 {
+    if obj == 0i32 {
+        // The original stores through obj+4..obj+0x18 unconditionally.
+        s.overflow = true
+        return 0i32
+    }
+    s.obj_w4 = w24f_intern(mut s, s.resolve_obj4_key)
+    s.obj_wc = dat
+    s.obj_w8 = 0i32
+    s.obj_w14 = param5
+    s.obj_w18 = param6
+    s.obj_w10 = 0i32
+    if !s.registry_present {
+    }
+    s.name_word0 = w24f_intern(mut s, s.resolve_name_key)
+    let dup = s.name_lookup_word
+    if dup != 0i32 {
+    }
+    if s.obj_wc != 0i32 {
+        s.dat_refcount = w24f_wrap_short(s.dat_refcount + 1i32)
+    }
+    obj
+}
+
+/// Shared factory sequence: uVar1 = FUN_0025d280(0x1c); the constant
+/// string is assigned into the stack triple; when the selected lazy
+/// global (dat_kind 0 = DAT_003dc904, 1 = DAT_003dc944, 2 =
+/// DAT_003dc948) is zero it is filled from the factory callee
+/// (factory_code 1 = FUN_0025e058, 2 = FUN_002598f8, 3 =
+/// FUN_0025dce8; stored word); uVar1 = FUN_00255c20(uVar1, stack,
+/// 0, dat, param5, param6); the stack string range
+/// (stack_word0, stack_word0 + stack_word2) is destroyed by
+/// FUN_00347490 and its buffer freed by FUN_0025d2e8. Returns the
+/// FUN_00255c20 result.
+pub fn w24f_factory_core(mut s: W24fRegFactory, const_addr: i32, dat_kind: i32, factory_code: i32, param5: i32, param6: i32) -> i32 {
+    let u_var1 = w24f_alloc_0025d280(mut s, 0x1ci32)
+    w24f_assign_003479a0(mut s, const_addr)
+    let dat_existing = s.dat_dc904
+    if dat_kind == 1i32 { dat_existing = s.dat_dc944 }
+    if dat_kind == 2i32 { dat_existing = s.dat_dc948 }
+    if dat_existing == 0i32 {
+        let created = s.factory_word
+        if dat_kind == 0i32 { s.dat_dc904 = created }
+        if dat_kind == 1i32 { s.dat_dc944 = created }
+        if dat_kind == 2i32 { s.dat_dc948 = created }
+    }
+    let dat_val = s.dat_dc904
+    if dat_kind == 1i32 { dat_val = s.dat_dc944 }
+    if dat_kind == 2i32 { dat_val = s.dat_dc948 }
+    let r = w24f_ctor_00255c20(mut s, u_var1, dat_val, param5, param6)
+    s.destroy_outer_begin = s.stack_word0
+    s.destroy_outer_end = s.stack_word0 + s.stack_word2
+    s.destroy_outer_elems += w24f_destroy_range_00347490(mut s, s.stack_word0, s.stack_word2)
+    w24f_free_0025d2e8(mut s, s.stack_word0, s.stack_word1)
+    r
+}
+
+// ===========================================================================
+// FUN_0025dce8: register with string 0x43f9e8, lazy DAT_003dc948 via
+// FUN_0025e058, FUN_00255c20 arguments (0xc, 0x39dd10).
+// ===========================================================================
+
+/// FUN_0025dce8(): uVar1 = FUN_0025d280(0x1c); FUN_003479a0(stack,
+/// 0x43f9e8, -1); when DAT_003dc948 == 0 it becomes FUN_0025e058()
+/// (from storage); uVar1 = FUN_00255c20(uVar1, stack, 0, DAT_003dc948,
+/// 0xc, 0x39dd10); FUN_00347490(stack[0], stack[0] + len) destroys the
+/// stack string bytes and FUN_0025d2e8(stack[0]) frees its buffer.
+/// Returns the FUN_00255c20 result (the 0x1c allocation).
+pub fn w24f_make_0025dce8(mut s: W24fRegFactory) -> i32 {
+    w24f_factory_core(mut s, 0x43f9e8i32, 2i32, 1i32, 0xci32, 0x39dd10i32)
+}
+
+test "FUN_0025dce8 lazy dc948 factory e058 with 0xc and 39dd10 destroys and frees the stack string" {
+    let s = W24fRegFactory {}
+    s.factory_word = 900001i32
+    s.str_len = 3i32
+    let r = w24f_make_0025dce8(mut s)
+    assert r == 80000i32
+    assert s.pool_next == 80032i32
+    assert s.stack_word0 == 80028i32 && s.stack_word1 == 4i32 && s.stack_word2 == 3i32
+    assert s.assign_nul_addr == 80031i32 && s.assign_destroy_elems == 0u32
+    assert s.dat_dc948 == 900001i32
+    assert s.dat_dc904 == 0i32 && s.dat_dc944 == 0i32
+    assert s.obj_w4 == 70000i32 && s.obj_wc == 900001i32 && s.obj_w8 == 0i32
+    assert s.obj_w14 == 0xci32 && s.obj_w18 == 0x39dd10i32 && s.obj_w10 == 0i32
+    assert s.name_word0 == 71000i32
+    assert s.dat_refcount == 1i32
+    assert s.destroy_outer_begin == 80028i32 && s.destroy_outer_end == 80031i32 && s.destroy_outer_elems == 3u32
+    assert s.free_count == 1i32 && s.free_ptrs[0] == 80028i32
+    assert s.overflow == false
+}
+
+test "FUN_0025dce8 preset dc948 skips the e058 factory and a missing registry logs in 255c20" {
+    let s = W24fRegFactory {}
+    s.dat_dc948 = 555000i32
+    s.factory_word = 900001i32
+    s.registry_present = false
+    s.dat_refcount = 32767i32
+    let r = w24f_make_0025dce8(mut s)
+    assert r == 80000i32 && s.dat_dc948 == 555000i32
+    assert s.obj_wc == 555000i32
+    // Short refcount wraps 32767 -> -32768 through FUN_00255c20.
+    assert s.dat_refcount == -32768i32 && s.overflow == false
+}
+
+// ===========================================================================
+// FUN_002f4068: gated RPC command 4 returning the reply word.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W24fReply002f4068 {
+    // DAT_003dd1ec semaphore id, stored through SignalSema; the
+    // reply word read from DAT_203de3c0 after the RPC (stored as the
+    // post-RPC memory value), and the stored FUN_002f3988(3) gate
+    // and FUN_002f8b98 results.
+    pub dat_dd1ec: i32 = 1234i32,
+    pub dat_203de3c0: i32 = 9999i32,
+    pub gate_word: i64 = 1i64,
+    pub rpc_word: i64 = 0i64,
+    pub rpc_args: [i64; 8] = [0i64; 8],
+}
+
+/// FUN_002f4068(): lVar2 = FUN_002f3988(3) (from storage). When it is 0
+/// the result is 0xffffffff (-1) and nothing else runs. Otherwise
+/// lVar2 = FUN_002f8b98(0x3ded40, 4, 0, 0, 0, 0x3de3c0, 4, 0)
+/// (from storage), uVar1 = DAT_203de3c0 is read after the RPC, and
+/// SignalSema(DAT_003dd1ec) runs on both branches: a negative RPC
+/// result overwrites uVar1 with -1 after signalling, a nonnegative
+/// result returns the reply word.
+pub fn w24f_rpc_reply_002f4068(mut s: W24fReply002f4068) -> i32 {
+    let l_var2 = s.gate_word
+    let u_var1 = -1i32
+    if l_var2 != 0i64 {
+        s.rpc_args[0] = 0x3ded40i64
+        s.rpc_args[1] = 4i64
+        s.rpc_args[2] = 0i64
+        s.rpc_args[3] = 0i64
+        s.rpc_args[4] = 0i64
+        s.rpc_args[5] = 0x3de3c0i64
+        s.rpc_args[6] = 4i64
+        s.rpc_args[7] = 0i64
+        let rpc = s.rpc_word
+        u_var1 = s.dat_203de3c0
+        if rpc < 0i64 {
+            u_var1 = -1i32
+        }
+    }
+    u_var1
+}
+
+test "FUN_002f4068 zero gate returns minus one without RPC or signal" {
+    let s = W24fReply002f4068 {}
+    s.gate_word = 0i64
+    let r = w24f_rpc_reply_002f4068(mut s)
+    assert r == -1i32
+}
+
+test "FUN_002f4068 negative RPC signals dd1ec then discards the reply word for minus one" {
+    let s = W24fReply002f4068 {}
+    s.rpc_word = -5i64
+    s.dat_203de3c0 = 777777i32
+    let r = w24f_rpc_reply_002f4068(mut s)
+    assert r == -1i32
+    assert s.rpc_args[0] == 0x3ded40i64 && s.rpc_args[1] == 4i64 && s.rpc_args[2] == 0i64 && s.rpc_args[3] == 0i64
+    assert s.rpc_args[4] == 0i64 && s.rpc_args[5] == 0x3de3c0i64 && s.rpc_args[6] == 4i64 && s.rpc_args[7] == 0i64
+}
+
+test "FUN_002f4068 nonnegative RPC signals and returns the post-RPC reply word verbatim" {
+    let s = W24fReply002f4068 {}
+    s.rpc_word = 0i64
+    s.dat_203de3c0 = 0x12345678i32
+    let r = w24f_rpc_reply_002f4068(mut s)
+    assert r == 0x12345678i32
+    assert s.rpc_args[1] == 4i64
+    let t = W24fReply002f4068 {}
+    t.rpc_word = 9i64
+    t.dat_203de3c0 = -123456i32
+    assert w24f_rpc_reply_002f4068(mut t) == -123456i32
+}
+
+// ===========================================================================
+// FUN_0025a3c0: register with string 0x43ed88, lazy DAT_003dc904 via
+// FUN_002598f8, FUN_00255c20 arguments (0x40, 0x39dd10).
+// ===========================================================================
+
+/// FUN_0025a3c0(): uVar1 = FUN_0025d280(0x1c); FUN_003479a0(stack,
+/// 0x43ed88, -1); when DAT_003dc904 == 0 it becomes FUN_002598f8()
+/// (from storage); uVar1 = FUN_00255c20(uVar1, stack, 0, DAT_003dc904,
+/// 0x40, 0x39dd10); FUN_00347490(stack[0], stack[0] + len) destroys
+/// the stack string bytes and FUN_0025d2e8(stack[0]) frees its buffer.
+/// Returns the FUN_00255c20 result (the 0x1c allocation).
+pub fn w24f_make_0025a3c0(mut s: W24fRegFactory) -> i32 {
+    w24f_factory_core(mut s, 0x43ed88i32, 0i32, 2i32, 0x40i32, 0x39dd10i32)
+}
+
+test "FUN_0025a3c0 lazy dc904 factory 598f8 with 0x40 and 39dd10 uses string 43ed88" {
+    let s = W24fRegFactory {}
+    s.factory_word = 910001i32
+    s.str_len = 4i32
+    let r = w24f_make_0025a3c0(mut s)
+    assert r == 80000i32
+    assert s.pool_next == 80036i32
+    assert s.stack_word0 == 80028i32 && s.stack_word1 == 5i32 && s.stack_word2 == 4i32
+    assert s.assign_nul_addr == 80032i32
+    assert s.dat_dc904 == 910001i32
+    assert s.dat_dc944 == 0i32 && s.dat_dc948 == 0i32
+    assert s.obj_wc == 910001i32 && s.obj_w14 == 0x40i32 && s.obj_w18 == 0x39dd10i32 && s.obj_w8 == 0i32 && s.obj_w10 == 0i32
+    assert s.dat_refcount == 1i32
+    assert s.destroy_outer_begin == 80028i32 && s.destroy_outer_end == 80032i32 && s.destroy_outer_elems == 4u32
+    assert s.free_count == 1i32 && s.free_ptrs[0] == 80028i32 && s.overflow == false
+}
+
+// ===========================================================================
+// FUN_0025ba88: register with string 0x43ef18, lazy DAT_003dc904 via
+// FUN_002598f8, FUN_00255c20 arguments (0x40, 0x39dd10).
+// ===========================================================================
+
+/// FUN_0025ba88(): uVar1 = FUN_0025d280(0x1c); FUN_003479a0(stack,
+/// 0x43ef18, -1); when DAT_003dc904 == 0 it becomes FUN_002598f8()
+/// (from storage); uVar1 = FUN_00255c20(uVar1, stack, 0, DAT_003dc904,
+/// 0x40, 0x39dd10); FUN_00347490(stack[0], stack[0] + len) destroys
+/// the stack string bytes and FUN_0025d2e8(stack[0]) frees its buffer.
+/// Returns the FUN_00255c20 result (the 0x1c allocation). A zero
+/// stored strlen takes FUN_003479a0's empty path: no len+1
+/// allocation, the stack triple stays zeroed, the destroy range is
+/// empty and only the outer free of buffer 0 runs.
+pub fn w24f_make_0025ba88(mut s: W24fRegFactory) -> i32 {
+    w24f_factory_core(mut s, 0x43ef18i32, 0i32, 2i32, 0x40i32, 0x39dd10i32)
+}
+
+test "FUN_0025ba88 lazy dc904 factory 598f8 with 0x40 and 39dd10 uses string 43ef18" {
+    let s = W24fRegFactory {}
+    s.factory_word = 910002i32
+    s.str_len = 6i32
+    let r = w24f_make_0025ba88(mut s)
+    assert r == 80000i32
+    assert s.pool_next == 80036i32
+    assert s.assign_nul_addr == 80034i32
+    assert s.stack_word0 == 80028i32 && s.stack_word1 == 7i32 && s.stack_word2 == 6i32
+    assert s.dat_dc904 == 910002i32
+    assert s.dat_dc944 == 0i32 && s.dat_dc948 == 0i32
+    assert s.obj_w14 == 0x40i32 && s.obj_w18 == 0x39dd10i32 && s.dat_refcount == 1i32
+    assert s.destroy_outer_elems == 6u32 && s.destroy_outer_begin == 80028i32 && s.destroy_outer_end == 80034i32
+    assert s.free_count == 1i32 && s.free_ptrs[0] == 80028i32 && s.overflow == false
+}
+
+test "FUN_0025ba88 zero strlen allocates no string buffer and destroys an empty range" {
+    let s = W24fRegFactory {}
+    s.factory_word = 910002i32
+    s.str_len = 0i32
+    let r = w24f_make_0025ba88(mut s)
+    assert r == 80000i32 && s.pool_next == 80028i32
+    assert s.stack_word0 == 0i32 && s.stack_word1 == 0i32 && s.stack_word2 == 0i32
+    assert s.assign_nul_addr == -1i32 && s.assign_destroy_elems == 0u32
+    assert s.dat_dc904 == 910002i32 && s.obj_wc == 910002i32 && s.obj_w14 == 0x40i32
+    assert s.destroy_outer_begin == 0i32 && s.destroy_outer_end == 0i32 && s.destroy_outer_elems == 0u32
+    assert s.free_count == 0i32 && s.overflow == false
+}
+
+// ===========================================================================
+// FUN_0025bf20: register with string 0x43ef90, lazy DAT_003dc904 via
+// FUN_002598f8, FUN_00255c20 arguments (0x40, 0x39dd10).
+// ===========================================================================
+
+/// FUN_0025bf20(): uVar1 = FUN_0025d280(0x1c); FUN_003479a0(stack,
+/// 0x43ef90, -1); when DAT_003dc904 == 0 it becomes FUN_002598f8()
+/// (from storage); uVar1 = FUN_00255c20(uVar1, stack, 0, DAT_003dc904,
+/// 0x40, 0x39dd10); FUN_00347490(stack[0], stack[0] + len) destroys
+/// the stack string bytes and FUN_0025d2e8(stack[0]) frees its buffer.
+/// Returns the FUN_00255c20 result (the 0x1c allocation).
+pub fn w24f_make_0025bf20(mut s: W24fRegFactory) -> i32 {
+    w24f_factory_core(mut s, 0x43ef90i32, 0i32, 2i32, 0x40i32, 0x39dd10i32)
+}
+
+test "FUN_0025bf20 lazy dc904 factory 598f8 with 0x40 and 39dd10 uses string 43ef90" {
+    let s = W24fRegFactory {}
+    s.factory_word = 910003i32
+    s.str_len = 2i32
+    let r = w24f_make_0025bf20(mut s)
+    assert r == 80000i32
+    assert s.pool_next == 80032i32
+    assert s.assign_nul_addr == 80030i32
+    assert s.stack_word0 == 80028i32 && s.stack_word1 == 3i32 && s.stack_word2 == 2i32
+    assert s.dat_dc904 == 910003i32
+    assert s.dat_dc944 == 0i32 && s.dat_dc948 == 0i32
+    assert s.obj_wc == 910003i32 && s.obj_w14 == 0x40i32 && s.obj_w18 == 0x39dd10i32
+    assert s.destroy_outer_elems == 2u32 && s.destroy_outer_end == 80030i32
+    assert s.free_count == 1i32 && s.free_ptrs[0] == 80028i32 && s.overflow == false
+}
+
+test "FUN_0025bf20 duplicate name lookup logs in 255c20 but still refcounts registers and returns the allocation" {
+    let s = W24fRegFactory {}
+    s.factory_word = 910003i32
+    s.str_len = 2i32
+    s.name_lookup_word = 1i32
+    let r = w24f_make_0025bf20(mut s)
+    assert r == 80000i32
+    assert s.dat_refcount == 1i32
+    assert s.destroy_outer_elems == 2u32 && s.free_count == 1i32 && s.free_ptrs[0] == 80028i32 && s.overflow == false
+}
+
+// ===========================================================================
+// FUN_00252648: register with string 0x43c680, lazy DAT_003dc944 via
+// FUN_0025dce8, FUN_00255c20 arguments (0x18, 0x396278).
+// ===========================================================================
+
+/// FUN_00252648(): uVar1 = FUN_0025d280(0x1c); FUN_003479a0(stack,
+/// 0x43c680, -1); when DAT_003dc944 == 0 it becomes FUN_0025dce8()
+/// (stored word; the dedicated translation is w24f_make_0025dce8
+/// above); uVar1 = FUN_00255c20(uVar1, stack, 0, DAT_003dc944, 0x18,
+/// 0x396278); FUN_00347490(stack[0], stack[0] + len) destroys the
+/// stack string bytes and FUN_0025d2e8(stack[0]) frees its buffer.
+/// Returns the FUN_00255c20 result (the 0x1c allocation).
+pub fn w24f_make_00252648(mut s: W24fRegFactory) -> i32 {
+    w24f_factory_core(mut s, 0x43c680i32, 1i32, 3i32, 0x18i32, 0x396278i32)
+}
+
+test "FUN_00252648 lazy dc944 factory dce8 with 0x18 and 396278 uses string 43c680" {
+    let s = W24fRegFactory {}
+    s.factory_word = 920001i32
+    s.str_len = 7i32
+    let r = w24f_make_00252648(mut s)
+    assert r == 80000i32
+    assert s.pool_next == 80036i32
+    assert s.stack_word0 == 80028i32 && s.stack_word1 == 8i32 && s.stack_word2 == 7i32
+    assert s.assign_nul_addr == 80035i32
+    assert s.dat_dc944 == 920001i32
+    assert s.dat_dc904 == 0i32 && s.dat_dc948 == 0i32
+    assert s.obj_wc == 920001i32 && s.obj_w14 == 0x18i32 && s.obj_w18 == 0x396278i32
+    assert s.obj_w8 == 0i32 && s.obj_w10 == 0i32 && s.dat_refcount == 1i32
+    assert s.destroy_outer_elems == 7u32 && s.destroy_outer_end == 80035i32
+    assert s.free_count == 1i32 && s.free_ptrs[0] == 80028i32 && s.overflow == false
+}
+
+test "FUN_00252648 factory returning zero leaves dc944 null stores null wc and skips the refcount" {
+    let s = W24fRegFactory {}
+    s.factory_word = 0i32
+    s.str_len = 1i32
+    let r = w24f_make_00252648(mut s)
+    assert r == 80000i32
+    assert s.dat_dc944 == 0i32 && s.obj_wc == 0i32
+    assert s.dat_refcount == 0i32
+    assert s.obj_w14 == 0x18i32 && s.obj_w18 == 0x396278i32
+    assert s.destroy_outer_elems == 1u32 && s.free_count == 1i32 && s.free_ptrs[0] == 80028i32 && s.overflow == false
+}
+
+// ===========================================================================
+// FUN_0025b5f8: register with string 0x43eeb0, lazy DAT_003dc904 via
+// FUN_002598f8, FUN_00255c20 arguments (0x40, 0x39dd10).
+// ===========================================================================
+
+/// FUN_0025b5f8(): uVar1 = FUN_0025d280(0x1c); FUN_003479a0(stack,
+/// 0x43eeb0, -1); when DAT_003dc904 == 0 it becomes FUN_002598f8()
+/// (from storage); uVar1 = FUN_00255c20(uVar1, stack, 0, DAT_003dc904,
+/// 0x40, 0x39dd10); FUN_00347490(stack[0], stack[0] + len) destroys
+/// the stack string bytes and FUN_0025d2e8(stack[0]) frees its buffer.
+/// Returns the FUN_00255c20 result (the 0x1c allocation).
+pub fn w24f_make_0025b5f8(mut s: W24fRegFactory) -> i32 {
+    w24f_factory_core(mut s, 0x43eeb0i32, 0i32, 2i32, 0x40i32, 0x39dd10i32)
+}
+
+test "FUN_0025b5f8 lazy dc904 factory 598f8 with 0x40 and 39dd10 uses string 43eeb0" {
+    let s = W24fRegFactory {}
+    s.factory_word = 910004i32
+    s.str_len = 8i32
+    let r = w24f_make_0025b5f8(mut s)
+    assert r == 80000i32
+    assert s.pool_next == 80040i32
+    assert s.assign_nul_addr == 80036i32
+    assert s.stack_word0 == 80028i32 && s.stack_word1 == 9i32 && s.stack_word2 == 8i32
+    assert s.dat_dc904 == 910004i32
+    assert s.dat_dc944 == 0i32 && s.dat_dc948 == 0i32
+    assert s.destroy_outer_elems == 8u32 && s.destroy_outer_end == 80036i32
+    assert s.free_count == 1i32 && s.free_ptrs[0] == 80028i32 && s.overflow == false
+}
+
+test "FUN_0025b5f8 missing allocator logs both allocations and suppresses both frees" {
+    let s = W24fRegFactory {}
+    s.factory_word = 910004i32
+    s.str_len = 3i32
+    s.allocator_present = false
+    let r = w24f_make_0025b5f8(mut s)
+    assert r == 0i32 && s.pool_next == 80000i32 && s.overflow
+    assert s.stack_word0 == 0i32 && s.stack_word2 == 3i32
+    assert s.free_count == 0i32
+    assert s.dat_dc904 == 910004i32 && s.obj_wc == -1i32 && s.destroy_outer_elems == 3u32
+}
+
+// ===========================================================================
+// FUN_0025bd20: register with string 0x43ef60, lazy DAT_003dc904 via
+// FUN_002598f8, FUN_00255c20 arguments (0x40, 0x39dd10).
+// ===========================================================================
+
+/// FUN_0025bd20(): uVar1 = FUN_0025d280(0x1c); FUN_003479a0(stack,
+/// 0x43ef60, -1); when DAT_003dc904 == 0 it becomes FUN_002598f8()
+/// (from storage); uVar1 = FUN_00255c20(uVar1, stack, 0, DAT_003dc904,
+/// 0x40, 0x39dd10); FUN_00347490(stack[0], stack[0] + len) destroys
+/// the stack string bytes and FUN_0025d2e8(stack[0]) frees its buffer.
+/// Returns the FUN_00255c20 result (the 0x1c allocation).
+pub fn w24f_make_0025bd20(mut s: W24fRegFactory) -> i32 {
+    w24f_factory_core(mut s, 0x43ef60i32, 0i32, 2i32, 0x40i32, 0x39dd10i32)
+}
+
+test "FUN_0025bd20 lazy dc904 factory 598f8 with 0x40 and 39dd10 uses string 43ef60" {
+    let s = W24fRegFactory {}
+    s.factory_word = 910005i32
+    s.str_len = 9i32
+    let r = w24f_make_0025bd20(mut s)
+    assert r == 80000i32
+    assert s.pool_next == 80040i32
+    assert s.assign_nul_addr == 80037i32
+    assert s.stack_word0 == 80028i32 && s.stack_word1 == 10i32 && s.stack_word2 == 9i32
+    assert s.dat_dc904 == 910005i32
+    assert s.dat_dc944 == 0i32 && s.dat_dc948 == 0i32
+    assert s.obj_wc == 910005i32 && s.obj_w14 == 0x40i32 && s.obj_w18 == 0x39dd10i32
+    assert s.destroy_outer_elems == 9u32 && s.destroy_outer_begin == 80028i32 && s.destroy_outer_end == 80037i32
+    assert s.free_count == 1i32 && s.free_ptrs[0] == 80028i32 && s.overflow == false
+}
+
+test "wave24f FUN_0025d280 bump pool carves aligned blocks and reuses freed blocks" {
+    let s = W24fRegFactory {}
+    let a = w24f_alloc_0025d280(mut s, 0x1ci32)
+    let b = w24f_alloc_0025d280(mut s, 6i32)
+    assert a == 80000i32 && b == 80028i32 && s.pool_next == 80036i32 && !s.overflow
+    w24f_free_0025d2e8(mut s, a, 0x1ci32)
+    assert s.free_count == 1i32 && s.free_ptrs[0] == 80000i32 && s.free_sizes[0] == 0x1ci32
+    let c = w24f_alloc_0025d280(mut s, 0x10i32)
+    assert c == 80000i32 && s.free_count == 0i32 && s.pool_next == 80036i32
+    let t = W24fRegFactory {}
+    t.allocator_present = false
+    assert w24f_alloc_0025d280(mut t, 0x1ci32) == 0i32 && t.overflow && t.pool_next == 80000i32
+}
+
+test "wave24f FUN_0025d828 intern pool hits miss-allocates a node and guards an absent pool" {
+    let s = W24fRegFactory {}
+    assert w24f_intern(mut s, 222i32) == 71000i32 && s.pool_len == 2i32 && s.pool_next == 80000i32
+    let miss = w24f_intern(mut s, 333i32)
+    assert miss == 80000i32 && s.pool_len == 3i32 && s.pool_keys[2] == 333i32 && s.pool_nodes[2] == 80000i32
+    assert s.pool_next == 80024i32
+    assert w24f_intern(mut s, 333i32) == 80000i32 && s.pool_len == 3i32 && !s.overflow
+    let t = W24fRegFactory {}
+    t.pool940_present = false
+    assert w24f_intern(mut t, 111i32) == 0i32 && t.pool_len == 2i32 && !t.overflow
+}

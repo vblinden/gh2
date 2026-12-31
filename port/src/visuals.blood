@@ -1,0 +1,536 @@
+namespace gh.visuals
+
+// Runtime blitters for the trailing ui.bin visual sections
+// (tools/build_visual_assets.py; exact layout in visual_meta.blood).
+//
+// `g.visual_art` holds, in order: 76 photos (128x128), 20 fretboard
+// surfaces (128x256) and 2 pictures (64x64). Every image record is a
+// 768-byte RGB palette (256 entries) followed by 8-bit palette indices
+// in row-major, top-to-bottom order; pixels start at offset 768 within
+// a record and palettes have no alpha (all texels are opaque).
+//
+// Sampling semantics (all *_color helpers, nearest neighbour):
+//   * an out-of-range image index (or a buffer too short for the record)
+//     returns opaque black (0xff000000);
+//   * texel coordinates u/v are clamped to the image bounds.
+// Blitters scale nearest-neighbour into the framebuffer with
+// `gh.draw.blend_px` (alpha 0 is a no-op, >255 clamps to 255) and clip
+// to the 960x540 framebuffer. They read the art buffer directly and do
+// not gate on `g.visual_loaded`, matching gh.draw.draw_status/draw_poster:
+// with no visual section loaded the art is zero, so sampling yields black.
+//
+// Each Game entry point is a thin wrapper over a slice-based `_in` core
+// (`photo_color_in(art, ...)`, `draw_photo_in(art, mut fb, ...)`, ...).
+// Besides keeping the record math in one place, the cores let the tests
+// below exercise the exact blitter/palette/track code with heap-allocated
+// synthetic art/framebuffer slices: a whole `gh.Game` value (6.6 MB with
+// visual_art) cannot be materialised on a blood-test thread's stack.
+
+/// Picture index for visual_meta.PICTURE_IDS[0] ("picture").
+pub const PICTURE_INDEX: u32 = 0u32
+/// Picture index for visual_meta.PICTURE_IDS[1] ("picture_venue").
+pub const PICTURE_VENUE_INDEX: u32 = 1u32
+
+fn indexed_color_in(art: [u8], base: u64, stride: u64, pixel_offset: u64, w: u64, h: u64, count: u64, idx: u32, u: u32, v: u32) -> u32 {
+    if idx.to_u64() >= count { return 0xff000000u32 }
+    let cu = if u.to_u64() >= w { (w - 1u64).to_u32() } else { u }
+    let cv = if v.to_u64() >= h { (h - 1u64).to_u32() } else { v }
+    let rec = base + idx.to_u64() * stride
+    if rec + pixel_offset + w * h > art.len() { return 0xff000000u32 }
+    let pix = art[rec + pixel_offset + cv.to_u64() * w + cu.to_u64()].to_u64()
+    let pal = rec + pix * 3u64
+    gh.draw.rgb(art[pal].to_u32(), art[pal + 1u64].to_u32(), art[pal + 2u64].to_u32())
+}
+
+/// Opaque ARGB texel of photo `idx` (visual_meta.PHOTO_IDS) at (u, v),
+/// sampling a raw visual_art buffer (see photo_color for the Game form).
+pub fn photo_color_in(art: [u8], idx: u32, u: u32, v: u32) -> u32 {
+    indexed_color_in(art, visual_meta.PHOTO_BASE, visual_meta.PHOTO_STRIDE, visual_meta.PHOTO_PIXEL_OFFSET, visual_meta.PHOTO_W, visual_meta.PHOTO_H, visual_meta.PHOTO_COUNT, idx, u, v)
+}
+
+/// Opaque ARGB texel of photo `idx` in `g.visual_art` at (u, v).
+pub fn photo_color(g: gh.Game, idx: u32, u: u32, v: u32) -> u32 {
+    photo_color_in(g.visual_art, idx, u, v)
+}
+
+/// Opaque ARGB texel of fretboard surface `idx`
+/// (visual_meta.SURFACE_IDS) in a raw visual_art buffer.
+pub fn surface_color_in(art: [u8], idx: u32, u: u32, v: u32) -> u32 {
+    indexed_color_in(art, visual_meta.SURFACE_BASE, visual_meta.SURFACE_STRIDE, visual_meta.SURFACE_PIXEL_OFFSET, visual_meta.SURFACE_W, visual_meta.SURFACE_H, visual_meta.SURFACE_COUNT, idx, u, v)
+}
+
+/// Opaque ARGB texel of fretboard surface `idx` in `g.visual_art`.
+pub fn surface_color(g: gh.Game, idx: u32, u: u32, v: u32) -> u32 {
+    surface_color_in(g.visual_art, idx, u, v)
+}
+
+/// Opaque ARGB texel of picture `idx` (visual_meta.PICTURE_IDS; see
+/// PICTURE_INDEX / PICTURE_VENUE_INDEX) in a raw visual_art buffer.
+pub fn picture_color_in(art: [u8], idx: u32, u: u32, v: u32) -> u32 {
+    indexed_color_in(art, visual_meta.PICTURE_BASE, visual_meta.PICTURE_STRIDE, visual_meta.PICTURE_PIXEL_OFFSET, visual_meta.PICTURE_W, visual_meta.PICTURE_H, visual_meta.PICTURE_COUNT, idx, u, v)
+}
+
+/// Opaque ARGB texel of picture `idx` in `g.visual_art`.
+pub fn picture_color(g: gh.Game, idx: u32, u: u32, v: u32) -> u32 {
+    picture_color_in(g.visual_art, idx, u, v)
+}
+
+pub fn photo_index(id: str) -> i32 {
+    for i in 0..visual_meta.PHOTO_COUNT {
+        if visual_meta.PHOTO_IDS[i] == id { return i.to_i32() }
+    }
+    -1i32
+}
+
+pub fn surface_index(id: str) -> i32 {
+    for i in 0..visual_meta.SURFACE_COUNT {
+        if visual_meta.SURFACE_IDS[i] == id { return i.to_i32() }
+    }
+    -1i32
+}
+
+pub fn picture_index(id: str) -> i32 {
+    for i in 0..visual_meta.PICTURE_COUNT {
+        if visual_meta.PICTURE_IDS[i] == id { return i.to_i32() }
+    }
+    -1i32
+}
+
+pub fn photo_index_or(id: str, fallback: u32) -> u32 {
+    let idx = photo_index(id)
+    if idx < 0i32 { fallback } else { idx.to_u32() }
+}
+
+pub fn surface_index_or(id: str, fallback: u32) -> u32 {
+    let idx = surface_index(id)
+    if idx < 0i32 { fallback } else { idx.to_u32() }
+}
+
+pub fn picture_index_or(id: str, fallback: u32) -> u32 {
+    let idx = picture_index(id)
+    if idx < 0i32 { fallback } else { idx.to_u32() }
+}
+
+pub fn photo_id(idx: u32) -> str {
+    if idx.to_u64() >= visual_meta.PHOTO_COUNT { return "" }
+    visual_meta.PHOTO_IDS[idx.to_u64()]
+}
+
+pub fn surface_id(idx: u32) -> str {
+    if idx.to_u64() >= visual_meta.SURFACE_COUNT { return "" }
+    visual_meta.SURFACE_IDS[idx.to_u64()]
+}
+
+pub fn picture_id(idx: u32) -> str {
+    if idx.to_u64() >= visual_meta.PICTURE_COUNT { return "" }
+    visual_meta.PICTURE_IDS[idx.to_u64()]
+}
+
+fn draw_indexed_in(art: [u8], mut fb: [u32], base: u64, stride: u64, pixel_offset: u64, w: i32, h: i32, count: u64, idx: u32, x: i32, y: i32, dw: i32, dh: i32, alpha: u32) {
+    if idx.to_u64() >= count || dw <= 0 || dh <= 0 || alpha == 0u32 { return }
+    if fb.len() < 518400u64 { return }
+    let rec = base + idx.to_u64() * stride
+    if rec + pixel_offset + (w * h).to_u64() > art.len() { return }
+    let a = if alpha > 255u32 { 255u32 } else { alpha }
+    let pixbase = rec + pixel_offset
+    for dy in 0..dh {
+        let sy = (dy * h) / dh
+        let py = y + dy
+        if py < 0 || py >= 540 { continue }
+        let row = (py * 960).to_u64()
+        for dx in 0..dw {
+            let sx = (dx * w) / dw
+            let px = x + dx
+            if px < 0 || px >= 960 { continue }
+            let pix = art[pixbase + (sy * w + sx).to_u64()].to_u64()
+            let pal = rec + pix * 3u64
+            let src = gh.draw.rgb(art[pal].to_u32(), art[pal + 1u64].to_u32(), art[pal + 2u64].to_u32())
+            let pi = row + px.to_u64()
+            fb[pi] = gh.draw.blend_px(fb[pi], src, a)
+        }
+    }
+}
+
+/// Scaled photo blit into a raw framebuffer slice: `idx` into
+/// visual_meta.PHOTO_IDS, destination rect (x, y, w, h), `alpha` 0..255.
+pub fn draw_photo_in(art: [u8], mut fb: [u32], idx: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    draw_indexed_in(art, mut fb, visual_meta.PHOTO_BASE, visual_meta.PHOTO_STRIDE, visual_meta.PHOTO_PIXEL_OFFSET, visual_meta.PHOTO_W.to_i32(), visual_meta.PHOTO_H.to_i32(), visual_meta.PHOTO_COUNT, idx, x, y, w, h, alpha)
+}
+
+/// Scaled photo blit into `g.fb`: `idx` into visual_meta.PHOTO_IDS,
+/// destination rect (x, y, w, h), blended with `alpha` (0..255).
+pub fn draw_photo(mut g: gh.Game, idx: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    draw_photo_in(g.visual_art, mut g.fb, idx, x, y, w, h, alpha)
+}
+
+/// Scaled picture blit into a raw framebuffer slice: `idx` is
+/// PICTURE_INDEX (0, "picture") or PICTURE_VENUE_INDEX (1, "picture_venue").
+pub fn draw_picture_in(art: [u8], mut fb: [u32], idx: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    draw_indexed_in(art, mut fb, visual_meta.PICTURE_BASE, visual_meta.PICTURE_STRIDE, visual_meta.PICTURE_PIXEL_OFFSET, visual_meta.PICTURE_W.to_i32(), visual_meta.PICTURE_H.to_i32(), visual_meta.PICTURE_COUNT, idx, x, y, w, h, alpha)
+}
+
+/// Scaled picture blit into `g.fb`.
+pub fn draw_picture(mut g: gh.Game, idx: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    draw_picture_in(g.visual_art, mut g.fb, idx, x, y, w, h, alpha)
+}
+
+/// Scaled fretboard-surface blit into a rectangle of a raw framebuffer
+/// slice (e.g. a flat menu/results backdrop): `idx` into
+/// visual_meta.SURFACE_IDS.
+pub fn draw_surface_rect_in(art: [u8], mut fb: [u32], idx: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    draw_indexed_in(art, mut fb, visual_meta.SURFACE_BASE, visual_meta.SURFACE_STRIDE, visual_meta.SURFACE_PIXEL_OFFSET, visual_meta.SURFACE_W.to_i32(), visual_meta.SURFACE_H.to_i32(), visual_meta.SURFACE_COUNT, idx, x, y, w, h, alpha)
+}
+
+/// Scaled fretboard-surface blit into a rectangle of `g.fb`.
+pub fn draw_surface_rect(mut g: gh.Game, idx: u32, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    draw_surface_rect_in(g.visual_art, mut g.fb, idx, x, y, w, h, alpha)
+}
+
+/// Surface texel column for screen x on a scanline spanning xl..xr
+/// (unclipped edges, so clipped scanlines keep their texture alignment).
+/// Returns 0 when xr <= xl; the result is clamped to 0..127.
+pub fn surface_track_u(x: i32, xl: i32, xr: i32) -> u32 {
+    if xr <= xl { return 0u32 }
+    let u = ((x - xl) * visual_meta.SURFACE_W.to_i32()) / (xr - xl)
+    if u < 0i32 { 0u32 } else if u > 127i32 { 127u32 } else { u.to_u32() }
+}
+
+/// Surface texel row for trapezoid fraction `t` (0 at y0, 1 at y1,
+/// clamped to 0..1): `v_scale` tiles are traversed over the trapezoid
+/// (1.0 = the full 256-texel texture once, top to bottom; negative
+/// values clamp to 0, i.e. a constant row), offset by `tile_phase`
+/// tiles. The result wraps into 0..255 for any phase/scale sign.
+pub fn surface_track_v(t: f32, v_scale: f32, tile_phase: f32) -> u32 {
+    let tt = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let vs = if v_scale < 0.0 { 0.0 } else { v_scale }
+    let scaled = (tile_phase + tt * vs) * 256.0
+    let ftex = scaled.to_i32()
+    let tex = if ftex.to_f32() > scaled { ftex - 1i32 } else { ftex }
+    let m = tex % 256i32
+    if m < 0i32 { (m + 256i32).to_u32() } else { m.to_u32() }
+}
+
+/// Perspective fretboard-highway fill into a raw framebuffer slice:
+/// scanlines y0..y1 (clipped to the framebuffer) interpolate the
+/// left/right edges xl0..xr0 (at y0) to xl1..xr1 (at y1), exactly like
+/// gh.draw.fill_trap. Horizontally the 128-texel surface spans each
+/// scanline (surface_track_u, computed against the unclipped edges);
+/// vertically the texture tiles/wraps with
+/// surface_track_v(t, v_scale, tile_phase), so advancing tile_phase
+/// scrolls the surface along the track and v_scale stretches or
+/// compresses the tiling top-to-bottom.
+pub fn draw_surface_track_in(art: [u8], mut fb: [u32], idx: u32, y0: i32, y1: i32, xl0: i32, xr0: i32, xl1: i32, xr1: i32, v_scale: f32, tile_phase: f32, alpha: u32) {
+    if idx.to_u64() >= visual_meta.SURFACE_COUNT || y1 <= y0 || alpha == 0u32 { return }
+    if fb.len() < 518400u64 { return }
+    let rec = visual_meta.SURFACE_BASE + idx.to_u64() * visual_meta.SURFACE_STRIDE
+    if rec + visual_meta.SURFACE_PIXEL_OFFSET + visual_meta.SURFACE_W * visual_meta.SURFACE_H > art.len() { return }
+    let a = if alpha > 255u32 { 255u32 } else { alpha }
+    let pixbase = rec + visual_meta.SURFACE_PIXEL_OFFSET
+    let cy0 = if y0 < 0 { 0 } else { y0 }
+    let cy1 = if y1 > 540 { 540 } else { y1 }
+    if cy0 >= cy1 { return }
+    let span = (y1 - y0).to_f32()
+    for yy in cy0..cy1 {
+        let t = (yy - y0).to_f32() / span
+        let vtex = surface_track_v(t, v_scale, tile_phase)
+        let xl = (xl0.to_f32() + (xl1 - xl0).to_f32() * t).to_i32()
+        let xr = (xr0.to_f32() + (xr1 - xr0).to_f32() * t).to_i32()
+        let x0 = if xl < 0 { 0 } else { xl }
+        let x1 = if xr > 960 { 960 } else { xr }
+        if x0 >= x1 { continue }
+        let row = (yy * 960).to_u64()
+        for xx in x0..x1 {
+            let utex = surface_track_u(xx, xl, xr)
+            let pix = art[pixbase + vtex.to_u64() * visual_meta.SURFACE_W + utex.to_u64()].to_u64()
+            let pal = rec + pix * 3u64
+            let src = gh.draw.rgb(art[pal].to_u32(), art[pal + 1u64].to_u32(), art[pal + 2u64].to_u32())
+            let pi = row + xx.to_u64()
+            fb[pi] = gh.draw.blend_px(fb[pi], src, a)
+        }
+    }
+}
+
+/// Perspective fretboard-highway fill into `g.fb` (see
+/// draw_surface_track_in for the geometry/tiling semantics).
+pub fn draw_surface_track(mut g: gh.Game, idx: u32, y0: i32, y1: i32, xl0: i32, xr0: i32, xl1: i32, xr1: i32, v_scale: f32, tile_phase: f32, alpha: u32) {
+    draw_surface_track_in(g.visual_art, mut g.fb, idx, y0, y1, xl0, xr0, xl1, xr1, v_scale, tile_phase, alpha)
+}
+
+fn put_palette(mut art: [u8], rec: u64, pal_idx: u64, r: u8, gg: u8, b: u8) {
+    let p = rec + pal_idx * 3u64
+    art[p] = r
+    art[p + 1u64] = gg
+    art[p + 2u64] = b
+}
+
+fn fb_at(fb: [u32], x: i32, y: i32) -> u32 {
+    fb[(y * 960 + x).to_u64()]
+}
+
+fn fill_fb(mut fb: [u32], c: u32) {
+    for i in 0..518400u64 {
+        fb[i] = c
+    }
+}
+
+test "visual_meta counts offsets and ids match build_visual_assets.py" {
+    assert visual_meta.VISUAL_BYTES == 1984000u64
+    // gh_size() grew by exactly VISUAL_BYTES (4645072 -> 6629072) when
+    // visual_art + visual_loaded were appended at the end of Game, then
+    // milo_art/milo_art_loaded (6629072 -> 13748176; see milo_art.blood),
+    // then ui-content panel fields (+16) and ui-flow menu/progress fields
+    // (+400; 13748176 -> 13748592), then font_art/font_art_loaded
+
+    // (13748592 -> 14993776; see font_art.blood), then the curated
+
+
+    // world/venue milo_art textures (+1623040 -> 16616816), then the
+    // mesh_art section (+250374 -> 16867192; see mesh_art.blood), plus the
+
+
+    // audio-engine trailing fields (+144 -> 16867336).
+    assert std.mem.size_of<gh.Game>() == 60849816u64
+    assert std.mem.size_of<gh.Game>() < 67108864u64
+
+    assert visual_meta.VISUAL_BYTES == visual_meta.PHOTO_BYTES + visual_meta.SURFACE_BYTES + visual_meta.PICTURE_BYTES
+    assert visual_meta.PHOTO_COUNT * visual_meta.PHOTO_STRIDE == visual_meta.PHOTO_BYTES
+    assert visual_meta.SURFACE_COUNT * visual_meta.SURFACE_STRIDE == visual_meta.SURFACE_BYTES
+    assert visual_meta.PICTURE_COUNT * visual_meta.PICTURE_STRIDE == visual_meta.PICTURE_BYTES
+    assert visual_meta.PHOTO_STRIDE == visual_meta.PALETTE_BYTES + visual_meta.PHOTO_W * visual_meta.PHOTO_H
+    assert visual_meta.SURFACE_STRIDE == visual_meta.PALETTE_BYTES + visual_meta.SURFACE_W * visual_meta.SURFACE_H
+    assert visual_meta.PICTURE_STRIDE == visual_meta.PALETTE_BYTES + visual_meta.PICTURE_W * visual_meta.PICTURE_H
+    assert visual_meta.PALETTE_BYTES == 768u64
+    assert visual_meta.PHOTO_PIXEL_OFFSET == 768u64
+    assert visual_meta.SURFACE_PIXEL_OFFSET == 768u64
+    assert visual_meta.PICTURE_PIXEL_OFFSET == 768u64
+    assert visual_meta.PHOTO_BASE == 0u64
+    assert visual_meta.SURFACE_BASE == visual_meta.PHOTO_BYTES
+    assert visual_meta.PICTURE_BASE == visual_meta.PHOTO_BYTES + visual_meta.SURFACE_BYTES
+    assert visual_meta.PICTURE_BASE + visual_meta.PICTURE_BYTES == visual_meta.VISUAL_BYTES
+    assert visual_meta.PHOTO_COUNT == 76u64
+    assert visual_meta.SURFACE_COUNT == 20u64
+    assert visual_meta.PICTURE_COUNT == 2u64
+    assert visual_meta.PHOTO_IDS[0u64] == "alterna10"
+    assert visual_meta.PHOTO_IDS[8u64] == "classic0"
+    assert visual_meta.PHOTO_IDS[60u64] == "rock10"
+    assert visual_meta.SURFACE_IDS[2u64] == "classic"
+    assert visual_meta.SURFACE_IDS[15u64] == "rock1"
+    assert visual_meta.SURFACE_IDS[19u64] == "rosewood"
+    assert visual_meta.PICTURE_IDS[0u64] == "picture"
+    assert visual_meta.PICTURE_IDS[1u64] == "picture_venue"
+    assert PICTURE_INDEX == 0u32
+    assert PICTURE_VENUE_INDEX == 1u32
+    assert visual_meta.PICTURE_IDS[PICTURE_INDEX.to_u64()] == "picture"
+    assert visual_meta.PICTURE_IDS[PICTURE_VENUE_INDEX.to_u64()] == "picture_venue"
+}
+
+test "visual index lookups by id" {
+    assert photo_index("rock10") == 60i32
+    assert photo_index("classic0") == 8i32
+    assert photo_index("no_such_photo") == -1i32
+    assert surface_index("rock1") == 15i32
+    assert surface_index("rosewood") == 19i32
+    assert surface_index("no_such_surface") == -1i32
+    assert picture_index("picture") == 0i32
+    assert picture_index("picture_venue") == 1i32
+    assert photo_index_or("rock10", 7u32) == 60u32
+    assert photo_index_or("no_such_photo", 7u32) == 7u32
+    assert surface_index_or("no_such_surface", 3u32) == 3u32
+    assert picture_index_or("picture_venue", 9u32) == 1u32
+    assert photo_id(60u32) == "rock10"
+    assert photo_id(76u32) == ""
+    assert surface_id(15u32) == "rock1"
+    assert surface_id(20u32) == ""
+    assert picture_id(PICTURE_VENUE_INDEX) == "picture_venue"
+    assert picture_id(2u32) == ""
+}
+
+test "surface track u v mapping wraps and clamps" {
+    assert surface_track_u(0i32, 0i32, 128i32) == 0u32
+    assert surface_track_u(64i32, 0i32, 128i32) == 64u32
+    assert surface_track_u(127i32, 0i32, 128i32) == 127u32
+    assert surface_track_u(0i32, -10i32, 10i32) == 64u32
+    assert surface_track_u(9i32, 10i32, 20i32) == 0u32
+    assert surface_track_u(5i32, 10i32, 10i32) == 0u32
+    assert surface_track_v(0.0, 1.0, 0.0) == 0u32
+    assert surface_track_v(0.5, 1.0, 0.0) == 128u32
+    assert surface_track_v(1.0, 1.0, 0.0) == 0u32
+    assert surface_track_v(0.25, 2.0, 0.0) == 128u32
+    assert surface_track_v(0.0, 1.0, 0.5) == 128u32
+    assert surface_track_v(0.0, 1.0, 1.25) == 64u32
+    assert surface_track_v(0.0, 1.0, -0.25) == 192u32
+    assert surface_track_v(0.5, -1.0, 0.25) == 64u32
+    assert surface_track_v(2.0, 1.0, 0.0) == 0u32
+    assert surface_track_v(-1.0, 1.0, 0.5) == 128u32
+}
+
+test "visual sampling and rect blitters with synthetic art" {
+    // Heap slices at the real visual_meta offsets: the same buffers the
+    // Game wrappers pass (g.visual_art / g.fb), without materialising a
+    // whole gh.Game value on the test thread's stack.
+    let art = Vec.filled<u8>(visual_meta.VISUAL_BYTES, 0u8)
+    let fb = Vec.filled<u32>(518400u64, 0u32)
+    let black = gh.draw.rgb(0u32, 0u32, 0u32)
+    let sentinel = gh.draw.rgb(255u32, 0u32, 255u32)
+    // Photo 0: palette 1/2/3, all pixels 1 except a few markers.
+    let c1 = gh.draw.rgb(10u32, 20u32, 30u32)
+    let c2 = gh.draw.rgb(200u32, 100u32, 50u32)
+    let c3 = gh.draw.rgb(1u32, 2u32, 3u32)
+    put_palette(mut art, 0u64, 1u64, 10u8, 20u8, 30u8)
+    put_palette(mut art, 0u64, 2u64, 200u8, 100u8, 50u8)
+    put_palette(mut art, 0u64, 3u64, 1u8, 2u8, 3u8)
+    for i in 0..16384u64 {
+        art[768u64 + i] = 1u8
+    }
+    art[768u64 + 127u64 * 128u64 + 127u64] = 2u8
+    art[768u64 + 10u64 * 128u64 + 10u64] = 3u8
+    art[768u64 + 2u64] = 2u8
+    // Surface 0: palette 1/2/3, all pixels 1, row 128 all 2, (64,128) is 3.
+    let sbase = visual_meta.SURFACE_BASE
+    let s1 = gh.draw.rgb(11u32, 22u32, 33u32)
+    let s2 = gh.draw.rgb(99u32, 88u32, 77u32)
+    let s3 = gh.draw.rgb(5u32, 6u32, 7u32)
+    put_palette(mut art, sbase, 1u64, 11u8, 22u8, 33u8)
+    put_palette(mut art, sbase, 2u64, 99u8, 88u8, 77u8)
+    put_palette(mut art, sbase, 3u64, 5u8, 6u8, 7u8)
+    for i in 0..32768u64 {
+        art[sbase + 768u64 + i] = 1u8
+    }
+    for x in 0..128u64 {
+        art[sbase + 768u64 + 128u64 * 128u64 + x] = 2u8
+    }
+    art[sbase + 768u64 + 128u64 * 128u64 + 64u64] = 3u8
+    // Picture 0: palette 1/2, all pixels 1 except (63,63) and (2,0) are 2.
+    let pbase = visual_meta.PICTURE_BASE
+    let p_red = gh.draw.rgb(255u32, 0u32, 0u32)
+    let p_green = gh.draw.rgb(0u32, 255u32, 0u32)
+    put_palette(mut art, pbase, 1u64, 255u8, 0u8, 0u8)
+    put_palette(mut art, pbase, 2u64, 0u8, 255u8, 0u8)
+    for i in 0..4096u64 {
+        art[pbase + 768u64 + i] = 1u8
+    }
+    art[pbase + 768u64 + 63u64 * 64u64 + 63u64] = 2u8
+    art[pbase + 768u64 + 2u64] = 2u8
+    // Picture 1 (venue): palette 1 is blue, all pixels 1.
+    let p_blue = gh.draw.rgb(0u32, 0u32, 255u32)
+    let p1base = pbase + visual_meta.PICTURE_STRIDE
+    put_palette(mut art, p1base, 1u64, 0u8, 0u8, 255u8)
+    for i in 0..4096u64 {
+        art[p1base + 768u64 + i] = 1u8
+    }
+    // Sampling: exact texels, clamped texel coords, guarded indices.
+    assert photo_color_in(art, 0u32, 0u32, 0u32) == c1
+    assert photo_color_in(art, 0u32, 127u32, 127u32) == c2
+    assert photo_color_in(art, 0u32, 10u32, 10u32) == c3
+    assert photo_color_in(art, 0u32, 999u32, 999u32) == c2
+    assert photo_color_in(art, 76u32, 0u32, 0u32) == 0xff000000u32
+    assert surface_color_in(art, 0u32, 0u32, 0u32) == s1
+    assert surface_color_in(art, 0u32, 0u32, 128u32) == s2
+    assert surface_color_in(art, 0u32, 64u32, 128u32) == s3
+    assert surface_color_in(art, 0u32, 999u32, 999u32) == s1
+    assert surface_color_in(art, 20u32, 0u32, 0u32) == 0xff000000u32
+    assert picture_color_in(art, PICTURE_INDEX, 0u32, 0u32) == p_red
+    assert picture_color_in(art, PICTURE_INDEX, 63u32, 63u32) == p_green
+    assert picture_color_in(art, PICTURE_VENUE_INDEX, 10u32, 10u32) == p_blue
+    assert picture_color_in(art, 2u32, 0u32, 0u32) == 0xff000000u32
+    // Photo blit, 1:1 and scaled, alpha, clipping, guards.
+    fill_fb(mut fb, black)
+    draw_photo_in(art, mut fb, 0u32, 10, 20, 128, 128, 255u32)
+    assert fb_at(fb, 10, 20) == c1
+    assert fb_at(fb, 20, 30) == c3
+    assert fb_at(fb, 137, 147) == c2
+    fill_fb(mut fb, black)
+    draw_photo_in(art, mut fb, 0u32, 0, 0, 64, 64, 255u32)
+    assert fb_at(fb, 0, 0) == c1
+    assert fb_at(fb, 1, 0) == c2
+    fill_fb(mut fb, black)
+    draw_photo_in(art, mut fb, 0u32, 0, 0, 128, 128, 128u32)
+    assert fb_at(fb, 0, 0) == gh.draw.blend_px(black, c1, 128u32)
+    assert fb_at(fb, 0, 0) != c1
+    fill_fb(mut fb, sentinel)
+    draw_photo_in(art, mut fb, 0u32, -10, -10, 128, 128, 255u32)
+    assert fb_at(fb, 0, 0) == c3
+    assert fb_at(fb, 117, 117) == c2
+    fill_fb(mut fb, sentinel)
+    draw_photo_in(art, mut fb, 76u32, 0, 0, 128, 128, 255u32)
+    draw_photo_in(art, mut fb, 0u32, 0, 0, 128, 128, 0u32)
+    draw_photo_in(art, mut fb, 0u32, 0, 0, 0, 128, 255u32)
+    assert fb_at(fb, 0, 0) == sentinel
+    // Picture blits (venue tile and scaled plain tile).
+    fill_fb(mut fb, black)
+    draw_picture_in(art, mut fb, PICTURE_VENUE_INDEX, 5, 5, 64, 64, 255u32)
+    assert fb_at(fb, 5, 5) == p_blue
+    assert fb_at(fb, 68, 68) == p_blue
+    fill_fb(mut fb, black)
+    draw_picture_in(art, mut fb, PICTURE_INDEX, 100, 100, 32, 32, 255u32)
+    assert fb_at(fb, 100, 100) == p_red
+    assert fb_at(fb, 101, 100) == p_green
+    // Surface rectangle blit, 1:1 and scaled.
+    fill_fb(mut fb, black)
+    draw_surface_rect_in(art, mut fb, 0u32, 0, 0, 128, 256, 255u32)
+    assert fb_at(fb, 0, 0) == s1
+    assert fb_at(fb, 0, 128) == s2
+    assert fb_at(fb, 64, 128) == s3
+    fill_fb(mut fb, black)
+    draw_surface_rect_in(art, mut fb, 0u32, 0, 0, 64, 128, 255u32)
+    assert fb_at(fb, 32, 64) == s3
+}
+
+test "visual surface track trapezoid tiling and clipping" {
+    let art = Vec.filled<u8>(visual_meta.VISUAL_BYTES, 0u8)
+    let fb = Vec.filled<u32>(518400u64, 0u32)
+    let sentinel = gh.draw.rgb(255u32, 0u32, 255u32)
+    let black = gh.draw.rgb(0u32, 0u32, 0u32)
+    let sbase = visual_meta.SURFACE_BASE
+    let s1 = gh.draw.rgb(11u32, 22u32, 33u32)
+    let s2 = gh.draw.rgb(99u32, 88u32, 77u32)
+    let s3 = gh.draw.rgb(5u32, 6u32, 7u32)
+    put_palette(mut art, sbase, 1u64, 11u8, 22u8, 33u8)
+    put_palette(mut art, sbase, 2u64, 99u8, 88u8, 77u8)
+    put_palette(mut art, sbase, 3u64, 5u8, 6u8, 7u8)
+    for i in 0..32768u64 {
+        art[sbase + 768u64 + i] = 1u8
+    }
+    for x in 0..128u64 {
+        art[sbase + 768u64 + 128u64 * 128u64 + x] = 2u8
+    }
+    art[sbase + 768u64 + 128u64 * 128u64 + 64u64] = 3u8
+    // Rectangular track: x spans the surface, y spans one tile (v 0..255).
+    fill_fb(mut fb, sentinel)
+    draw_surface_track_in(art, mut fb, 0u32, 100, 228, 0, 128, 0, 128, 1.0, 0.0, 255u32)
+    assert fb_at(fb, 64, 100) == s1
+    assert fb_at(fb, 63, 164) == s2
+    assert fb_at(fb, 64, 164) == s3
+    assert fb_at(fb, 64, 227) == s1
+    assert fb_at(fb, 200, 164) == sentinel
+    assert fb_at(fb, 64, 99) == sentinel
+    // Phase 0.5 tiles shifts the top scanline to texture row 128.
+    fill_fb(mut fb, sentinel)
+    draw_surface_track_in(art, mut fb, 0u32, 100, 228, 0, 128, 0, 128, 1.0, 0.5, 255u32)
+    assert fb_at(fb, 64, 100) == s3
+    // Scale 2.0 traverses two tiles: the middle scanline wraps back to row 0.
+    fill_fb(mut fb, sentinel)
+    draw_surface_track_in(art, mut fb, 0u32, 100, 228, 0, 128, 0, 128, 2.0, 0.0, 255u32)
+    assert fb_at(fb, 64, 164) == s1
+    // Trapezoid narrowing toward the top: outside pixels stay untouched.
+    fill_fb(mut fb, sentinel)
+    draw_surface_track_in(art, mut fb, 0u32, 0, 128, 0, 64, 64, 128, 1.0, 0.0, 255u32)
+    assert fb_at(fb, 100, 0) == sentinel
+    assert fb_at(fb, 100, 127) == s1
+    // Clipped top/left edges keep texture alignment (unclipped mapping):
+    // at y=0, t=0.5 -> row 128; x=0 maps to u=64, x=63 to u=127.
+    fill_fb(mut fb, sentinel)
+    draw_surface_track_in(art, mut fb, 0u32, -128, 128, -64, 64, -64, 64, 1.0, 0.0, 255u32)
+    assert fb_at(fb, 0, 0) == s3
+    assert fb_at(fb, 63, 0) == s2
+    assert fb_at(fb, 64, 0) == sentinel
+    // Alpha blending and guards.
+    fill_fb(mut fb, black)
+    draw_surface_track_in(art, mut fb, 0u32, 100, 228, 0, 128, 0, 128, 1.0, 0.0, 128u32)
+    assert fb_at(fb, 0, 100) == gh.draw.blend_px(black, s1, 128u32)
+    fill_fb(mut fb, sentinel)
+    draw_surface_track_in(art, mut fb, 20u32, 100, 228, 0, 128, 0, 128, 1.0, 0.0, 255u32)
+    draw_surface_track_in(art, mut fb, 0u32, 228, 100, 0, 128, 0, 128, 1.0, 0.0, 255u32)
+    draw_surface_track_in(art, mut fb, 0u32, 100, 228, 0, 128, 0, 128, 1.0, 0.0, 0u32)
+    assert fb_at(fb, 64, 164) == sentinel
+}

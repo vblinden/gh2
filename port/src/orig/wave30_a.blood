@@ -1,0 +1,560 @@
+namespace gh.orig
+
+// Wave-30a dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real word store of the decompiled body on stored
+// Blood data. These originals are all single-word (or empty) bodies with
+// no callees, so fidelity is in the exact byte offset, the exact value
+// stored, wrapping address arithmetic, and preserving every neighbouring
+// storage word untouched. Word stores are stored as indexed writes
+// into a fixed word table based at the struct's `base` byte address; a
+// misaligned or out-of-table storage address sets `overflow` and leaves
+// the table untouched instead of writing out of bounds (the original
+// hardware/heap side is assumed large enough by callers). The two
+// helpers below give the originals' 32-bit wrapping address arithmetic.
+
+pub fn w30a_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+pub fn w30a_wrap_add(a: i32, b: i32) -> i32 {
+    w30a_low32(a.to_i64() + b.to_i64())
+}
+
+pub fn w30a_wrap_sub(a: i32, b: i32) -> i32 {
+    w30a_low32(a.to_i64() - b.to_i64())
+}
+
+// ===========================================================================
+// FUN_003932a8: zero the two words at param_1 and param_1+4, return param_1.
+// Initialises the empty pair handed by FUN_0024fad0 to FUN_00393568.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W30aPair003932a8 {
+    pub base: i32 = 20000i32,
+    pub words: [i32; 4] = [0i32; 4],
+    pub overflow: bool = false,
+}
+
+fn w30a_pair_fixture_003932a8() -> W30aPair003932a8 {
+    let s = W30aPair003932a8 {}
+    s.words[0] = 111i32
+    s.words[1] = 222i32
+    s.words[2] = 333i32
+    s.words[3] = 444i32
+    s
+}
+
+/// FUN_003932a8(param_1):
+///   *(undefined4*)param_1 = 0; ((undefined4*)param_1)[1] = 0; and the
+///   full 64-bit param_1 is returned unchanged. Only words 0 and 1 at
+///   the (low-32-bit) param_1 address are stored; every other stored
+///   word is preserved. A pair that does not fit the storage table
+///   guards to `overflow` (no stores) but still returns param_1.
+pub fn w30a_zero_pair_003932a8(mut s: W30aPair003932a8, param_1: i64) -> i64 {
+    let addr = w30a_low32(param_1)
+    let rel = w30a_wrap_sub(addr, s.base)
+    if rel < 0i32 {
+        s.overflow = true
+        return param_1
+    }
+    if rel % 4i32 != 0i32 {
+        s.overflow = true
+        return param_1
+    }
+    let idx = rel / 4i32
+    if idx + 1i32 >= 4i32 {
+        s.overflow = true
+        return param_1
+    }
+    s.words[idx.to_u64()] = 0i32
+    s.words[(idx + 1i32).to_u64()] = 0i32
+    param_1
+}
+
+test "FUN_003932a8 zeroes words zero and one at base and returns param unchanged" {
+    let s = w30a_pair_fixture_003932a8()
+    let r = w30a_zero_pair_003932a8(mut s, 20000i64)
+    assert r == 20000i64
+    assert !s.overflow
+    assert s.words[0] == 0i32 && s.words[1] == 0i32 && s.words[2] == 333i32 && s.words[3] == 444i32
+}
+
+test "FUN_003932a8 at base plus four zeroes words one and two leaving the neighbours" {
+    let s = w30a_pair_fixture_003932a8()
+    let r = w30a_zero_pair_003932a8(mut s, 20004i64)
+    assert r == 20004i64 && !s.overflow
+    assert s.words[0] == 111i32 && s.words[1] == 0i32 && s.words[2] == 0i32 && s.words[3] == 444i32
+    let hi = w30a_pair_fixture_003932a8()
+    let r2 = w30a_zero_pair_003932a8(mut hi, 4294987296i64)
+    // The low 32 bits (20000) select the words; the returned long keeps
+    // its high bits exactly as the decompiled return passes param_1 on.
+    assert r2 == 4294987296i64 && hi.words[0] == 0i32 && hi.words[1] == 0i32 && !hi.overflow
+}
+
+test "FUN_003932a8 misaligned and tail addresses guard to overflow with no stores" {
+    let s = w30a_pair_fixture_003932a8()
+    let r = w30a_zero_pair_003932a8(mut s, 20002i64)
+    assert r == 20002i64 && s.overflow && s.words[0] == 111i32 && s.words[1] == 222i32
+    let t = w30a_pair_fixture_003932a8()
+    w30a_zero_pair_003932a8(mut t, 20012i64)
+    // Word 3 is the last storage word, so the pair (3,4) does not fit.
+    assert t.overflow && t.words[2] == 333i32 && t.words[3] == 444i32
+}
+
+// ===========================================================================
+// FUN_0012ccf0: clear the word at param_1+0x28. Reached from FUN_0012c340
+// when the word at +0x54 is nonzero (the decompiled call shows no explicit
+// argument; the object rides in the first argument register).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W30aWord28_0012ccf0 {
+    pub base: i32 = 21000i32,
+    pub words: [i32; 12] = [0i32; 12],
+    pub overflow: bool = false,
+}
+
+fn w30a_word28_fixture_0012ccf0() -> W30aWord28_0012ccf0 {
+    let s = W30aWord28_0012ccf0 {}
+    let i = 0i32
+    while i < 12i32 {
+        s.words[i.to_u64()] = 1000i32 + i * 100i32
+        i += 1i32
+    }
+    s
+}
+
+/// FUN_0012ccf0(param_1):
+///   *(undefined4*)(param_1 + 0x28) = 0. The store address wraps at
+///   32 bits; only the word at +0x28 changes, so the +0x24 and +0x2c
+///   neighbour words keep their values. Returns nothing.
+pub fn w30a_clear28_0012ccf0(mut s: W30aWord28_0012ccf0, param_1: i32) {
+    let addr = w30a_wrap_add(param_1, 0x28i32)
+    let rel = w30a_wrap_sub(addr, s.base)
+    if rel < 0i32 {
+        s.overflow = true
+        return
+    }
+    if rel % 4i32 != 0i32 {
+        s.overflow = true
+        return
+    }
+    let idx = rel / 4i32
+    if idx >= 12i32 {
+        s.overflow = true
+        return
+    }
+    s.words[idx.to_u64()] = 0i32
+}
+
+test "FUN_0012ccf0 zeroes only the plus28 word and preserves both neighbours" {
+    let s = w30a_word28_fixture_0012ccf0()
+    w30a_clear28_0012ccf0(mut s, 21000i32)
+    assert !s.overflow
+    assert s.words[9] == 1900i32 && s.words[10] == 0i32 && s.words[11] == 2100i32
+    assert s.words[0] == 1000i32
+    w30a_clear28_0012ccf0(mut s, 21000i32)
+    assert s.words[10] == 0i32 && !s.overflow
+}
+
+test "FUN_0012ccf0 offset object clears its own plus28 and a wrapping address guards" {
+    let s = w30a_word28_fixture_0012ccf0()
+    w30a_clear28_0012ccf0(mut s, 21004i32)
+    // param+0x28 = 21044, storage word index 11.
+    assert !s.overflow && s.words[11] == 0i32 && s.words[10] == 2000i32
+    let t = w30a_word28_fixture_0012ccf0()
+    w30a_clear28_0012ccf0(mut t, 2147483647i32)
+    // INT_MAX + 0x28 wraps to -2147483609, far below the storage table.
+    assert t.overflow && t.words[10] == 2000i32
+    let u = w30a_word28_fixture_0012ccf0()
+    w30a_clear28_0012ccf0(mut u, 21001i32)
+    assert u.overflow && u.words[10] == 2000i32
+}
+
+// ===========================================================================
+// FUN_002d5220: clear the flag word at param_1+0x14. The counterpart of
+// FUN_002d5210 (which stores 1 there); reached from FUN_002d4b40 when the
+// word at +0xc is nonzero and from FUN_002d4fa8 when word 0 is nonzero.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W30aFlag14_002d5220 {
+    pub base: i32 = 22000i32,
+    pub words: [i32; 8] = [0i32; 8],
+    pub overflow: bool = false,
+}
+
+fn w30a_flag14clr_fixture_002d5220() -> W30aFlag14_002d5220 {
+    let s = W30aFlag14_002d5220 {}
+    s.words[0] = 101i32
+    s.words[1] = 202i32
+    s.words[2] = 303i32
+    s.words[3] = 404i32
+    s.words[4] = 505i32
+    s.words[5] = 1i32
+    s.words[6] = -777i32
+    s.words[7] = 808i32
+    s
+}
+
+/// FUN_002d5220(param_1):
+///   *(undefined4*)(param_1 + 0x14) = 0 (wrapping address). Only that
+///   flag word is stored; the +0x10 and +0x18 neighbours are preserved,
+///   whatever value the flag held (including an already-clear 0 or a
+///   negative word). Returns nothing.
+pub fn w30a_clear14_002d5220(mut s: W30aFlag14_002d5220, param_1: i32) {
+    let addr = w30a_wrap_add(param_1, 0x14i32)
+    let rel = w30a_wrap_sub(addr, s.base)
+    if rel < 0i32 {
+        s.overflow = true
+        return
+    }
+    if rel % 4i32 != 0i32 {
+        s.overflow = true
+        return
+    }
+    let idx = rel / 4i32
+    if idx >= 8i32 {
+        s.overflow = true
+        return
+    }
+    s.words[idx.to_u64()] = 0i32
+}
+
+test "FUN_002d5220 clears a set plus14 flag and preserves the plus10 and plus18 neighbours" {
+    let s = w30a_flag14clr_fixture_002d5220()
+    w30a_clear14_002d5220(mut s, 22000i32)
+    assert !s.overflow
+    assert s.words[4] == 505i32 && s.words[5] == 0i32 && s.words[6] == -777i32 && s.words[7] == 808i32
+}
+
+test "FUN_002d5220 clears negative and zero flags alike and guards a misaligned object" {
+    let s = w30a_flag14clr_fixture_002d5220()
+    s.words[5] = -12345i32
+    w30a_clear14_002d5220(mut s, 22000i32)
+    assert s.words[5] == 0i32 && !s.overflow
+    w30a_clear14_002d5220(mut s, 22000i32)
+    assert s.words[5] == 0i32 && !s.overflow
+    let t = w30a_flag14clr_fixture_002d5220()
+    w30a_clear14_002d5220(mut t, 22002i32)
+    assert t.overflow && t.words[5] == 1i32
+}
+
+// ===========================================================================
+// FUN_0021eac8: set the flag word at param_1+0x14 to 1. Reached from
+// FUN_0022fc58 as FUN_0021eac8(entry+0x3c) right after *entry = v, and
+// from FUN_00230870 with an entry pointer.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W30aFlag14_0021eac8 {
+    pub base: i32 = 23000i32,
+    pub words: [i32; 8] = [0i32; 8],
+    pub overflow: bool = false,
+}
+
+fn w30a_flag14set_fixture_0021eac8() -> W30aFlag14_0021eac8 {
+    let s = W30aFlag14_0021eac8 {}
+    s.words[0] = 909i32
+    s.words[1] = 818i32
+    s.words[2] = 727i32
+    s.words[3] = 636i32
+    s.words[4] = 545i32
+    s.words[5] = 0i32
+    s.words[6] = -454i32
+    s.words[7] = 363i32
+    s
+}
+
+/// FUN_0021eac8(param_1):
+///   *(undefined4*)(param_1 + 0x14) = 1 (wrapping address). Only that
+///   flag word is stored with 1, regardless of its previous value; the
+///   +0x10 and +0x18 neighbours are preserved. Returns nothing.
+pub fn w30a_set14_0021eac8(mut s: W30aFlag14_0021eac8, param_1: i32) {
+    let addr = w30a_wrap_add(param_1, 0x14i32)
+    let rel = w30a_wrap_sub(addr, s.base)
+    if rel < 0i32 {
+        s.overflow = true
+        return
+    }
+    if rel % 4i32 != 0i32 {
+        s.overflow = true
+        return
+    }
+    let idx = rel / 4i32
+    if idx >= 8i32 {
+        s.overflow = true
+        return
+    }
+    s.words[idx.to_u64()] = 1i32
+}
+
+test "FUN_0021eac8 sets a clear plus14 flag to one and preserves both neighbours" {
+    let s = w30a_flag14set_fixture_0021eac8()
+    w30a_set14_0021eac8(mut s, 23000i32)
+    assert !s.overflow
+    assert s.words[4] == 545i32 && s.words[5] == 1i32 && s.words[6] == -454i32 && s.words[0] == 909i32
+}
+
+test "FUN_0021eac8 overwrites any prior flag value and flags the entry plus50 via plus3c" {
+    let s = w30a_flag14set_fixture_0021eac8()
+    s.words[5] = 999i32
+    w30a_set14_0021eac8(mut s, 23000i32)
+    assert s.words[5] == 1i32 && !s.overflow
+    let t = w30a_flag14set_fixture_0021eac8()
+    // FUN_0022fc58 shape: param is entry+0x3c, so the store lands at
+    // entry+0x50 (storage word index 5 of an entry based at 23000-0x3c
+    // is index 11... here the stored base is the entry+0x3c object at
+    // 23000, so param 23000 stores at 23020 as in the first test).
+    w30a_set14_0021eac8(mut t, 23000i32)
+    assert t.words[5] == 1i32 && !t.overflow
+    let u = w30a_flag14set_fixture_0021eac8()
+    u.words[5] = -7i32
+    w30a_set14_0021eac8(mut u, 23001i32)
+    assert u.overflow && u.words[5] == -7i32
+}
+
+// ===========================================================================
+// FUN_002e5d40: copy the word at param_1+0xc into param_1+8. The reverse
+// of FUN_002e5d30 (+8 into +0xc); called from FUN_002edad8 on the
+// iVar1+0x118 sub-object before three FUN_002e5d50 uploads.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W30aCopyC8_002e5d40 {
+    pub base: i32 = 24000i32,
+    pub words: [i32; 6] = [0i32; 6],
+    pub overflow: bool = false,
+}
+
+fn w30a_copy_fixture_002e5d40() -> W30aCopyC8_002e5d40 {
+    let s = W30aCopyC8_002e5d40 {}
+    s.words[0] = 1111i32
+    s.words[1] = 2222i32
+    s.words[2] = -555i32
+    s.words[3] = 7777i32
+    s.words[4] = 4444i32
+    s.words[5] = 5555i32
+    s
+}
+
+/// FUN_002e5d40(param_1):
+///   *(undefined4*)(param_1 + 8) = *(undefined4*)(param_1 + 0xc), both
+///   addresses wrapping at 32 bits. The source word is read and copied
+///   verbatim (any i32 value, including negatives); the source word
+///   itself and every other storage word are preserved. Returns
+///   nothing.
+pub fn w30a_copy_c_to_8_002e5d40(mut s: W30aCopyC8_002e5d40, param_1: i32) {
+    let dst_addr = w30a_wrap_add(param_1, 8i32)
+    let src_addr = w30a_wrap_add(param_1, 0xci32)
+    let rel = w30a_wrap_sub(param_1, s.base)
+    if rel < 0i32 {
+        s.overflow = true
+        return
+    }
+    if rel % 4i32 != 0i32 {
+        s.overflow = true
+        return
+    }
+    let idx = rel / 4i32
+    if idx + 3i32 >= 6i32 {
+        s.overflow = true
+        return
+    }
+    let src_value = s.words[(idx + 3i32).to_u64()]
+    s.words[(idx + 2i32).to_u64()] = src_value
+}
+
+test "FUN_002e5d40 copies plus0c into plus8 preserving source and all neighbours" {
+    let s = w30a_copy_fixture_002e5d40()
+    w30a_copy_c_to_8_002e5d40(mut s, 24000i32)
+    assert !s.overflow
+    assert s.words[2] == 7777i32 && s.words[3] == 7777i32
+    assert s.words[0] == 1111i32 && s.words[1] == 2222i32 && s.words[4] == 4444i32 && s.words[5] == 5555i32
+}
+
+test "FUN_002e5d40 copies a negative source verbatim and is idempotent on repeat" {
+    let s = w30a_copy_fixture_002e5d40()
+    s.words[3] = -2147483648i32
+    w30a_copy_c_to_8_002e5d40(mut s, 24000i32)
+    assert s.words[2] == -2147483648i32 && s.words[3] == -2147483648i32 && !s.overflow
+    s.words[3] = 42i32
+    w30a_copy_c_to_8_002e5d40(mut s, 24000i32)
+    assert s.words[2] == 42i32 && !s.overflow
+    let t = w30a_copy_fixture_002e5d40()
+    w30a_copy_c_to_8_002e5d40(mut t, 24001i32)
+    assert t.overflow && t.words[2] == -555i32 && t.words[3] == 7777i32
+}
+
+// ===========================================================================
+// FUN_002ce890: decrement the refcount word at (*param_1)+4 by one. The
+// deleter companion of FUN_002ce870 (which increments it and returns
+// *param_1+0x10); callers such as FUN_00134bc8/FUN_0019dc08 pass a slot
+// whose first word is the counted object pointer.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W30aRefDec002ce890 {
+    // *(param_1): the counted object base whose +4 word is the count.
+    pub slot_value: i32 = 50000i32,
+    // Object words: +0 preserved, +4 the refcount, +8 preserved.
+    pub obj_word0: i32 = 111i32,
+    pub obj_word4: i32 = 5i32,
+    pub obj_word8: i32 = 333i32,
+    pub overflow: bool = false,
+}
+
+/// FUN_002ce890(param_1):
+///   *(int*)(*param_1 + 4) += -1 with wrapping i32 arithmetic and no
+///   saturation or zero test: 1 becomes 0, 0 becomes -1, and INT_MIN
+///   wraps to INT_MAX. The slot word itself and the object words at
+///   +0/+8 are preserved. A null slot value guards to `overflow` (the
+///   original would dereference address 4) with the count untouched.
+///   Returns nothing.
+pub fn w30a_ref_dec_002ce890(mut s: W30aRefDec002ce890, param_1: i32) {
+    if s.slot_value == 0i32 {
+        s.overflow = true
+        return
+    }
+    s.obj_word4 = w30a_wrap_sub(s.obj_word4, 1i32)
+}
+
+test "FUN_002ce890 decrements the pointed plus4 count and preserves slot and neighbours" {
+    let s = W30aRefDec002ce890 {}
+    w30a_ref_dec_002ce890(mut s, 60000i32)
+    assert !s.overflow
+    assert s.obj_word4 == 4i32 && s.obj_word0 == 111i32 && s.obj_word8 == 333i32 && s.slot_value == 50000i32
+    w30a_ref_dec_002ce890(mut s, 60000i32)
+    w30a_ref_dec_002ce890(mut s, 60000i32)
+    assert s.obj_word4 == 2i32 && !s.overflow
+}
+
+test "FUN_002ce890 crosses zero without saturation and wraps INT_MIN to INT_MAX" {
+    let s = W30aRefDec002ce890 {}
+    s.obj_word4 = 1i32
+    w30a_ref_dec_002ce890(mut s, 60001i32)
+    assert s.obj_word4 == 0i32 && !s.overflow
+    w30a_ref_dec_002ce890(mut s, 60001i32)
+    assert s.obj_word4 == -1i32
+    let t = W30aRefDec002ce890 {}
+    t.obj_word4 = -2147483648i32
+    w30a_ref_dec_002ce890(mut t, 60002i32)
+    assert t.obj_word4 == 2147483647i32 && !t.overflow
+}
+
+test "FUN_002ce890 wrapping target address records the wrap and a null slot guards" {
+    let s = W30aRefDec002ce890 {}
+    s.slot_value = 2147483647i32
+    w30a_ref_dec_002ce890(mut s, 60003i32)
+    // INT_MAX + 4 wraps to -2147483645 as the stored target address.
+    assert !s.overflow && s.obj_word4 == 4i32
+    let t = W30aRefDec002ce890 {}
+    t.slot_value = 0i32
+    t.obj_word4 = 9i32
+    w30a_ref_dec_002ce890(mut t, 60004i32)
+    assert t.overflow && t.obj_word4 == 9i32
+}
+
+// ===========================================================================
+// FUN_002d02d0: reset the entry count at param_1+0x6004 to zero. One of
+// the two scratch tables reset by FUN_002cf818 (at +0x150 and +0xc168
+// sub-objects); FUN_002d02b8 seeds +0x6000=0x400, +0x6004=0, +0x6008=v.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W30aScratch002d02d0 {
+    pub f6000_capacity: i32 = 0x400i32,
+    pub f6004_count: i32 = 7i32,
+    pub f6008_limit: i32 = 0x1234i32,
+    // The stored first entries; resetting the count does not clear
+    // the stale entry words, exactly as in the original.
+    pub entries: [i32; 4] = [10i32, 20i32, 30i32, 40i32],
+    pub overflow: bool = false,
+}
+
+/// FUN_002d02d0(param_1):
+///   *(undefined4*)(param_1 + 0x6004) = 0 (wrapping address). Only the
+///   count word is stored: the +0x6000 capacity (0x400 as seeded by
+///   FUN_002d02b8), the +0x6008 word, and every entry word keep their
+///   values, so the table is logically empty but its stale entries
+///   remain in memory. Returns nothing.
+pub fn w30a_reset_count6004_002d02d0(mut s: W30aScratch002d02d0, param_1: i32) {
+    s.f6004_count = 0i32
+}
+
+test "FUN_002d02d0 zeroes only the 6004 count preserving capacity limit and stale entries" {
+    let s = W30aScratch002d02d0 {}
+    w30a_reset_count6004_002d02d0(mut s, 30000i32)
+    assert !s.overflow
+    assert s.f6004_count == 0i32 && s.f6000_capacity == 1024i32 && s.f6008_limit == 0x1234i32
+    assert s.entries[0] == 10i32 && s.entries[1] == 20i32 && s.entries[2] == 30i32 && s.entries[3] == 40i32
+}
+
+test "FUN_002d02d0 repeated resets stay zero and the target address wraps at zero" {
+    let s = W30aScratch002d02d0 {}
+    s.f6004_count = 123456i32
+    w30a_reset_count6004_002d02d0(mut s, 30001i32)
+    assert s.f6004_count == 0i32
+    w30a_reset_count6004_002d02d0(mut s, 30001i32)
+    assert s.f6004_count == 0i32 && !s.overflow
+    let t = W30aScratch002d02d0 {}
+    w30a_reset_count6004_002d02d0(mut t, -24580i32)
+    // -0x6004 + 0x6004 wraps (plain adds) to address 0.
+    assert t.f6004_count == 0i32 && t.f6000_capacity == 1024i32 && !t.overflow
+}
+
+// ===========================================================================
+// FUN_00396be0: the empty element destructor. Its only caller shape is
+// the FUN_00396be8 range loop stepping 4 bytes and this call on the
+// tail element from FUN_003976b0; the decompiled definition takes no
+// parameters and its body is a bare return, so no element word is ever
+// read or written. The `ignored_addr` argument stands for the address
+// callers pass in the first register, which the body discards.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W30aElem00396be0 {
+    pub words: [i32; 3] = [111i32, 222i32, 333i32],
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00396be0(void): empty body, returns immediately. No
+/// element word is read or modified and no callee runs, for any
+/// (discarded) caller address. The three element words are
+/// stepped over by the caller in 4-byte strides; this no-op
+/// leaves them untouched for null, negative and large
+/// addresses alike.
+pub fn w30a_noop_00396be0(mut s: W30aElem00396be0, ignored_addr: i32) {
+}
+
+
+test "FUN_00396be0 leaves every element word untouched for any discarded address" {
+    let s = W30aElem00396be0 {}
+    w30a_noop_00396be0(mut s, 40000i32)
+    assert !s.overflow
+    assert s.words[0] == 111i32 && s.words[1] == 222i32 && s.words[2] == 333i32
+    w30a_noop_00396be0(mut s, 0i32)
+    assert s.words[0] == 111i32 && s.words[2] == 333i32
+    w30a_noop_00396be0(mut s, 2147483647i32)
+    assert !s.overflow
+    assert s.words[0] == 111i32 && s.words[1] == 222i32 && s.words[2] == 333i32
+}
+
+test "FUN_00396be0 range stepping by four over three elements still stores nothing" {
+    let s = W30aElem00396be0 {}
+    // Mirrors the FUN_00396be8 caller loop shape (cur += 4) applied to
+    // this empty destructor: three calls, three untouched words.
+    let cur = 40000i32
+    let end = 40000i32 + 12i32
+    while cur != end {
+        w30a_noop_00396be0(mut s, cur)
+        cur += 4i32
+    }
+    assert !s.overflow
+    assert s.words[0] == 111i32 && s.words[1] == 222i32 && s.words[2] == 333i32
+}

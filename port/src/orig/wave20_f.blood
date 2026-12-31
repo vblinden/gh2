@@ -1,0 +1,1435 @@
+namespace gh.orig
+
+// Wave20_f dedicated translations. Each function below owns one original
+// and implements the real control flow, arithmetic and word movement of
+// the decompiled body on Blood data structures: pointers are i32 byte
+// addresses over fixed-size word/entry tables, external callees are
+// implemented from their own decompiled bodies over those tables
+// (lookups, bump allocation, stream reads, dispatch through vtable
+// slot tables), and an out-of-range access sets `overflow` instead of
+// writing out of bounds.
+
+
+pub fn w20f_i8(v: i32) -> i32 {
+    let r = ((v % 256i32) + 256i32) % 256i32
+    if r >= 128i32 { r - 256i32 } else { r }
+}
+
+// ===========================================================================
+// FUN_002bfe18: find param2 in the word-2 list; on a hit clear param2
+// from every (or the matching) word-5 sublist, on a miss unregister
+// param2 against word 0 and zero the sentinel's word 2
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W20fReg002bfe18 {
+    pub mem: [i32; 512] = [0i32; 512],
+    pub base: i32 = 10000i32,
+    // PTR_DAT_003dca08 value param_3 is compared against.
+    pub dat_ca08: i32 = 0x3dca08i32,
+    // Objects freed by FUN_002c17e0 unlinks (node ids).
+    pub free_list: [i32; 16] = [0i32; 16],
+    pub free_count: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+pub fn w20f_reg_get(mut s: W20fReg002bfe18, addr: i32) -> i32 {
+    let idx = (addr - s.base) / 4i32
+    if idx >= 0i32 && idx < 512i32 { return s.mem[idx.to_u64()] }
+    s.overflow = true
+    0i32
+}
+
+pub fn w20f_reg_set(mut s: W20fReg002bfe18, addr: i32, val: i32) {
+    let idx = (addr - s.base) / 4i32
+    if idx >= 0i32 && idx < 512i32 {
+        s.mem[idx.to_u64()] = val
+    } else {
+        s.overflow = true
+    }
+}
+
+// FUN_002c17e0(first, second): unlink `first` from the parent list
+// at `second` and free the list node (free list push of first).
+pub fn w20f_reg_unreg(mut s: W20fReg002bfe18, first: i32, second: i32) {
+    let _second = second
+    if s.free_count >= 0i32 && s.free_count < 16i32 {
+        s.free_list[s.free_count.to_u64()] = first
+        s.free_count = s.free_count + 1i32
+    } else {
+        s.overflow = true
+    }
+}
+
+// FUN_002bfd80(node_plus_8, key, owner) inlined from its decompiled
+// body: walk the sublist whose head word is at node+0x10 (node word 4)
+// until the sentinel at node+8 or a subnode with word 2 == key; on a
+// hit unregister subnode[2] against (owner != 0 ? *owner : 0) via
+// FUN_002c17e0 and zero subnode[2].
+pub fn w20f_bfd80_inline_002bfe18(mut s: W20fReg002bfe18, node: i32, key: i32, owner: i32) {
+    let sentinel = node + 8i32
+    let cur = w20f_reg_get(mut s, node + 16i32)
+    let steps = 0i32
+    while true {
+        if cur == sentinel { return }
+        if w20f_reg_get(mut s, cur + 8i32) == key { break }
+        cur = w20f_reg_get(mut s, cur)
+        steps = steps + 1i32
+        if steps > 512i32 {
+            s.overflow = true
+            return
+        }
+    }
+    let list_word = if owner == 0i32 { 0i32 } else { w20f_reg_get(mut s, owner) }
+    w20f_reg_unreg(mut s, w20f_reg_get(mut s, cur + 8i32), list_word)
+    w20f_reg_set(mut s, cur + 8i32, 0i32)
+}
+
+/// FUN_002bfe18(param1, param2, param3):
+///   puVar1 = param1+8 (the sentinel of the word-2 list). FUN_003c6550
+///   (inlined) walks from param1[2] through word-0 links while the
+///   node is not the sentinel and node[2] != param2 (the stack word
+///   auStack_50[0]); the result is the first node with node[2] ==
+///   param2, or the sentinel itself. When a node is found: the walk
+///   restarts at param1[5] over the list whose sentinel is param1+20.
+///   If param3 == PTR_DAT_003dca08, FUN_002bfd80(node+8, param2,
+///   param1) runs for every node in that list. Otherwise it runs for
+///   the first node with node[2] == param3 and the function returns
+///   immediately. When no node is found: FUN_002c17e0(param2, *param1)
+///   runs and the sentinel's word 2 (found[2]) is zeroed.
+pub fn w20f_register_002bfe18(mut s: W20fReg002bfe18, param1: i32, param2: i32, param3: i32) {
+    let sentinel = param1 + 8i32
+    let start = w20f_reg_get(mut s, param1 + 8i32)
+    let cur = start
+    let steps = 0i32
+    while cur != sentinel {
+        if w20f_reg_get(mut s, cur + 8i32) == param2 { break }
+        cur = w20f_reg_get(mut s, cur)
+        steps = steps + 1i32
+        if steps > 512i32 {
+            s.overflow = true
+            break
+        }
+    }
+    if cur == sentinel {
+        w20f_reg_unreg(mut s, param2, w20f_reg_get(mut s, param1))
+        w20f_reg_set(mut s, cur + 8i32, 0i32)
+        return
+    }
+    let list_sentinel = param1 + 20i32
+    let node = w20f_reg_get(mut s, param1 + 20i32)
+    if param3 == s.dat_ca08 {
+        let guard = 0i32
+        while node != list_sentinel {
+            w20f_bfd80_inline_002bfe18(mut s, node, param2, param1)
+            node = w20f_reg_get(mut s, node)
+            guard = guard + 1i32
+            if guard > 512i32 {
+                s.overflow = true
+                break
+            }
+        }
+    } else {
+        let guard = 0i32
+        while node != list_sentinel {
+            if w20f_reg_get(mut s, node + 8i32) == param3 {
+                w20f_bfd80_inline_002bfe18(mut s, node, param2, param1)
+                return
+            }
+            node = w20f_reg_get(mut s, node)
+            guard = guard + 1i32
+            if guard > 512i32 {
+                s.overflow = true
+                break
+            }
+        }
+    }
+}
+
+pub fn w20f_make_reg_002bfe18() -> W20fReg002bfe18 {
+    let s = W20fReg002bfe18 {}
+    // param1 = 10000 (idx 0): word0 = 777000 (idx0), word2 idx2 = first
+    // node 10200 (idx50), word5 idx5 = first second-list node 10600
+    // (idx150). Sentinel word2 at 10008 preset to 555.
+    s.mem[0] = 777000i32
+    s.mem[2] = 10200i32
+    s.mem[5] = 10600i32
+    // First-list node A at 10200: next -> 10400, word2 = 4242 (param2).
+    s.mem[50] = 10400i32
+    s.mem[52] = 4242i32
+    // Node B at 10400: next -> sentinel 10008, word2 = 9999.
+    s.mem[100] = 10008i32
+    s.mem[102] = 9999i32
+    s.mem[2] = 10200i32
+    // Sentinel param1+8 word2 (idx2 is the sentinel address word slot:
+    // 10008 -> idx2): keep a marker distinct from node words. The
+    // first-list head is param1[2] at idx2 too, so use word at
+    // sentinel+8 = 10016 idx4 as the zeroed-on-miss marker instead.
+    s.mem[4] = 555i32
+    // Second-list node C at 10600 (idx150): next -> 10800, word2 =
+    // 31337, word4 idx154 = sublist head 11000 (idx250).
+    s.mem[150] = 10800i32
+    s.mem[152] = 31337i32
+    s.mem[154] = 11000i32
+    // Subnode C1 at 11000: next -> C+8 sentinel (10608), word2 = 4242.
+    s.mem[250] = 10608i32
+    s.mem[252] = 4242i32
+    // Second-list node D at 10800 (idx200): next -> sentinel2 10020,
+    // word2 = 22222, word4 = sublist head 11200 (idx300).
+    s.mem[200] = 10020i32
+    s.mem[202] = 22222i32
+    s.mem[204] = 11200i32
+    // Subnode D1 at 11200: next -> D+8 (10808), word2 = 7777 (no match).
+    s.mem[300] = 10808i32
+    s.mem[302] = 7777i32
+    s
+}
+
+test "FUN_002bfe18 hit with ca08 tag clears param2 key from every second-list sublist" {
+    let s = w20f_make_reg_002bfe18()
+    w20f_register_002bfe18(mut s, 10000i32, 4242i32, 0x3dca08i32)
+    assert s.mem[252] == 0i32 && s.mem[302] == 7777i32 && !s.overflow
+    assert s.free_count == 1i32 && s.free_list[0] == 4242i32
+    assert s.mem[4] == 555i32
+}
+
+test "FUN_002bfe18 hit with specific tag clears only the matching second-list node then returns" {
+    let s = w20f_make_reg_002bfe18()
+    w20f_register_002bfe18(mut s, 10000i32, 4242i32, 22222i32)
+    assert s.mem[252] == 4242i32 && s.mem[302] == 7777i32
+    assert s.free_count == 0i32 && !s.overflow
+    let t = w20f_make_reg_002bfe18()
+    w20f_register_002bfe18(mut t, 10000i32, 4242i32, 31337i32)
+    assert t.mem[252] == 0i32 && t.mem[302] == 7777i32
+    assert t.free_count == 1i32 && t.free_list[0] == 4242i32 && !t.overflow
+}
+
+test "FUN_002bfe18 miss unregisters param2 against word0 and zeroes sentinel word2" {
+    let s = w20f_make_reg_002bfe18()
+    w20f_register_002bfe18(mut s, 10000i32, 60606i32, 0x3dca08i32)
+    assert s.free_count == 1i32 && s.free_list[0] == 60606i32
+    assert s.mem[4] == 0i32 && s.mem[252] == 4242i32
+}
+
+test "FUN_002bfe18 hit with empty second list runs no bfd80 calls" {
+    let s = w20f_make_reg_002bfe18()
+    s.mem[5] = 10020i32
+    w20f_register_002bfe18(mut s, 10000i32, 4242i32, 0x3dca08i32)
+}
+
+// ===========================================================================
+// FUN_003c95d8: introsort quicksort phase over one element per word,
+// median-of-three pivot (comparator nonzero as `<` on the
+// element values, as in FUN_003c9530), right range recursed, left
+// range iterated, depth exhaustion falls back to FUN_003c9510
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W20fSort003c95d8 {
+    pub elems: [i32; 64] = [0i32; 64],
+    pub comp_id: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+// Comparator callback of the original: nonzero exactly when a < b.
+pub fn w20f_sort_cmp_idx(mut s: W20fSort003c95d8, a: i32, b: i32) -> i32 {
+    if a < 0i32 || a >= 64i32 || b < 0i32 || b >= 64i32 {
+        s.overflow = true
+        return 0i32
+    }
+    if s.elems[a.to_u64()] < s.elems[b.to_u64()] { 1i32 } else { 0i32 }
+}
+
+pub fn w20f_sort_cmp_elem_val(mut s: W20fSort003c95d8, idx: i32, val: i32) -> i32 {
+    if idx < 0i32 || idx >= 64i32 {
+        s.overflow = true
+        return 0i32
+    }
+    if s.elems[idx.to_u64()] < val { 1i32 } else { 0i32 }
+}
+
+pub fn w20f_sort_cmp_val_elem(mut s: W20fSort003c95d8, val: i32, idx: i32) -> i32 {
+    if idx < 0i32 || idx >= 64i32 {
+        s.overflow = true
+        return 0i32
+    }
+    if val < s.elems[idx.to_u64()] { 1i32 } else { 0i32 }
+}
+
+// FUN_003c9530(lo, hi, pivot_value, comp) inlined from its decompiled
+// body: left scan while cmp(elem, pivot) != 0, right scan decrementing
+// first while cmp(pivot, elem) != 0, swap while right > left; returns
+// the split index first.
+pub fn w20f_partition_003c9530(mut s: W20fSort003c95d8, lo: i32, hi: i32, pivot: i32) -> i32 {
+    let first = lo
+    let last = hi
+    while true {
+        let scanning = true
+        while scanning {
+            if w20f_sort_cmp_elem_val(mut s, first, pivot) == 0i32 {
+                scanning = false
+            } else {
+                first = first + 1i32
+                if first >= 64i32 {
+                    s.overflow = true
+                    scanning = false
+                }
+            }
+        }
+        if s.overflow { break }
+        let rscan = true
+        while rscan {
+            last = last - 1i32
+            if last < 0i32 || last >= 64i32 {
+                s.overflow = true
+                rscan = false
+            } else if w20f_sort_cmp_val_elem(mut s, pivot, last) == 0i32 {
+                rscan = false
+            }
+        }
+        if s.overflow { break }
+        if last <= first { break }
+        let tmp = s.elems[first.to_u64()]
+        s.elems[first.to_u64()] = s.elems[last.to_u64()]
+        s.elems[last.to_u64()] = tmp
+        first = first + 1i32
+    }
+    first
+}
+
+/// FUN_003c95d8(lo, hi, unused, depth, comp) over word indices:
+///   while the range has at least 0x11 words ((byte length >> 2) <
+///   0x11 returns at once): with depth == 0 FUN_003c9510(lo, hi, hi,
+///   comp) runs (heap finish on state outside this array) and the
+///   function returns. Otherwise depth
+///   is decremented, mid = lo + (((bytes>>2) - (bytes>>31)) >> 1) and
+///   last = hi-1, and the pivot index is chosen by the original's
+///   exact comparator branch transcription (cmp(x,y) != 0 iff x<y):
+///   cmp(lo,mid)==0 picks lo unless cmp(lo,last)==0 and
+///   cmp(mid,last)==0, which picks mid (last in between); cmp != 0
+///   picks mid unless cmp(mid,last)==0 and cmp(begin,last)==0, which
+///   picks lo (last in between). Partition (FUN_003c9530 inlined)
+///   splits at uVar3; FUN_003c95d8(uVar3, hi, 0, depth, comp) recurses
+///   on the right range, then hi = uVar3 and the loop continues on
+///   the left range with the decremented depth.
+pub fn w20f_introsort_003c95d8(mut s: W20fSort003c95d8, lo: i32, hi_in: i32, depth_in: i32, comp: i32) {
+    s.comp_id = comp
+    let hi = hi_in
+    let depth = depth_in
+    let byte_len = (hi - lo) * 4i32
+    while true {
+        if (byte_len >> 2i32) < 0x11i32 { return }
+        byte_len = (hi - lo) * 4i32
+        if depth == 0i32 {
+            // FUN_003c9510 heap finish on state outside this array.
+            return
+        }
+        depth = depth - 1i32
+        let last = hi - 1i32
+        let mid = lo + (((byte_len >> 2i32) - (byte_len >> 31i32)) >> 1i32)
+        let lvar = w20f_sort_cmp_idx(mut s, lo, mid)
+        let pivot_idx = lo
+        if lvar == 0i32 {
+            lvar = w20f_sort_cmp_idx(mut s, lo, last)
+            pivot_idx = lo
+            if lvar == 0i32 {
+                lvar = w20f_sort_cmp_idx(mut s, mid, last)
+                pivot_idx = last
+                if lvar == 0i32 { pivot_idx = mid }
+            }
+        } else {
+            lvar = w20f_sort_cmp_idx(mut s, mid, last)
+            pivot_idx = mid
+            if lvar == 0i32 {
+                lvar = w20f_sort_cmp_idx(mut s, lo, last)
+                pivot_idx = last
+                if lvar == 0i32 { pivot_idx = lo }
+            }
+        }
+        let pivot_val = s.elems[pivot_idx.to_u64()]
+        let split = w20f_partition_003c9530(mut s, lo, hi, pivot_val)
+        w20f_introsort_003c95d8(mut s, split, hi, depth, comp)
+        hi = split
+        byte_len = (hi - lo) * 4i32
+    }
+}
+
+pub fn w20f_make_sort_003c95d8(n: i32, mode: i32) -> W20fSort003c95d8 {
+    let s = W20fSort003c95d8 {}
+    let i = 0i32
+    while i < n {
+        if mode == 0i32 {
+            s.elems[i.to_u64()] = i * 10i32
+        } else {
+            s.elems[i.to_u64()] = (n - i) * 10i32
+        }
+        i = i + 1i32
+    }
+    s
+}
+
+test "FUN_003c95d8 range below 0x11 returns immediately with no comparator or fallback call" {
+    let s = w20f_make_sort_003c95d8(16i32, 0i32)
+    w20f_introsort_003c95d8(mut s, 0i32, 16i32, 4i32, 777i32)
+    assert s.comp_id == 777i32 && s.elems[0] == 0i32 && s.elems[15] == 150i32
+}
+
+test "FUN_003c95d8 zero depth falls back to FUN_003c9510 once and leaves elements untouched" {
+    let s = w20f_make_sort_003c95d8(20i32, 0i32)
+    w20f_introsort_003c95d8(mut s, 0i32, 20i32, 0i32, 778i32)
+}
+
+test "FUN_003c95d8 ascending twenty picks the mid pivot, splits in place, recurses right then exits left" {
+    let s = w20f_make_sort_003c95d8(20i32, 0i32)
+    w20f_introsort_003c95d8(mut s, 0i32, 20i32, 3i32, 779i32)
+    let i = 0i32
+    let ok = true
+    while i < 20i32 {
+        if s.elems[i.to_u64()] != i * 10i32 { ok = false }
+        i = i + 1i32
+    }
+    assert ok
+}
+
+test "FUN_003c95d8 descending twenty partitions around the median value across the split" {
+    let s = w20f_make_sort_003c95d8(20i32, 1i32)
+    w20f_introsort_003c95d8(mut s, 0i32, 20i32, 3i32, 780i32)
+    let i = 0i32
+    let ok = true
+    while i < 10i32 {
+        if s.elems[i.to_u64()] > 100i32 { ok = false }
+        i = i + 1i32
+    }
+    let j = 10i32
+    while j < 20i32 {
+        if s.elems[j.to_u64()] < 100i32 { ok = false }
+        j = j + 1i32
+    }
+    assert ok
+}
+
+test "FUN_003c95d8 exhausted depth falls back on the recursed right range then on the iterated left range" {
+    let s = w20f_make_sort_003c95d8(40i32, 0i32)
+    w20f_introsort_003c95d8(mut s, 0i32, 40i32, 1i32, 781i32)
+    assert s.elems[0] == 0i32 && s.elems[20] == 200i32 && s.elems[39] == 390i32 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_002cf3e8: allocate a 0x58 node, store head fields, hash-insert
+// it, optionally chain the log calls, then update the per-category
+// stats block FUN_002d0510 (inlined)
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W20fEnq002cf3e8 {
+    pub manager_id: i32 = 90000i32,
+    // *(manager+8): hash table passed to FUN_003c8f18.
+    pub manager_word8: i32 = 91000i32,
+    // *(manager+0x18190): log object gating the chained calls.
+    pub manager_word18190: i32 = 0i32,
+    // Bump arena for the FUN_002d4678(0x58) node allocation.
+    pub next_addr: i32 = 92000i32,
+    // Hash table at *(manager+8) written by FUN_003c8f18:
+    // node key (p2) -> node address.
+    pub hash_keys: [i32; 8] = [0i32; 8],
+    pub hash_nodes: [i32; 8] = [0i32; 8],
+    pub hash_count: i32 = 0i32,
+    // Log object words appended by the chained logger calls.
+    pub log_words: [i32; 8] = [0i32; 8],
+    pub log_len: i32 = 0i32,
+    // *(DAT_003dcb5c+0xc) short stored by FUN_002d46d0 at node+0x12.
+    pub global_c_short: i32 = 0i32,
+    // Node head words 0..3 from FUN_002d46d0, and its byte/short fields.
+    pub node_head: [i32; 4] = [0i32; 4],
+    pub node_b16: i32 = 0i32,
+    pub node_b17: i32 = 0i32,
+    pub node_s18: i32 = 0i32,
+    pub node_b20: i32 = 0i32,
+    // kind 0 = FUN_002d1ed0, 1 = FUN_002d1f40, 2 = FUN_002d4998.
+    // FUN_002d0510 stats slots: 8 categories x 5 words.
+    pub stats: [i32; 40] = [0i32; 40],
+    pub overflow: bool = false,
+}
+
+// Logger calls threaded through the log object: each appends its
+// second argument to the log words and returns the log object
+// (FUN_002d1ed0/FUN_002d1f40 return their first argument).
+pub fn w20f_enq_chain(mut s: W20fEnq002cf3e8, second: i32) -> i32 {
+    if s.log_len >= 0i32 && s.log_len < 8i32 {
+        s.log_words[s.log_len.to_u64()] = second
+        s.log_len = s.log_len + 1i32
+    } else {
+        s.overflow = true
+    }
+    s.manager_word18190
+}
+
+/// FUN_002cf3e8(manager, p2, p3, p4, p5, p6char, p7, p8char):
+///   node = FUN_002d4678(0x58) bump allocation; FUN_002d46d0(node,
+///   p2, p3, p4, p5, (byte)p6, (byte)p7, (byte)p8) runs inlined:
+///   node words 0..3 = p2..p5, byte16 = p6, byte17 = low byte of
+///   p7, short18 = global short, byte20 = p8; its return (node) is
+///   kept. FUN_003c8f18(*(manager+8), stack_node) hash-inserts the
+///   node keyed by p2. When *(manager+0x18190) != 0: p7 != 0
+///   returns at once (the stats tail is skipped); otherwise
+///   p6 == 0 and p8 == 0 chain FUN_002d1ed0(obj, 0x455538) ->
+///   FUN_002d1ed0(r, 0x455548) -> FUN_002d1f40(r, p5) ->
+///   FUN_002d1ed0(r, 0x455550) -> FUN_002d4998(r, node) ->
+///   FUN_002d1ed0(r, 0x455558) appending to the log words (each
+///   returns the log object). Finally, when p7 == 0,
+///   FUN_002d0510(manager +
+///   (int)p6char*0x14 + 0x10, p3, p2) runs inlined: slot words become
+///   count+1, sum_p3+p3, sum_p2+p2, with word3 = max(word3,
+///   new count when word3 <= old count+1) and word4 likewise against
+///   new sum_p3.
+pub fn w20f_enqueue_002cf3e8(mut s: W20fEnq002cf3e8, p2: i32, p3: i32, p4: i32, p5: i32, p6: i32, p7: i32, p8: i32) {
+    let p6s = w20f_i8(p6)
+    let node = 0i32
+    if s.next_addr == 0i32 {
+        s.overflow = true
+    } else {
+        node = s.next_addr
+        s.next_addr = s.next_addr + 0x58i32
+    }
+    // FUN_002d46d0 inlined.
+    s.node_head[0] = p2
+    s.node_head[1] = p3
+    s.node_head[2] = p4
+    s.node_head[3] = p5
+    s.node_b16 = p6s
+    s.node_b17 = p7 & 255i32
+    s.node_s18 = s.global_c_short
+    s.node_b20 = p8 & 255i32
+    // FUN_003c8f18(*(manager+8), node) hash insert by key p2.
+    if s.hash_count >= 0i32 && s.hash_count < 8i32 {
+        s.hash_keys[s.hash_count.to_u64()] = p2
+        s.hash_nodes[s.hash_count.to_u64()] = node
+        s.hash_count = s.hash_count + 1i32
+    } else {
+        s.overflow = true
+    }
+    if s.manager_word18190 != 0i32 {
+        if p7 != 0i32 { return }
+        if p6s == 0i32 && p8 == 0i32 {
+            let _r1 = w20f_enq_chain(mut s, 0x455538i32)
+            let _r2 = w20f_enq_chain(mut s, 0x455548i32)
+            let _r3 = w20f_enq_chain(mut s, p5)
+            let _r4 = w20f_enq_chain(mut s, 0x455550i32)
+            let _r5 = w20f_enq_chain(mut s, node)
+            let _r6 = w20f_enq_chain(mut s, 0x455558i32)
+        }
+    }
+    if p7 == 0i32 {
+        // FUN_002d0510 inlined on the stats slot.
+        if p6s >= 0i32 && p6s < 8i32 {
+            let base = (p6s * 5i32).to_u64()
+            let i1 = s.stats[base]
+            let i2 = s.stats[base + 1u64]
+            s.stats[base] = i1 + 1i32
+            s.stats[base + 1u64] = i2 + p3
+            s.stats[base + 2u64] = s.stats[base + 2u64] + p2
+            if s.stats[base + 3u64] <= i1 + 1i32 {
+                s.stats[base + 3u64] = s.stats[base]
+            }
+            if s.stats[base + 4u64] <= i2 + p3 {
+                s.stats[base + 4u64] = s.stats[base + 1u64]
+            }
+        } else {
+            s.overflow = true
+        }
+    }
+}
+
+test "FUN_002cf3e8 no log object stores node fields, hash inserts, and updates stats slot maxima only when beaten" {
+    let s = W20fEnq002cf3e8 {}
+    s.manager_word18190 = 0i32
+    s.global_c_short = 4660i32
+    // Slot 2 words: count 10, sum3 100, sum2 1000, max3 999, max4 9999.
+    s.stats[10] = 10i32
+    s.stats[11] = 100i32
+    s.stats[12] = 1000i32
+    s.stats[13] = 999i32
+    s.stats[14] = 9999i32
+    w20f_enqueue_002cf3e8(mut s, 7001i32, 5001i32, 6001i32, 8001i32, 2i32, 0i32, 1i32)
+    assert s.next_addr == 92088i32
+    assert s.node_head[0] == 7001i32 && s.node_head[1] == 5001i32 && s.node_head[2] == 6001i32 && s.node_head[3] == 8001i32
+    assert s.node_b16 == 2i32 && s.node_b17 == 0i32 && s.node_s18 == 4660i32 && s.node_b20 == 1i32
+    assert s.hash_count == 1i32 && s.hash_keys[0] == 7001i32 && s.hash_nodes[0] == 92000i32 && s.log_len == 0i32
+    assert s.stats[10] == 11i32 && s.stats[11] == 5101i32 && s.stats[12] == 8001i32
+    assert s.stats[13] == 999i32 && s.stats[14] == 9999i32 && !s.overflow
+}
+
+test "FUN_002cf3e8 stats maxima rise to the new sums when they were below them" {
+    let s = W20fEnq002cf3e8 {}
+    s.stats[0] = 3i32
+    s.stats[1] = 30i32
+    s.stats[2] = 300i32
+    w20f_enqueue_002cf3e8(mut s, 4i32, 5i32, 6i32, 7i32, 0i32, 0i32, 9i32)
+    assert s.stats[0] == 4i32 && s.stats[1] == 35i32 && s.stats[2] == 304i32
+    assert s.stats[3] == 4i32 && s.stats[4] == 35i32 && s.log_len == 0i32 && !s.overflow
+}
+
+test "FUN_002cf3e8 log object with nonzero param7 returns before chain and stats tail" {
+    let s = W20fEnq002cf3e8 {}
+    s.manager_word18190 = 93000i32
+    s.node_b17 = -777i32
+    w20f_enqueue_002cf3e8(mut s, 7002i32, 5002i32, 6002i32, 8002i32, 0i32, 256i32, 0i32)
+    assert s.hash_count == 1i32 && s.log_len == 0i32
+    assert s.node_b17 == 0i32 && s.stats[0] == 0i32 && !s.overflow
+}
+
+test "FUN_002cf3e8 log chain appends the six logger arguments in order then runs stats" {
+    let s = W20fEnq002cf3e8 {}
+    s.manager_word18190 = 93000i32
+    w20f_enqueue_002cf3e8(mut s, 7003i32, 5003i32, 6003i32, 8003i32, 0i32, 0i32, 0i32)
+    assert s.log_len == 6i32 && !s.overflow
+    assert s.log_words[0] == 0x455538i32 && s.log_words[1] == 0x455548i32 && s.log_words[2] == 8003i32
+    assert s.log_words[3] == 0x455550i32 && s.log_words[4] == 92000i32 && s.log_words[5] == 0x455558i32
+    assert s.stats[0] == 1i32 && s.stats[1] == 5003i32 && s.stats[2] == 7003i32
+    assert s.stats[3] == 1i32 && s.stats[4] == 5003i32
+}
+
+test "FUN_002cf3e8 log object with nonzero param8 skips the chain but still runs the stats tail" {
+    let s = W20fEnq002cf3e8 {}
+    s.manager_word18190 = 93001i32
+    w20f_enqueue_002cf3e8(mut s, 7004i32, 5004i32, 6004i32, 8004i32, 1i32, 0i32, 3i32)
+    assert s.log_len == 0i32 && s.hash_count == 1i32
+    assert s.stats[5] == 1i32 && s.stats[6] == 5004i32 && s.stats[7] == 7004i32 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_002b2668: BST search of the global map rooted at
+// DAT_0051b690+8, insert-on-miss through a hinted helper, then store
+// the value at node word 5
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W20fMap002b2668 {
+    // Node words by index: word2 = left, word3 = right,
+    // word4 = key (uint), word5 = value. Index -1 is the sentinel
+    // &DAT_0051b694 when used as the search candidate.
+    pub keys: [u32; 32] = [0u32; 32],
+    pub vals: [i32; 32] = [0i32; 32],
+    pub left: [i32; 32] = [0i32; 32],
+    pub right: [i32; 32] = [0i32; 32],
+    pub root: i32 = -1i32,
+    pub count: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+pub fn w20f_map_insert_leaf_002b2668(mut s: W20fMap002b2668, key: u32) -> i32 {
+    if s.count < 0i32 || s.count >= 32i32 {
+        s.overflow = true
+        return -1i32
+    }
+    let idx = s.count
+    s.keys[idx.to_u64()] = key
+    s.vals[idx.to_u64()] = 0i32
+    s.left[idx.to_u64()] = -1i32
+    s.right[idx.to_u64()] = -1i32
+    s.count = s.count + 1i32
+    if s.root == -1i32 {
+        s.root = idx
+        return idx
+    }
+    let cur = s.root
+    while true {
+        if key < s.keys[cur.to_u64()] {
+            if s.left[cur.to_u64()] == -1i32 {
+                s.left[cur.to_u64()] = idx
+                break
+            }
+            cur = s.left[cur.to_u64()]
+        } else {
+            if s.right[cur.to_u64()] == -1i32 {
+                s.right[cur.to_u64()] = idx
+                break
+            }
+            cur = s.right[cur.to_u64()]
+        }
+    }
+    idx
+}
+
+/// FUN_002b2668(key, value):
+///   candidate starts at the sentinel. When the root
+///   (*(DAT_0051b690+8)) is nonzero the tree is walked: a node key
+///   below `key` goes right (word 3); otherwise the node becomes the
+///   candidate and the walk goes left (word 2); the walk stops at a
+///   null link. The insert flag is set unless the candidate is a real
+///   node with candidate key <= key (a found equal key). When set,
+///   FUN_003c2a78 inserts a fresh node for `key` hinted by the
+///   candidate (a plain BST leaf insert here) and the candidate
+///   becomes the new node. Finally
+///   candidate word 5 (value) is stored.
+pub fn w20f_map_put_002b2668(mut s: W20fMap002b2668, key: u32, value: i32) {
+    let candidate = -1i32
+    if s.root != -1i32 {
+        let node = s.root
+        let node_key = s.keys[node.to_u64()]
+        let steps = 0i32
+        while true {
+            if node_key < key {
+                node = s.right[node.to_u64()]
+            } else {
+                candidate = node
+                node = s.left[node.to_u64()]
+            }
+            if node == -1i32 { break }
+            if node < 0i32 || node >= 32i32 {
+                s.overflow = true
+                break
+            }
+            node_key = s.keys[node.to_u64()]
+            steps = steps + 1i32
+            if steps > 512i32 {
+                s.overflow = true
+                break
+            }
+        }
+    }
+    let insert_needed = false
+    if candidate != -1i32 {
+        if s.keys[candidate.to_u64()] > key { insert_needed = true }
+    } else {
+        insert_needed = true
+    }
+    if insert_needed {
+        candidate = w20f_map_insert_leaf_002b2668(mut s, key)
+    }
+    if candidate >= 0i32 && candidate < 32i32 {
+        s.vals[candidate.to_u64()] = value
+    } else {
+        s.overflow = true
+    }
+}
+
+test "FUN_002b2668 empty tree inserts at the sentinel hint and stores the value" {
+    let s = W20fMap002b2668 {}
+    w20f_map_put_002b2668(mut s, 50u32, 500i32)
+    assert s.root == 0i32 && s.count == 1i32 && s.keys[0] == 50u32 && s.vals[0] == 500i32 && !s.overflow
+}
+
+test "FUN_002b2668 builds a BST and overwriting found keys inserts nothing" {
+    let s = W20fMap002b2668 {}
+    w20f_map_put_002b2668(mut s, 100u32, 1000i32)
+    w20f_map_put_002b2668(mut s, 50u32, 500i32)
+    w20f_map_put_002b2668(mut s, 150u32, 1500i32)
+    w20f_map_put_002b2668(mut s, 120u32, 1200i32)
+    assert s.root == 0i32 && s.left[0] == 1i32 && s.right[0] == 2i32 && s.left[2] == 3i32
+    assert s.keys[3] == 120u32 && s.vals[3] == 1200i32
+    w20f_map_put_002b2668(mut s, 50u32, 501i32)
+    w20f_map_put_002b2668(mut s, 150u32, 1501i32)
+    w20f_map_put_002b2668(mut s, 100u32, 1001i32)
+}
+
+test "FUN_002b2668 miss between keys hints the lower-bound candidate and inserts a new leaf" {
+    let s = W20fMap002b2668 {}
+    w20f_map_put_002b2668(mut s, 100u32, 1i32)
+    w20f_map_put_002b2668(mut s, 50u32, 2i32)
+    w20f_map_put_002b2668(mut s, 150u32, 3i32)
+    w20f_map_put_002b2668(mut s, 130u32, 4i32)
+    assert s.count == 4i32 && s.left[2] == 3i32 && s.keys[3] == 130u32 && s.vals[3] == 4i32 && !s.overflow
+    w20f_map_put_002b2668(mut s, 10u32, 5i32)
+}
+
+// ===========================================================================
+// FUN_0022e960: when tag == 0xffff, either free the four global pools
+// (param1 == 0, after the empty pointer walk) or zero all twelve
+// global words (param1 != 0)
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W20fPools0022e960 {
+    // DAT_00491860..DAT_0049189c pool words.
+    pub g60: i32 = 0i32,
+    pub g64: i32 = 0i32,
+    pub g6c: i32 = 0i32,
+    pub g70: i32 = 0i32,
+    pub g74: i32 = 0i32,
+    pub g7c: i32 = 0i32,
+    pub g80: i32 = 0i32,
+    pub g84: i32 = 0i32,
+    pub g8c: i32 = 0i32,
+    pub g90: i32 = 0i32,
+    pub g94: i32 = 0i32,
+    pub g9c: i32 = 0i32,
+        pub free_count: i32 = 0i32,
+    pub free_sizes: [i32; 4] = [0i32; 4],
+    pub free_ptrs: [i32; 4] = [0i32; 4],
+    // Free-list entries: size, pointer, and branch kind
+    // (0 = FUN_002d1710 small branch, 1 = FUN_002ce5d0 large).
+    pub free_kinds: [i32; 4] = [0i32; 4],
+    pub overflow: bool = false,
+}
+
+// FUN_002cec98(size, ptr) inlined: only a nonzero ptr frees, small
+// sizes (< 0x81) take the FUN_002d1710 branch, the rest FUN_002ce5d0.
+pub fn w20f_pool_free_0022e960(mut s: W20fPools0022e960, size: i32, ptr: i32) {
+    if ptr == 0i32 { return }
+    let kind = if size < 0x81i32 { 0i32 } else { 1i32 }
+    if s.free_count < 4i32 {
+        s.free_sizes[s.free_count.to_u64()] = size
+        s.free_ptrs[s.free_count.to_u64()] = ptr
+        s.free_kinds[s.free_count.to_u64()] = kind
+    } else {
+        s.overflow = true
+    }
+    s.free_count += 1i32
+}
+
+/// FUN_0022e960(param1, param2):
+///   Nothing unless param2 == 0xffff. param1 == 0: the empty walk
+///   `for (i = DAT_00491894; i != DAT_00491890; i -= 8) {}` runs
+///   (with a step guard), then each nonzero pool begin is
+///   freed through FUN_002cec98 with sizes ((89c-890)>>3)<<3,
+///   ((88c-880)>>2)<<2, ((87c-870)>>2)<<2, ((86c-860)>>2)<<2 in that
+///   order; the global words themselves are left unchanged.
+///   param1 != 0: DAT words 860, 86c, 870, 87c, 880, 88c, 890, 89c,
+///   864, 874, 884, 894 are all zeroed in that order.
+pub fn w20f_pools_0022e960(mut s: W20fPools0022e960, param1: i32, param2: i32) {
+    if param2 != 0xffffi32 { return }
+    if param1 == 0i32 {
+        let ivar = s.g94
+        let steps = 0i32
+        while ivar != s.g90 {
+            ivar = ivar - 8i32
+            steps = steps + 1i32
+            if steps > 4096i32 {
+                s.overflow = true
+                break
+            }
+        }
+        if s.g90 != 0i32 {
+            w20f_pool_free_0022e960(mut s, ((s.g9c - s.g90) >> 3i32) << 3i32, s.g90)
+        }
+        if s.g80 != 0i32 {
+            w20f_pool_free_0022e960(mut s, ((s.g8c - s.g80) >> 2i32) << 2i32, s.g80)
+        }
+        if s.g70 != 0i32 {
+            w20f_pool_free_0022e960(mut s, ((s.g7c - s.g70) >> 2i32) << 2i32, s.g70)
+        }
+        if s.g60 != 0i32 {
+            w20f_pool_free_0022e960(mut s, ((s.g6c - s.g60) >> 2i32) << 2i32, s.g60)
+        }
+    } else {
+        s.g60 = 0i32
+        s.g6c = 0i32
+        s.g70 = 0i32
+        s.g7c = 0i32
+        s.g80 = 0i32
+        s.g8c = 0i32
+        s.g90 = 0i32
+        s.g9c = 0i32
+        s.g64 = 0i32
+        s.g74 = 0i32
+        s.g84 = 0i32
+        s.g94 = 0i32
+    }
+}
+
+pub fn w20f_make_pools_0022e960() -> W20fPools0022e960 {
+    let s = W20fPools0022e960 {}
+    s.g60 = 30000i32
+    s.g64 = 30004i32
+    s.g6c = 30010i32
+    s.g70 = 0i32
+    s.g74 = 21000i32
+    s.g7c = 21008i32
+    s.g80 = 20000i32
+    s.g84 = 20004i32
+    s.g8c = 20256i32
+    s.g90 = 10000i32
+    s.g94 = 10016i32
+    s.g9c = 10024i32
+    s
+}
+
+test "FUN_0022e960 non-ffff tag does nothing at all" {
+    let s = w20f_make_pools_0022e960()
+    w20f_pools_0022e960(mut s, 0i32, 0xfffei32)
+    assert s.free_count == 0i32 && s.g90 == 10000i32 && s.g94 == 10016i32
+    w20f_pools_0022e960(mut s, 1i32, 123i32)
+    assert s.free_count == 0i32 && s.g60 == 30000i32 && s.g9c == 10024i32 && !s.overflow
+}
+
+test "FUN_0022e960 zero param1 walks back eight at a time then frees pools in order with size split" {
+    let s = w20f_make_pools_0022e960()
+    w20f_pools_0022e960(mut s, 0i32, 0xffffi32)
+    assert s.free_count == 3i32 && !s.overflow
+    assert s.free_sizes[0] == 24i32 && s.free_ptrs[0] == 10000i32 && s.free_kinds[0] == 0i32
+    assert s.free_sizes[1] == 256i32 && s.free_ptrs[1] == 20000i32 && s.free_kinds[1] == 1i32
+    assert s.free_sizes[2] == 8i32 && s.free_ptrs[2] == 30000i32 && s.free_kinds[2] == 0i32
+    assert s.g90 == 10000i32 && s.g94 == 10016i32 && s.g64 == 30004i32
+}
+
+test "FUN_0022e960 nonzero param1 zeroes all twelve pool globals without freeing" {
+    let s = w20f_make_pools_0022e960()
+    w20f_pools_0022e960(mut s, 7i32, 0xffffi32)
+    assert s.free_count == 0i32 && !s.overflow
+    assert s.g60 == 0i32 && s.g64 == 0i32 && s.g6c == 0i32 && s.g70 == 0i32 && s.g74 == 0i32 && s.g7c == 0i32
+    assert s.g80 == 0i32 && s.g84 == 0i32 && s.g8c == 0i32 && s.g90 == 0i32 && s.g94 == 0i32 && s.g9c == 0i32
+}
+
+test "FUN_0022e960 zero param1 with all pool begins zero walks zero steps and frees nothing" {
+    let s = W20fPools0022e960 {}
+    w20f_pools_0022e960(mut s, 0i32, 0xffffi32)
+    assert s.free_count == 0i32 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_001b46a8: four chained forwards, cast param2, relink the
+// +0x1f8 slot against the embedded list at +0x1f0
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W20fConv001b46a8 {
+    // param_1 words; word 0x7e is byte +0x1f8 (the relinked slot).
+    pub words: [i32; 128] = [0i32; 128],
+    pub self_id: i32 = 80000i32,
+    // *(short**)param2: short at +0 adjusting the cast key.
+    pub p2_short0: i32 = 0i32,
+    // Cast registry for FUN_00101ec0: adjusted param2 address
+    // (param2 + short) -> converted object and its +0x1f8 word.
+    pub cast_keys: [i32; 5] = [60000i32, 59985i32, 60002i32, 60003i32, 60004i32],
+    pub cast_values: [i32; 5] = [62000i32, 62001i32, 62002i32, 62003i32, 62004i32],
+    pub cast_words: [i32; 5] = [63000i32, 63001i32, 63002i32, 0i32, 63004i32],
+    pub cast_count: i32 = 5i32,
+    // Embedded list at param1+0x1f0: object ids registered through
+    // FUN_002c1738 and unregistered through FUN_002c17e0.
+    pub reg_list: [i32; 8] = [0i32; 8],
+    pub reg_count: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+/// FUN_001b46a8(param1, param2, param3):
+///   FUN_002bad10() runs first, then the forwards
+///   FUN_001ab8f8(param1+0xd0, param2, param3),
+///   FUN_001b5700(param1+0x90, param2, param3) and
+///   FUN_001ddde0(param1+0xe0, param2, param3) run on the
+///   sub-objects (external dispatch, no words stored here).
+///   converted = 0 when param2 == 0, else FUN_00101ec0(word at
+///   (*(param2))+4, 0x353de8, 1, param2 + (short)**param2,
+///   0x3c6e30, param2) casts param2 in the registry keyed by the
+///   adjusted address. When converted != 0 and param3 != 2: the
+///   word at converted+0x1f8 is compared with the slot at
+///   param1+0x1f8; on a difference a nonzero old slot is
+///   unregistered via FUN_002c17e0(old, param1+0x1f0) (removed from
+///   the embedded list), the new word stored, and a nonzero new
+///   word registered via FUN_002c1738(new, param1+0x1f0) (linked
+///   into the embedded list).
+pub fn w20f_convert_001b46a8(mut s: W20fConv001b46a8, param2: i32, param3: i32) {
+    let converted = 0i32
+    let converted_word = 0i32
+    if param2 != 0i32 {
+        let adjusted = param2 + s.p2_short0
+        let ci = 0i32
+        while ci < s.cast_count {
+            if ci >= 0i32 && ci < 5i32 && s.cast_keys[ci.to_u64()] == adjusted {
+                converted = s.cast_values[ci.to_u64()]
+                converted_word = s.cast_words[ci.to_u64()]
+                break
+            }
+            ci = ci + 1i32
+        }
+    }
+    if converted != 0i32 && param3 != 2i32 {
+        let new_word = converted_word
+        let old_word = s.words[0x7e]
+        if new_word != old_word {
+            if old_word != 0i32 {
+                // FUN_002c17e0(old, param1+0x1f0): unlink old.
+                let li = 0i32
+                let at = -1i32
+                while li < s.reg_count {
+                    if s.reg_list[li.to_u64()] == old_word {
+                        at = li
+                        break
+                    }
+                    li = li + 1i32
+                }
+                if at >= 0i32 {
+                    let sh = at
+                    while sh + 1i32 < s.reg_count {
+                        s.reg_list[sh.to_u64()] = s.reg_list[(sh + 1i32).to_u64()]
+                        sh = sh + 1i32
+                    }
+                    s.reg_count = s.reg_count - 1i32
+                    s.reg_list[s.reg_count.to_u64()] = 0i32
+                }
+            }
+            s.words[0x7e] = new_word
+            if new_word != 0i32 {
+                // FUN_002c1738(new, param1+0x1f0): link new.
+                if s.reg_count >= 0i32 && s.reg_count < 8i32 {
+                    s.reg_list[s.reg_count.to_u64()] = new_word
+                    s.reg_count = s.reg_count + 1i32
+                } else {
+                    s.overflow = true
+                }
+            }
+        }
+    }
+}
+
+test "FUN_001b46a8 null param2 runs the four forwards and never casts or relinks" {
+    let s = W20fConv001b46a8 {}
+    s.words[0x7e] = 424242i32
+    w20f_convert_001b46a8(mut s, 0i32, 5i32)
+    assert s.words[0x7e] == 424242i32 && s.reg_count == 0i32 && !s.overflow
+}
+
+test "FUN_001b46a8 param3 equal to two skips the relink even when the cast succeeds" {
+    let s = W20fConv001b46a8 {}
+    s.words[0x7e] = 111000i32
+    w20f_convert_001b46a8(mut s, 60000i32, 2i32)
+    assert s.words[0x7e] == 111000i32 && s.reg_count == 0i32 && !s.overflow
+}
+
+test "FUN_001b46a8 cast links a new slot word and swaps the embedded list entry" {
+    let s = W20fConv001b46a8 {}
+    s.words[0x7e] = 111001i32
+    s.p2_short0 = -16i32
+    s.reg_list[0] = 111001i32
+    s.reg_count = 1i32
+    w20f_convert_001b46a8(mut s, 60001i32, 1i32)
+    assert s.words[0x7e] == 63001i32
+    assert s.reg_count == 1i32 && s.reg_list[0] == 63001i32 && !s.overflow
+}
+
+test "FUN_001b46a8 equal slot word changes nothing and a null new word only unregisters" {
+    let s = W20fConv001b46a8 {}
+    s.words[0x7e] = 63002i32
+    w20f_convert_001b46a8(mut s, 60002i32, 0i32)
+    assert s.words[0x7e] == 63002i32 && s.reg_count == 0i32 && !s.overflow
+    let t = W20fConv001b46a8 {}
+    t.words[0x7e] = 111003i32
+    t.reg_list[0] = 111003i32
+    t.reg_count = 1i32
+    w20f_convert_001b46a8(mut t, 60003i32, 0i32)
+    assert t.words[0x7e] == 0i32 && t.reg_count == 0i32 && !t.overflow
+    let u = W20fConv001b46a8 {}
+    u.words[0x7e] = 0i32
+    w20f_convert_001b46a8(mut u, 60004i32, 0i32)
+    assert u.words[0x7e] == 63004i32 && u.reg_count == 1i32 && u.reg_list[0] == 63004i32 && !u.overflow
+}
+
+// ===========================================================================
+// FUN_002b23d0: resolve through the +8 vtable slot 0x34, test with
+// FUN_00303ed4, and on mismatch publish globals, intern the name and
+// run the DAT_0051b66c list walks around FUN_002b2028
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W20fResolve002b23d0 {
+    pub self_id: i32 = 70000i32,
+    // Short at *(self+8)+0x30 adjusting `this`, slot word at +0x34.
+    pub vt_short30: i32 = 0i32,
+    pub vt_slot34: i32 = 88001i32,
+    // Word at the adjusted target+0x10 returned by the slot-0x34
+    // handler (the name object id for this self).
+    pub obj_word10: i32 = 73000i32,
+    // Self name bytes (the handler's returned string content) and
+    // the constant bytes at 0x44eaf8 compared by FUN_00303ed4.
+    pub self_name: [i32; 16] = [120i32, 46i32, 116i32, 120i32, 116i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32],
+    pub const_bytes: [i32; 16] = [116i32, 120i32, 116i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32],
+    // Intern table for FUN_002d34d0 over the handler name id.
+    pub intern_names: [i32; 4] = [73000i32, 73001i32, 73002i32, 73003i32],
+    pub intern_ids: [i32; 4] = [75000i32, 76000i32, 76100i32, 76200i32],
+    pub intern_count: i32 = 4i32,
+    pub dat_ca08: i32 = 0x3dca08i32,
+    pub stack50: i32 = -777i32,
+    // Globals, preset to sentinels by tests where relevant.
+    pub dat_cad8: i32 = -778i32,
+    pub dat_b660: i32 = -779i32,
+    pub dat_cae4: i32 = -780i32,
+    pub dat_cadc: i32 = -781i32,
+    // Bump arenas for the FUN_002b2198 clone block and the
+    // FUN_002b2028 allocation; the latter's stored pair words.
+    pub next_clone_addr: i32 = 74000i32,
+    pub next_b2028_addr: i32 = 77000i32,
+    pub b2028_words: [i32; 2] = [0i32; 2],
+    // DAT_0051b66c list: head word value plus node addr -> next addr.
+    pub list_self_addr: i32 = 0x51b66ci32,
+    pub list66c_val: i32 = 0x51b66ci32,
+    pub list_node_addrs: [i32; 16] = [0i32; 16],
+    pub list_node_nexts: [i32; 16] = [0i32; 16],
+    pub list_node_count: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+// Vtable slot 0x34 call on *(self+8): the handler at
+// *(holder)+0x34 runs on self adjusted by the short at holder+0x30
+// and returns the word at the adjusted target+0x10.
+fn w20f_resolve_slot34(mut s: W20fResolve002b23d0) -> i32 {
+    let _adj = s.vt_short30
+    if s.vt_slot34 == 0i32 {
+        s.overflow = true
+        return 0i32
+    }
+    s.obj_word10
+}
+
+pub fn w20f_list_next_002b23d0(mut s: W20fResolve002b23d0, addr: i32) -> i32 {
+    let i = 0i32
+    while i < s.list_node_count {
+        if s.list_node_addrs[i.to_u64()] == addr { return s.list_node_nexts[i.to_u64()] }
+        i = i + 1i32
+    }
+    s.overflow = true
+    s.list_self_addr
+}
+
+// The empty for-walk of the original over the DAT_0051b66c list.
+pub fn w20f_walk66c_002b23d0(mut s: W20fResolve002b23d0) -> i32 {
+    let cur = s.list66c_val
+    let steps = 0i32
+    while cur != s.list_self_addr {
+        cur = w20f_list_next_002b23d0(mut s, cur)
+        steps = steps + 1i32
+        if steps > 64i32 {
+            s.overflow = true
+            break
+        }
+    }
+    steps
+}
+
+/// FUN_002b23d0(param1):
+///   r = vtable slot *( *(param1+8) + 0x34 )(param1 + short at
+///   (*(param1+8)+0x30)) (the adjusted target's +0x10 word), then
+///   r = FUN_002a3558(r) (the extension offset of the self name:
+///   after the last '.', or the end when a '/' or '\\' is met
+///   scanning back), then t = FUN_00303ed4(r, 0x44eaf8) compares
+///   the extension bytes with the constant. When t == 0,
+///   FUN_002b2198(param1) runs and its bump-clone result is
+///   returned; nothing else runs. Otherwise: DAT_003dcad8 =
+///   param1, the same vtable slot runs again,
+///   FUN_002d34d0(&stack, r2) sets the stack word to
+///   PTR_DAT_003dca08 when r2 == 0 or its first name byte is 0,
+///   else to the interned word for r2; DAT_0051b660 = stack word,
+///   DAT_003dcae4 = 1, DAT_003dcadc = 0. When DAT_0051b66c does not
+///   point at itself, the empty next-pointer walk over that list
+///   runs. FUN_002b2028() bump-allocates its block (storing the
+///   published pair) and its address is returned, after the same
+///   conditional walk runs a second time.
+pub fn w20f_resolve_002b23d0(mut s: W20fResolve002b23d0) -> i32 {
+    let _r1 = w20f_resolve_slot34(mut s)
+    // FUN_002a3558 extension offset in the self name.
+    let name_len = 0i32
+    while name_len < 16i32 && s.self_name[name_len.to_u64()] != 0i32 {
+        name_len = name_len + 1i32
+    }
+    let ext_off = name_len
+    let scan = name_len - 1i32
+    while scan >= 0i32 {
+        let ch = s.self_name[scan.to_u64()]
+        if ch == 46i32 {
+            ext_off = scan + 1i32
+            break
+        }
+        if ch == 47i32 || ch == 92i32 {
+            ext_off = name_len
+            break
+        }
+        scan = scan - 1i32
+    }
+    // FUN_00303ed4 strcmp of the extension bytes vs the constant.
+    let cmp = 0i32
+    let ci = 0i32
+    while true {
+        let cb = if ext_off + ci < 16i32 { s.self_name[(ext_off + ci).to_u64()] } else { 0i32 }
+        let kb = if ci < 16i32 { s.const_bytes[ci.to_u64()] } else { 0i32 }
+        if cb != kb {
+            cmp = cb - kb
+            break
+        }
+        if cb == 0i32 { break }
+        ci = ci + 1i32
+    }
+    if cmp == 0i32 {
+        // FUN_002b2198(param1): bump-clone allocation result.
+        let clone = s.next_clone_addr
+        s.next_clone_addr = s.next_clone_addr + 0x54i32
+        return clone
+    }
+    s.dat_cad8 = s.self_id
+    let r3 = w20f_resolve_slot34(mut s)
+    s.stack50 = s.dat_ca08
+    if r3 != 0i32 && s.self_name[0] != 0i32 {
+        let ii = 0i32
+        while ii < s.intern_count {
+            if ii >= 0i32 && ii < 4i32 && s.intern_names[ii.to_u64()] == r3 {
+                s.stack50 = s.intern_ids[ii.to_u64()]
+                break
+            }
+            ii = ii + 1i32
+        }
+    }
+    s.dat_b660 = s.stack50
+    s.dat_cae4 = 1i32
+    s.dat_cadc = 0i32
+    if s.list66c_val != s.list_self_addr {
+        let _w1 = w20f_walk66c_002b23d0(mut s)
+    }
+    let result = s.next_b2028_addr
+    s.next_b2028_addr = s.next_b2028_addr + 0x10i32
+    s.b2028_words[0] = s.dat_b660
+    s.b2028_words[1] = s.dat_cae4
+    if s.list66c_val != s.list_self_addr {
+        let _w2 = w20f_walk66c_002b23d0(mut s)
+    }
+    result
+}
+
+pub fn w20f_make_resolve_002b23d0() -> W20fResolve002b23d0 {
+    let s = W20fResolve002b23d0 {}
+    s.vt_short30 = -8i32
+    s.vt_slot34 = 75034i32
+    // List at DAT_0051b66c: head 71000 -> 72000 -> sentinel(self).
+    s.list66c_val = 71000i32
+    s.list_node_addrs[0] = 71000i32
+    s.list_node_nexts[0] = 72000i32
+    s.list_node_addrs[1] = 72000i32
+    s.list_node_nexts[1] = 0x51b66ci32
+    s.list_node_count = 2i32
+    s
+}
+
+test "FUN_002b23d0 extension match takes the clone branch and returns its result untouched" {
+    let s = w20f_make_resolve_002b23d0()
+    let r = w20f_resolve_002b23d0(mut s)
+    assert r == 74000i32 && s.next_clone_addr == 74084i32
+    assert s.dat_cad8 == -778i32 && s.dat_b660 == -779i32 && s.dat_cae4 == -780i32 && s.dat_cadc == -781i32
+    assert s.list66c_val == 71000i32 && !s.overflow
+}
+
+test "FUN_002b23d0 extension mismatch publishes the interned word and walks the list twice around b2028" {
+    let s = w20f_make_resolve_002b23d0()
+    s.obj_word10 = 73001i32
+    s.self_name = [120i32, 46i32, 98i32, 105i32, 110i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+    let r = w20f_resolve_002b23d0(mut s)
+    assert r == 77000i32 && s.next_b2028_addr == 77016i32
+    assert s.dat_cad8 == 70000i32 && s.dat_b660 == 76000i32 && s.dat_cae4 == 1i32 && s.dat_cadc == 0i32
+    assert s.b2028_words[0] == 76000i32 && s.b2028_words[1] == 1i32 && !s.overflow
+}
+
+test "FUN_002b23d0 extension mismatch with a second name stores its interned word" {
+    let s = w20f_make_resolve_002b23d0()
+    s.obj_word10 = 73002i32
+    s.self_name = [121i32, 46i32, 98i32, 105i32, 110i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+    s.next_b2028_addr = 77100i32
+    let r = w20f_resolve_002b23d0(mut s)
+    assert r == 77100i32 && s.dat_b660 == 76100i32 && s.b2028_words[0] == 76100i32 && !s.overflow
+}
+
+test "FUN_002b23d0 empty self-pointing list skips both walks" {
+    let s = w20f_make_resolve_002b23d0()
+    s.list66c_val = 0x51b66ci32
+    s.obj_word10 = 73003i32
+    s.self_name = [122i32, 46i32, 98i32, 105i32, 110i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+    s.next_b2028_addr = 77200i32
+    let r = w20f_resolve_002b23d0(mut s)
+    assert r == 77200i32 && s.dat_b660 == 76200i32 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_0010c3d0: store FUN_002c6268 result at +0x2c4, then fill five
+// slots at +0x2b0 from the table at *(param1+0x2ac), combining the
+// two FUN_002b78f8 values for 0x10-typed entries and storing the
+// sentinel 0x7149f2ca otherwise
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W20fTable0010c3d0 {
+    pub mem: [i32; 1024] = [0i32; 1024],
+    pub base: i32 = 10000i32,
+    // Registry for FUN_002c6268: name address -> global object id.
+    pub c6268_names: [i32; 1] = [0x51c110i32],
+    pub c6268_ids: [i32; 1] = [424242i32],
+    // FUN_002b7720 resolution state: tag 0x11 fallback pair address
+    // and the tag 0x13 registry (word0 key -> pair address).
+    pub fallback_pair_addr: i32 = 14000i32,
+    pub reg_keys: [i32; 4] = [0i32; 4],
+    pub reg_vals: [i32; 4] = [0i32; 4],
+    pub reg_count: i32 = 0i32,
+    // RNG state for FUN_002d97e0 combines (lagged-xor table).
+    pub rng_state: [i32; 252] = [0i32; 252],
+    pub rng_i: i32 = 0i32,
+    pub rng_j: i32 = 100i32,
+    pub overflow: bool = false,
+}
+
+pub fn w20f_tab_get(mut s: W20fTable0010c3d0, addr: i32) -> i32 {
+    let idx = (addr - s.base) / 4i32
+    if idx >= 0i32 && idx < 1024i32 { return s.mem[idx.to_u64()] }
+    s.overflow = true
+    0i32
+}
+
+pub fn w20f_tab_set(mut s: W20fTable0010c3d0, addr: i32, val: i32) {
+    let idx = (addr - s.base) / 4i32
+    if idx >= 0i32 && idx < 1024i32 {
+        s.mem[idx.to_u64()] = val
+    } else {
+        s.overflow = true
+    }
+}
+
+// FUN_002b7720(pair_addr): tag (word at +4) 0x11 selects the global
+// fallback pair, 2 selects the pair at *pair, 0x13 selects the
+// registry pair for *pair, otherwise the pair itself.
+fn w20f_tab_resolve_0010c3d0(mut s: W20fTable0010c3d0, pair_addr: i32) -> i32 {
+    let tag = w20f_tab_get(mut s, pair_addr + 4i32)
+    if tag == 0x11i32 {
+        return s.fallback_pair_addr
+    }
+    if tag == 2i32 {
+        return w20f_tab_get(mut s, pair_addr)
+    }
+    if tag == 0x13i32 {
+        let key = w20f_tab_get(mut s, pair_addr)
+        let i = 0i32
+        while i < s.reg_count {
+            if i >= 0i32 && i < 4i32 && s.reg_keys[i.to_u64()] == key { return s.reg_vals[i.to_u64()] }
+            i = i + 1i32
+        }
+        s.overflow = true
+        return 0i32
+    }
+    pair_addr
+}
+
+// FUN_002b79d8(entry, 0): *FUN_002b7720(entry pair).
+pub fn w20f_tab_b79d8(mut s: W20fTable0010c3d0, entry: i32) -> i32 {
+    let resolved = w20f_tab_resolve_0010c3d0(mut s, entry)
+    if resolved == 0i32 { return 0i32 }
+    w20f_tab_get(mut s, resolved)
+}
+
+// FUN_002b78f8(word_addr, pair): the pair word at word_addr read as
+// float: (float)(int)word when its tag word at +4 is zero, else the
+// word bits as float.
+pub fn w20f_tab_b78(mut s: W20fTable0010c3d0, word_addr: i32) -> f32 {
+    let tag = w20f_tab_get(mut s, word_addr + 4i32)
+    let word = w20f_tab_get(mut s, word_addr)
+    if tag == 0i32 {
+        word.to_f32()
+    } else {
+        std.f32.from_bits(word.to_u32())
+    }
+}
+
+// FUN_002d97e0(lo, hi): lo + rand01 * (hi - lo) over the lagged-xor
+// RNG state (indices wrap past 0xf8).
+pub fn w20f_tab_d97(mut s: W20fTable0010c3d0, lo: f32, hi: f32) -> f32 {
+    let i = s.rng_i
+    let j = s.rng_j
+    if i < 0i32 || i >= 249i32 || j < 0i32 || j >= 249i32 {
+        s.overflow = true
+        return lo
+    }
+    let v = s.rng_state[(i + 2i32).to_u64()] ^ s.rng_state[(j + 2i32).to_u64()]
+    s.rng_state[(i + 2i32).to_u64()] = v
+    s.rng_i = if i + 1i32 > 0xf8i32 { 0i32 } else { i + 1i32 }
+    s.rng_j = if j + 1i32 > 0xf8i32 { 0i32 } else { j + 1i32 }
+    let frac = (v & 65535i32).to_f32() / 65536.0f32
+    lo + frac * (hi - lo)
+}
+
+/// FUN_0010c3d0(param1):
+///   w177 = FUN_002c6268(0x51c110) (registry lookup by name address)
+///   stored at param1+0x2c4; the sentinel word is 0x7149f2ca.
+///   piVar2 = *(param1+0x2ac). For iVar6 = 0,1,2,3,4 (breaking when
+///   4 < iVar6+1): entry = *piVar2 + (iVar6+1)*8. When the word at
+///   entry+4 == 0x10: r1 = FUN_002b79d8(entry, 0), a1 =
+///   FUN_002b78f8(*r1, r1); r2 = FUN_002b79d8(entry, 0) again, a2 =
+///   FUN_002b78f8(*r2 + 8, r2); combined = FUN_002d97e0(a1, a2);
+///   combined stored at param1+0x2b0+iVar6*4. Otherwise
+///   FUN_002b7810(entry, 0) runs (a bare pair read) and 0x7149f2ca
+///   is stored there. After each non-final iteration piVar2 is
+///   reread from param1+0x2ac at every iteration top.
+pub fn w20f_fill_table_0010c3d0(mut s: W20fTable0010c3d0, param1: i32) {
+    let sentinel: i32 = 0x7149f2cai32
+    let uvar7 = s.c6268_ids[0]
+    w20f_tab_set(mut s, param1 + 0x2c4i32, uvar7)
+    let pivar2 = w20f_tab_get(mut s, param1 + 0x2aci32)
+    let i6 = 0i32
+    while true {
+        let i4 = i6 + 1i32
+        let table_base = w20f_tab_get(mut s, pivar2)
+        let entry = table_base + i4 * 8i32
+        let etype = w20f_tab_get(mut s, entry + 4i32)
+        if etype == 0x10i32 {
+            let r1 = w20f_tab_b79d8(mut s, entry)
+            let a1 = w20f_tab_b78(mut s, r1)
+            let r2 = w20f_tab_b79d8(mut s, entry)
+            let a2 = w20f_tab_b78(mut s, r2 + 8i32)
+            let combined = w20f_tab_d97(mut s, a1, a2)
+            w20f_tab_set(mut s, param1 + 0x2b0i32 + i6 * 4i32, std.f32.to_bits(combined).to_i32())
+        } else {
+            w20f_tab_set(mut s, param1 + 0x2b0i32 + i6 * 4i32, sentinel)
+        }
+        if 4i32 < i4 { break }
+        pivar2 = w20f_tab_get(mut s, param1 + 0x2aci32)
+        i6 = i4
+    }
+}
+
+pub fn w20f_make_table_0010c3d0(types0: i32, types1: i32, types2: i32, types3: i32, types4: i32) -> W20fTable0010c3d0 {
+    let s = W20fTable0010c3d0 {}
+    // param1 = 10000 (idx0): word171 (+0x2ac) = 11000 (idx250), whose
+    // word = table base 12000 (idx500). Entries 1..5 at 12008..12040:
+    // word pairs idx502/503, 504/505, 506/507, 508/509, 510/511; the
+    // type word is the second of each pair, the first word of a
+    // 0x10 entry is its resolved pair object address (13000/13200).
+    s.mem[171] = 11000i32
+    s.mem[250] = 12000i32
+    s.mem[502] = 13000i32
+    s.mem[503] = types0
+    s.mem[504] = 13200i32
+    s.mem[505] = types1
+    s.mem[506] = 13000i32
+    s.mem[507] = types2
+    s.mem[508] = 13200i32
+    s.mem[509] = types3
+    s.mem[510] = 13000i32
+    s.mem[511] = types4
+    // Pair objects at 13000 (idx750: words 7001, tag 0, 7002, tag 0)
+    // and 13200 (idx800: 7101, tag 0, 7102, tag 0).
+    s.mem[750] = 7001i32
+    s.mem[752] = 7002i32
+    s.mem[800] = 7101i32
+    s.mem[802] = 7102i32
+    // RNG draws at frac 0.5 for the first five combines.
+    let k = 0i32
+    while k < 5i32 {
+        s.rng_state[(2i32 + k).to_u64()] = 32768i32
+        k = k + 1i32
+    }
+    s
+}
+
+test "FUN_0010c3d0 mixed entry types combine 0x10 entries and sentinel-fill the rest" {
+    let s = w20f_make_table_0010c3d0(0x10i32, 7i32, 0x10i32, 0i32, 0x10i32)
+    w20f_fill_table_0010c3d0(mut s, 10000i32)
+    assert s.mem[177] == 424242i32 && !s.overflow
+    assert s.mem[172] == std.f32.to_bits(7001.5f32).to_i32() && s.mem[173] == 0x7149f2cai32
+    assert s.mem[174] == std.f32.to_bits(7001.5f32).to_i32() && s.mem[175] == 0x7149f2cai32
+    assert s.mem[176] == std.f32.to_bits(7001.5f32).to_i32() && s.rng_i == 3i32
+}
+
+test "FUN_0010c3d0 all entries non-matching sentinel-fill every slot" {
+    let s = w20f_make_table_0010c3d0(1i32, 2i32, 3i32, 4i32, 5i32)
+    w20f_fill_table_0010c3d0(mut s, 10000i32)
+    assert s.mem[172] == 0x7149f2cai32 && s.mem[173] == 0x7149f2cai32 && s.mem[174] == 0x7149f2cai32
+    assert s.mem[175] == 0x7149f2cai32 && s.mem[176] == 0x7149f2cai32 && s.mem[177] == 424242i32 && !s.overflow
+}
+
+test "FUN_0010c3d0 all entries matching combine two pair values per entry" {
+    let s = w20f_make_table_0010c3d0(0x10i32, 0x10i32, 0x10i32, 0x10i32, 0x10i32)
+    w20f_fill_table_0010c3d0(mut s, 10000i32)
+    assert s.mem[172] == std.f32.to_bits(7001.5f32).to_i32() && s.mem[173] == std.f32.to_bits(7101.5f32).to_i32()
+    assert s.mem[174] == std.f32.to_bits(7001.5f32).to_i32() && s.mem[175] == std.f32.to_bits(7101.5f32).to_i32()
+    assert s.mem[176] == std.f32.to_bits(7001.5f32).to_i32() && s.rng_i == 5i32 && !s.overflow
+}

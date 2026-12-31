@@ -1,0 +1,945 @@
+namespace gh.draw
+
+pub fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    0xff000000u32 | (b << 16u32) | (g << 8u32) | r
+}
+
+pub fn mix_rgb(a: u32, b: u32, t: i32) -> u32 {
+    let ti = t
+    let inv = 255 - ti
+    let r = (((a & 255u32).to_i32() * inv + (b & 255u32).to_i32() * ti) / 255).to_u32()
+    let g = ((((a >> 8u32) & 255u32).to_i32() * inv + ((b >> 8u32) & 255u32).to_i32() * ti) / 255).to_u32()
+    let bl = ((((a >> 16u32) & 255u32).to_i32() * inv + ((b >> 16u32) & 255u32).to_i32() * ti) / 255).to_u32()
+    0xff000000u32 | (bl << 16u32) | (g << 8u32) | r
+}
+
+pub fn blend_px(dst: u32, src: u32, alpha: u32) -> u32 {
+    if alpha >= 255u32 { return src }
+    if alpha == 0u32 { return dst }
+    let inv = 255u32 - alpha
+    let r = (((dst & 255u32) * inv + (src & 255u32) * alpha) / 255u32) & 255u32
+    let g = ((((dst >> 8u32) & 255u32) * inv + ((src >> 8u32) & 255u32) * alpha) / 255u32) & 255u32
+    let b = ((((dst >> 16u32) & 255u32) * inv + ((src >> 16u32) & 255u32) * alpha) / 255u32) & 255u32
+    0xff000000u32 | (b << 16u32) | (g << 8u32) | r
+}
+
+pub fn clear(mut g: gh.Game, c: u32) {
+    for i in 0..518400u64 {
+        g.fb[i] = c
+    }
+}
+
+pub fn fill_rect(mut g: gh.Game, x: i32, y: i32, w: i32, h: i32, c: u32) {
+    if w <= 0 || h <= 0 { return }
+    let x0 = if x < 0 { 0 } else { x }
+    let y0 = if y < 0 { 0 } else { y }
+    let x1 = if x + w > 960 { 960 } else { x + w }
+    let y1 = if y + h > 540 { 540 } else { y + h }
+    if x0 >= x1 || y0 >= y1 { return }
+    for yy in y0..y1 {
+        let row = (yy * 960).to_u64()
+        for xx in x0..x1 {
+            g.fb[row + xx.to_u64()] = c
+        }
+    }
+}
+
+pub fn fill_rect_a(mut g: gh.Game, x: i32, y: i32, w: i32, h: i32, c: u32, alpha: u32) {
+    if w <= 0 || h <= 0 || alpha == 0u32 { return }
+    let x0 = if x < 0 { 0 } else { x }
+    let y0 = if y < 0 { 0 } else { y }
+    let x1 = if x + w > 960 { 960 } else { x + w }
+    let y1 = if y + h > 540 { 540 } else { y + h }
+    if x0 >= x1 || y0 >= y1 { return }
+    for yy in y0..y1 {
+        let row = (yy * 960).to_u64()
+        for xx in x0..x1 {
+            let idx = row + xx.to_u64()
+            g.fb[idx] = blend_px(g.fb[idx], c, alpha)
+        }
+    }
+}
+
+pub fn vgradient(mut g: gh.Game, y0: i32, y1: i32, top: u32, bot: u32) {
+    let cy0 = if y0 < 0 { 0 } else { y0 }
+    let cy1 = if y1 > 540 { 540 } else { y1 }
+    if cy0 >= cy1 || y1 <= y0 { return }
+    let span = y1 - y0
+    for yy in cy0..cy1 {
+        let t = ((yy - y0) * 255) / span
+        let c = mix_rgb(top, bot, t)
+        let row = (yy * 960).to_u64()
+        for xx in 0..960 {
+            g.fb[row + xx] = c
+        }
+    }
+}
+
+pub fn fill_trap(mut g: gh.Game, y0: i32, y1: i32, xl0: i32, xr0: i32, xl1: i32, xr1: i32, c: u32) {
+    if y1 <= y0 { return }
+    let cy0 = if y0 < 0 { 0 } else { y0 }
+    let cy1 = if y1 > 540 { 540 } else { y1 }
+    if cy0 >= cy1 { return }
+    let span = (y1 - y0).to_f32()
+    for yy in cy0..cy1 {
+        let t = (yy - y0).to_f32() / span
+        let xl = (xl0.to_f32() + (xl1 - xl0).to_f32() * t).to_i32()
+        let xr = (xr0.to_f32() + (xr1 - xr0).to_f32() * t).to_i32()
+        let a = if xl < 0 { 0 } else { xl }
+        let b = if xr > 960 { 960 } else { xr }
+        if a >= b { continue }
+        let row = (yy * 960).to_u64()
+        for xx in a..b {
+            g.fb[row + xx.to_u64()] = c
+        }
+    }
+}
+
+pub fn fill_trap_a(mut g: gh.Game, y0: i32, y1: i32, xl0: i32, xr0: i32, xl1: i32, xr1: i32, c: u32, alpha: u32) {
+    if y1 <= y0 || alpha == 0u32 { return }
+    let cy0 = if y0 < 0 { 0 } else { y0 }
+    let cy1 = if y1 > 540 { 540 } else { y1 }
+    if cy0 >= cy1 { return }
+    let span = (y1 - y0).to_f32()
+    for yy in cy0..cy1 {
+        let t = (yy - y0).to_f32() / span
+        let xl = (xl0.to_f32() + (xl1 - xl0).to_f32() * t).to_i32()
+        let xr = (xr0.to_f32() + (xr1 - xr0).to_f32() * t).to_i32()
+        let a = if xl < 0 { 0 } else { xl }
+        let b = if xr > 960 { 960 } else { xr }
+        if a >= b { continue }
+        let row = (yy * 960).to_u64()
+        for xx in a..b {
+            let idx = row + xx.to_u64()
+            g.fb[idx] = blend_px(g.fb[idx], c, alpha)
+        }
+    }
+}
+
+pub fn fill_circle(mut g: gh.Game, cx: i32, cy: i32, r: i32, c: u32) {
+    if r <= 0 { return }
+    for dy in -r..r {
+        let yy = cy + dy
+        if yy < 0 || yy >= 540 { continue }
+        let q = r * r - dy * dy
+        if q < 0 { continue }
+        let dx = std.u32.isqrt(q.to_u32()).to_i32()
+        let x0 = if cx - dx < 0 { 0 } else { cx - dx }
+        let x1 = if cx + dx > 960 { 960 } else { cx + dx }
+        let row = (yy * 960).to_u64()
+        for xx in x0..x1 {
+            g.fb[row + xx.to_u64()] = c
+        }
+    }
+}
+
+pub fn fill_circle_a(mut g: gh.Game, cx: i32, cy: i32, r: i32, c: u32, alpha: u32) {
+    if r <= 0 || alpha == 0u32 { return }
+    for dy in -r..r {
+        let yy = cy + dy
+        if yy < 0 || yy >= 540 { continue }
+        let q = r * r - dy * dy
+        if q < 0 { continue }
+        let dx = std.u32.isqrt(q.to_u32()).to_i32()
+        let x0 = if cx - dx < 0 { 0 } else { cx - dx }
+        let x1 = if cx + dx > 960 { 960 } else { cx + dx }
+        let row = (yy * 960).to_u64()
+        for xx in x0..x1 {
+            let idx = row + xx.to_u64()
+            g.fb[idx] = blend_px(g.fb[idx], c, alpha)
+        }
+    }
+}
+
+/// Scale an opaque ARGB colour toward black by alpha/255 (feedback fade-out).
+pub fn fade_color(c: u32, alpha: u32) -> u32 {
+    let a = if alpha > 255u32 { 255u32 } else { alpha }
+    let r = ((c & 255u32) * a / 255u32) & 255u32
+    let g = (((c >> 8u32) & 255u32) * a / 255u32) & 255u32
+    let b = (((c >> 16u32) & 255u32) * a / 255u32) & 255u32
+    0xff000000u32 | (b << 16u32) | (g << 8u32) | r
+}
+
+/// Pinhole track camera from the authored `track.cam` in
+/// track.milo_ps2 (eye milo (0.20,-63.22,17.94), forward axis tilted
+/// -6.53deg, vertical FOV 0.410139 rad; verified against
+/// tools/milo_scene.py's perspective renderer). World units are
+/// MiloTrack units: X across the board (track_width 20, lane width 4),
+/// Z along the board (0 at the nowbar, +110 at the horizon_y clip,
+/// -15 at the remove_y clip).
+/// At the port's 960x540 (square pixels, same vertical FOV as the
+/// 640x480 original) the ground-plane projection of that camera is
+/// screen_x = 480 + F*X/(D+Z) with the effective distance
+/// D = 63.218 + 17.942*0.113768/0.993438 ~= 65.27 (eye setback plus
+/// the forward-axis pitch offset in the depth denominator) and
+/// F = (270/tan(0.410139/2))/0.993438 ~= 1306.7. Screen Y is pinned
+/// to the authored camera's ground-plane endpoints at 960x540:
+/// y(0)=483 (nowbar; 429 at 480p, scaled by 540/480) and y(110)=256
+/// (horizon_y clip; 227 at 480p); y(540px) falls at Z~-9 (the remove
+/// clip at -15 is below the screen bottom, as in the original where
+/// the board runs off the frame). gh.scene_render.track_camera()
+/// derives the matching true 3D camera (eye height 17.94, setback
+/// 63.22, focal 1298px, fov_y 0.410) from these constants, so the
+/// 3D meshes and this 2D pinhole stay on one camera.
+pub const TRACK_CAM_D: f32 = 65.27
+pub const TRACK_CAM_F: f32 = 1306.7
+pub const TRACK_CX_PX: i32 = 480
+pub const TRACK_HIT_SCREEN_Y: i32 = 483
+pub const TRACK_TOP_SCREEN_Y: i32 = 256
+pub const TRACK_HORIZON_Z: f32 = 110.0
+pub const TRACK_REMOVE_Z: f32 = -15.0
+pub const TRACK_ALPHA_DIST: f32 = 40.0
+pub const TRACK_WIDTH_WORLD: f32 = 20.0
+pub const TRACK_LANE_WORLD: f32 = 4.0
+
+/// Perspective denominator D+Z (clamped away from the camera singularity;
+/// highway content never goes below Z=-15, so the clamp is only a guard).
+pub fn track_denom(z: f32) -> f32 {
+    let d = TRACK_CAM_D + z
+    if d < 20.0 { 20.0 } else { d }
+}
+
+/// Normalised travel fraction for world Z: 0 at the nowbar (Z=0), 1 at the
+/// horizon (Z=110), negative below the nowbar. This replaces the old
+/// invented `s/(0.45+0.55s)` curve with the pinhole ground-plane form
+/// (1/D - 1/(D+Z)) normalised by its horizon value.
+pub fn track_fraction_for_z(z: f32) -> f32 {
+    let inv_d = 1.0 / TRACK_CAM_D
+    let inv_h = 1.0 / (TRACK_CAM_D + TRACK_HORIZON_Z)
+    (inv_d - 1.0 / track_denom(z)) / (inv_d - inv_h)
+}
+
+/// Screen Y (float) of world Z under the calibrated pinhole.
+pub fn track_project_y_f(z: f32) -> f32 {
+    TRACK_HIT_SCREEN_Y.to_f32() + (TRACK_TOP_SCREEN_Y - TRACK_HIT_SCREEN_Y).to_f32() * track_fraction_for_z(z)
+}
+
+/// Screen Y (truncated) of world Z under the calibrated pinhole.
+pub fn track_project_y(z: f32) -> i32 {
+    track_project_y_f(z).to_i32()
+}
+
+/// Screen X of world X at world Z: 480 + f*X/(D+Z).
+pub fn track_project_x(x: f32, z: f32) -> f32 {
+    TRACK_CX_PX.to_f32() + TRACK_CAM_F * x / track_denom(z)
+}
+
+/// Inverse of track_project_y_f: world Z for a screen Y (fraction form
+/// inverted; Y at/above the top maps toward/past the horizon).
+pub fn track_z_from_y(y: f32) -> f32 {
+    let fr = (TRACK_HIT_SCREEN_Y.to_f32() - y) / (TRACK_HIT_SCREEN_Y - TRACK_TOP_SCREEN_Y).to_f32()
+    let inv_d = 1.0 / TRACK_CAM_D
+    let inv_h = 1.0 / (TRACK_CAM_D + TRACK_HORIZON_Z)
+    let inv = inv_d - fr * (inv_d - inv_h)
+    if inv < 0.0001 { return TRACK_HORIZON_Z }
+    1.0 / inv - TRACK_CAM_D
+}
+
+/// Board half-width in px at world Z (X=+-10): f*10/(D+Z).
+pub fn track_half_width_px(z: f32) -> f32 {
+    TRACK_CAM_F * 10.0 / track_denom(z)
+}
+
+/// One lane width in px at world Z (X width 4): f*4/(D+Z) = half_width/2.5.
+pub fn track_lane_width_px(z: f32) -> f32 {
+    TRACK_CAM_F * TRACK_LANE_WORLD / track_denom(z)
+}
+
+/// Far fade-in factor (track_graphics alpha_dist=40 [DTB]): 0 at the
+/// horizon (Z=110), ramping linearly to 1 at Z=70 and below. The exact
+/// curve is milo-baked [UNK]; linear is the plan §3 reconstruction [INF].
+pub fn track_alpha_fade(z: f32) -> f32 {
+    let a = (TRACK_HORIZON_Z - z) / TRACK_ALPHA_DIST
+    if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a }
+}
+
+/// Perspective fraction for a note's remaining travel: 0 at the hit line,
+/// 1 at the horizon look-ahead edge, where s = delta_ms/lookahead_ms =
+/// Z/110. Notes near the hit line cover screen distance faster than notes
+/// near the horizon, matching the pinhole camera above (this replaces
+/// the previous `s/(0.45+0.55s)` invention; see the updated test values).
+pub fn perspective_fraction(s: f32) -> f32 {
+    let x = if s < -0.2 { -0.2 } else if s > 1.5 { 1.5 } else { s }
+    track_fraction_for_z(x * TRACK_HORIZON_Z)
+}
+
+/// Half-width of an ellipse row dy (0 at centre). Pure helper for receptors.
+pub fn ellipse_half_width(rx: i32, ry: i32, dy: i32) -> i32 {
+    if rx <= 0 || ry <= 0 { return 0 }
+    let ady = if dy < 0 { -dy } else { dy }
+    if ady >= ry { return 0 }
+    let t = ady.to_f32() / ry.to_f32()
+    let q = 1.0 - t * t
+    if q <= 0.0 { return 0 }
+    (rx.to_f32() * std.f32.sqrt(q)).to_i32()
+}
+
+pub fn fill_ellipse(mut g: gh.Game, cx: i32, cy: i32, rx: i32, ry: i32, c: u32) {
+    if rx <= 0 || ry <= 0 { return }
+    for dy in -ry..ry {
+        let yy = cy + dy
+        if yy < 0 || yy >= 540 { continue }
+        let dx = ellipse_half_width(rx, ry, dy)
+        let x0 = if cx - dx < 0 { 0 } else { cx - dx }
+        let x1 = if cx + dx > 960 { 960 } else { cx + dx }
+        if x0 >= x1 { continue }
+        let row = (yy * 960).to_u64()
+        for xx in x0..x1 {
+            g.fb[row + xx.to_u64()] = c
+        }
+    }
+}
+
+pub fn fill_ellipse_a(mut g: gh.Game, cx: i32, cy: i32, rx: i32, ry: i32, c: u32, alpha: u32) {
+    if rx <= 0 || ry <= 0 || alpha == 0u32 { return }
+    for dy in -ry..ry {
+        let yy = cy + dy
+        if yy < 0 || yy >= 540 { continue }
+        let dx = ellipse_half_width(rx, ry, dy)
+        let x0 = if cx - dx < 0 { 0 } else { cx - dx }
+        let x1 = if cx + dx > 960 { 960 } else { cx + dx }
+        if x0 >= x1 { continue }
+        let row = (yy * 960).to_u64()
+        for xx in x0..x1 {
+            let idx = row + xx.to_u64()
+            g.fb[idx] = blend_px(g.fb[idx], c, alpha)
+        }
+    }
+}
+
+/// Elliptical ring (flat fret receptor seen in track perspective).
+pub fn fill_ellipse_ring(mut g: gh.Game, cx: i32, cy: i32, rx: i32, ry: i32, thick: i32, c: u32) {
+    if rx <= 0 || ry <= 0 { return }
+    let th = if thick < 1 { 1 } else { thick }
+    let irx = if rx - th < 0 { 0 } else { rx - th }
+    let iry = if ry - th < 0 { 0 } else { ry - th }
+    for dy in -ry..ry {
+        let yy = cy + dy
+        if yy < 0 || yy >= 540 { continue }
+        let dxo = ellipse_half_width(rx, ry, dy)
+        let dxi = ellipse_half_width(irx, iry, dy)
+        let row = (yy * 960).to_u64()
+        let spans: [i32; 4] = [cx - dxo, cx - dxi, cx + dxi, cx + dxo]
+        let s = 0u64
+        while s < 2u64 {
+            let x0r = spans[s * 2u64]
+            let x1r = spans[s * 2u64 + 1u64]
+            let x0 = if x0r < 0 { 0 } else { x0r }
+            let x1 = if x1r > 960 { 960 } else { x1r }
+            if x0 < x1 {
+                for xx in x0..x1 {
+                    g.fb[row + xx.to_u64()] = c
+                }
+            }
+            s += 1u64
+        }
+    }
+}
+
+pub fn fill_ellipse_ring_a(mut g: gh.Game, cx: i32, cy: i32, rx: i32, ry: i32, thick: i32, c: u32, alpha: u32) {
+    if rx <= 0 || ry <= 0 || alpha == 0u32 { return }
+    let th = if thick < 1 { 1 } else { thick }
+    let irx = if rx - th < 0 { 0 } else { rx - th }
+    let iry = if ry - th < 0 { 0 } else { ry - th }
+    for dy in -ry..ry {
+        let yy = cy + dy
+        if yy < 0 || yy >= 540 { continue }
+        let dxo = ellipse_half_width(rx, ry, dy)
+        let dxi = ellipse_half_width(irx, iry, dy)
+        let row = (yy * 960).to_u64()
+        let spans: [i32; 4] = [cx - dxo, cx - dxi, cx + dxi, cx + dxo]
+        let s = 0u64
+        while s < 2u64 {
+            let x0r = spans[s * 2u64]
+            let x1r = spans[s * 2u64 + 1u64]
+            let x0 = if x0r < 0 { 0 } else { x0r }
+            let x1 = if x1r > 960 { 960 } else { x1r }
+            if x0 < x1 {
+                for xx in x0..x1 {
+                    let idx = row + xx.to_u64()
+                    g.fb[idx] = blend_px(g.fb[idx], c, alpha)
+                }
+            }
+            s += 1u64
+        }
+    }
+}
+
+/// Star polygon vertices: 10 points every 36 degrees starting at the top,
+/// alternating outer (even index) and inner (0.48r, odd index) radii.
+pub fn star_point(i: u32, cx: i32, cy: i32, r: i32) -> (i32, i32) {
+    star_point_rot(i, cx, cy, r, 0.0)
+}
+
+/// Star vertex rotated by `deg` degrees (clockwise on screen, matching
+/// the track star.tnm Z-spin of star_base.mesh; see
+/// gh.hudart.star_spin_angle_deg). deg=0 is `star_point`.
+pub fn star_point_rot(i: u32, cx: i32, cy: i32, r: i32, deg: f32) -> (i32, i32) {
+    let ang = -1.5707963 + i.to_f32() * 0.6283185 + deg * 0.0174532925
+    let rad = if i % 2u32 == 0u32 { r.to_f32() } else { r.to_f32() * 0.48 }
+    ((cx.to_f32() + std.f32.cos(ang) * rad).to_i32(), (cy.to_f32() + std.f32.sin(ang) * rad).to_i32())
+}
+
+fn fill_star_scan(mut g: gh.Game, cx: i32, cy: i32, r: i32, c: u32, alpha: u32) {
+    fill_star_scan_rot(mut g, cx, cy, r, c, alpha, 0.0)
+}
+
+fn fill_star_scan_rot(mut g: gh.Game, cx: i32, cy: i32, r: i32, c: u32, alpha: u32, deg: f32) {
+    if r <= 0 { return }
+    let xs: [i32; 10] = [0i32; 10]
+    let ys: [i32; 10] = [0i32; 10]
+    for i in 0..10u64 {
+        let (px, py) = star_point_rot(i.to_u32(), cx, cy, r, deg)
+        xs[i] = px
+        ys[i] = py
+    }
+    let yy = cy - r
+    while yy <= cy + r {
+        if yy >= 0 && yy < 540 {
+            let hits: [i32; 10] = [0i32; 10]
+            let n = 0u32
+            for ei in 0..10u64 {
+                let j = if ei == 9u64 { 0u64 } else { ei + 1u64 }
+                let y1 = ys[ei]
+                let y2 = ys[j]
+                if y1 != y2 {
+                    let lo = if y1 < y2 { y1 } else { y2 }
+                    let hi = if y1 < y2 { y2 } else { y1 }
+                    if yy >= lo && yy < hi {
+                        let t = (yy - y1).to_f32() / (y2 - y1).to_f32()
+                        hits[n.to_u64()] = xs[ei] + ((xs[j] - xs[ei]).to_f32() * t).to_i32()
+                        n += 1u32
+                    }
+                }
+            }
+            // bubble-sort the (at most 10) scanline intersections
+            let a = 0u32
+            while a < n {
+                let b = 0u32
+                while b + 1u32 < n - a {
+                    if hits[b.to_u64()] > hits[(b + 1u32).to_u64()] {
+                        let tmp = hits[b.to_u64()]
+                        hits[b.to_u64()] = hits[(b + 1u32).to_u64()]
+                        hits[(b + 1u32).to_u64()] = tmp
+                    }
+                    b += 1u32
+                }
+                a += 1u32
+            }
+            let row = (yy * 960).to_u64()
+            let k = 0u32
+            while k + 1u32 < n {
+                let x0r = hits[k.to_u64()]
+                let x1r = hits[(k + 1u32).to_u64()]
+                let x0 = if x0r < 0 { 0 } else { x0r }
+                let x1 = if x1r > 960 { 960 } else { x1r }
+                if x0 < x1 {
+                    for xx in x0..x1 {
+                        let idx = row + xx.to_u64()
+                        if alpha >= 255u32 { g.fb[idx] = c } else if alpha > 0u32 { g.fb[idx] = blend_px(g.fb[idx], c, alpha) }
+                    }
+                }
+                k += 2u32
+            }
+        }
+        yy += 1i32
+    }
+}
+
+pub fn fill_star(mut g: gh.Game, cx: i32, cy: i32, r: i32, c: u32) {
+    fill_star_scan(mut g, cx, cy, r, c, 255u32)
+}
+
+pub fn fill_star_a(mut g: gh.Game, cx: i32, cy: i32, r: i32, c: u32, alpha: u32) {
+    fill_star_scan(mut g, cx, cy, r, c, alpha)
+}
+
+/// Rotated star (track star.tnm spin; see `star_point_rot`).
+pub fn fill_star_rot(mut g: gh.Game, cx: i32, cy: i32, r: i32, c: u32, deg: f32) {
+    fill_star_scan_rot(mut g, cx, cy, r, c, 255u32, deg)
+}
+
+/// Alpha-blended rotated star (track star.tnm spin).
+pub fn fill_star_rot_a(mut g: gh.Game, cx: i32, cy: i32, r: i32, c: u32, alpha: u32, deg: f32) {
+    fill_star_scan_rot(mut g, cx, cy, r, c, alpha, deg)
+}
+
+test "draw perspective fraction (GH track camera)" {
+    // Pinhole values (authored track.cam effective D=65.27, horizon
+    // Z=110): frac(Z) = (1/65.27 - 1/(65.27+Z)) / (1/65.27 - 1/175.27),
+    // so s=0.25 (Z=27.5) -> 0.472, s=0.5 (Z=55) -> 0.729, s=0.75
+    // (Z=82.5) -> 0.890.
+    assert perspective_fraction(0.0) == 0.0
+    assert perspective_fraction(1.0) > 0.999 && perspective_fraction(1.0) < 1.001
+    assert perspective_fraction(0.5) > 0.727 && perspective_fraction(0.5) < 0.731
+    assert perspective_fraction(0.25) > 0.470 && perspective_fraction(0.25) < 0.474
+    assert perspective_fraction(0.75) > 0.888 && perspective_fraction(0.75) < 0.892
+    assert perspective_fraction(0.25) < perspective_fraction(0.5)
+    assert perspective_fraction(0.5) < perspective_fraction(0.75)
+    assert perspective_fraction(-1.0) < 0.0
+    assert perspective_fraction(2.0) > 1.0
+}
+
+test "pinhole track projection calibration (authored track.cam)" {
+    // Screen-Y contract: hit line and horizon endpoints are exact
+    // (track.cam ground plane at 960x540: nowbar 483, horizon 256).
+    assert track_project_y(0.0) == 483i32
+    assert track_project_y(110.0) == 256i32
+    // Z=55 sits at y=317.6 (perspective compression).
+    assert track_project_y(55.0) > 316i32 && track_project_y(55.0) < 319i32
+    assert track_project_y(0.0) > track_project_y(55.0)
+    assert track_project_y(55.0) > track_project_y(110.0)
+    // Screen X: centre stays centred; board edges from F*10/(D+Z).
+    assert track_project_x(0.0, 0.0) == 480.0
+    assert track_project_x(0.0, 110.0) == 480.0
+    assert track_project_x(-10.0, 110.0) > 404.0 && track_project_x(-10.0, 110.0) < 407.0
+    assert track_project_x(10.0, 0.0) > 679.0 && track_project_x(10.0, 0.0) < 681.0
+    // Half-widths: 74.6px at the horizon, 200.2px at the hit line; the
+    // hit:horizon ratio is (D+110)/D = 175.27/65.27.
+    assert track_half_width_px(110.0) > 74.0 && track_half_width_px(110.0) < 75.5
+    assert track_half_width_px(0.0) > 199.0 && track_half_width_px(0.0) < 201.0
+    let ratio = track_half_width_px(0.0) / track_half_width_px(110.0)
+    assert ratio > 2.67 && ratio < 2.70
+    // Lane width is half-width / 2.5 (track 20 / lane 4).
+    assert track_lane_width_px(0.0) > 79.5 && track_lane_width_px(0.0) < 80.5
+    assert track_lane_width_px(110.0) > 29.5 && track_lane_width_px(110.0) < 30.2
+    // Inverse mapping round-trips the calibration points.
+    assert track_z_from_y(483.0) > -0.5 && track_z_from_y(483.0) < 0.5
+    assert track_z_from_y(256.0) > 109.0 && track_z_from_y(256.0) < 111.0
+    assert track_z_from_y(540.0) > -9.5 && track_z_from_y(540.0) < -8.5
+    // alpha_dist=40 far fade: 0 at Z=110, 0.5 at Z=90, 1 at Z<=70.
+    assert track_alpha_fade(110.0) == 0.0
+    assert track_alpha_fade(90.0) > 0.49 && track_alpha_fade(90.0) < 0.51
+    assert track_alpha_fade(70.0) > 0.999
+    assert track_alpha_fade(0.0) == 1.0
+    assert track_alpha_fade(200.0) == 0.0
+}
+
+test "draw ellipse half width and star points" {
+    assert ellipse_half_width(20i32, 10i32, 0i32) == 20i32
+    assert ellipse_half_width(20i32, 10i32, 10i32) == 0i32
+    assert ellipse_half_width(20i32, 10i32, -10i32) == 0i32
+    assert ellipse_half_width(20i32, 10i32, 5i32) > 16i32 && ellipse_half_width(20i32, 10i32, 5i32) < 18i32
+    assert ellipse_half_width(0i32, 10i32, 0i32) == 0i32
+    let (tx, ty) = star_point(0u32, 100i32, 100i32, 20i32)
+    assert tx == 100i32
+    assert ty == 80i32
+    // Rotating the top point by +90deg points it right, +180deg down.
+    let (rx2, ry2) = star_point_rot(0u32, 100i32, 100i32, 20i32, 90.0)
+    assert rx2 == 120i32 && ry2 == 100i32
+    let (dx2, dy2) = star_point_rot(0u32, 100i32, 100i32, 20i32, 180.0)
+    assert dx2 == 100i32 && dy2 == 120i32
+    let (zx2, zy2) = star_point_rot(0u32, 100i32, 100i32, 20i32, 360.0)
+    assert zx2 == tx && zy2 == ty
+    let (bx, by) = star_point(5u32, 100i32, 100i32, 20i32)
+    assert bx == 100i32
+    assert by > 100i32 && by < 115i32
+}
+
+test "draw_text_fit scale math fits the longest row/panel labels" {
+    // draw_text_fit shrinks the helveticablack scale by ~(maxw-3)/width
+    // so the longest setlist row title / side-panel artist fit whole
+    // instead of truncating: pin the scaled milli widths at the
+    // computed scales (850*263/275=812 for the 275px title in a 266px
+    // box, 850*307/371=703 for the 371px artist in a 310px box) against
+    // draw_face_max_scaled's milli limit, and confirm the unscaled
+    // sizes really overflow. (At the exact proportional scales 822/710
+    // the milli widths 17992/24300 exceed the 17977/24256 limits and
+    // the last glyph is dropped.)
+    let face = gh.font_art.FACE_HELVETICA_BLACK
+    let title_w = gh.font_art.text_width_scaled(face, "Tonight I'm Gonna Rock You Tonight", 1u32, gh.font_art.DEFAULT_SCALE_MILLI)
+    assert title_w > 266i32
+    assert gh.font_art.text_width_scaled(face, "Tonight I'm Gonna Rock You Tonight", 1u32, 812i32) <= 266i32
+    let artist_w = gh.font_art.text_width_scaled(face, "Honest Bob and the Factory-to-Dealer Incentives", 1u32, gh.font_art.DEFAULT_SCALE_MILLI)
+    assert artist_w > 310i32
+    assert gh.font_art.text_width_scaled(face, "Honest Bob and the Factory-to-Dealer Incentives", 1u32, 703i32) <= 310i32
+}
+
+test "draw fade_color scaling" {
+    assert fade_color(0xffffffffu32, 255u32) == 0xffffffffu32
+    assert fade_color(0xffffffffu32, 0u32) == 0xff000000u32
+    let h = fade_color(0xffffffffu32, 128u32)
+    assert (h & 255u32) == 128u32
+    assert ((h >> 24u32) & 255u32) == 255u32
+}
+
+// Proxy-font (Liberation/Nimbus atlas in g.atlas) text implementation,
+// kept as the fallback for ui.bin files without the font_art section.
+// When font_art is loaded the public helpers below render with the
+// original GH2 helveticablack face at DEFAULT_SCALE_MILLI (850) via
+// gh.font_art; the proxy metrics are ~25% narrower than the original
+// black face, so 850 keeps existing layouts fitting at near-identical
+// cap heights. text_width has no Game parameter, so it always reports
+// original-face widths (the tables are compiled in); the centred/
+// right-aligned helpers pick proxy width when font_art is unloaded.
+fn text_width_proxy(s: str, size_idx: u32) -> i32 {
+    let w = 0i32
+    let base = size_idx.to_u64() * 95u64
+    for i in 0..s.len() {
+        let b = s.byte(i).to_u32()
+        if b >= 32u32 && b < 127u32 {
+            let idx = base + (b - 32u32).to_u64()
+            w += font_meta.GADV[idx].to_i32()
+        }
+    }
+    w
+}
+
+pub fn text_width(s: str, size_idx: u32) -> i32 {
+    gh.font_art.text_width_scaled(gh.font_art.FACE_HELVETICA_BLACK, s, size_idx, gh.font_art.DEFAULT_SCALE_MILLI)
+}
+
+fn text_width_for(g: gh.Game, s: str, size_idx: u32) -> i32 {
+    if g.font_art_loaded == 1u8 {
+        text_width(s, size_idx)
+    } else {
+        text_width_proxy(s, size_idx)
+    }
+}
+
+fn draw_text_proxy(mut g: gh.Game, s: str, x: i32, y: i32, size_idx: u32, c: u32) {
+    let pen = x
+    let base = size_idx.to_u64() * 95u64
+    let asc = font_meta.ASCENT[size_idx.to_u64()]
+    for i in 0..s.len() {
+        let b = s.byte(i).to_u32()
+        if b < 32u32 || b >= 127u32 { continue }
+        let idx = base + (b - 32u32).to_u64()
+        let gx0 = font_meta.GX0[idx].to_i32()
+        let gy0 = font_meta.GY0[idx].to_i32()
+        let gw = font_meta.GW[idx].to_i32()
+        let gh_ = font_meta.GH[idx].to_i32()
+        let ax = font_meta.GAX[idx].to_i32()
+        let ay = font_meta.GAY[idx].to_i32()
+        let adv = font_meta.GADV[idx].to_i32()
+        let ox = pen + gx0
+        let oy = y + asc + gy0
+        if gw > 0 && gh_ > 0 {
+            for py in 0..gh_ {
+                let dy = oy + py
+                if dy < 0 || dy >= 540 { continue }
+                let row = (dy * 960).to_u64()
+                let srow = ((ay + py) * 1024 + ax).to_u64()
+                for px in 0..gw {
+                    let dx = ox + px
+                    if dx < 0 || dx >= 960 { continue }
+                    let a = g.atlas[srow + px.to_u64()].to_u32()
+                    if a > 0u32 {
+                        let pi = row + dx.to_u64()
+                        g.fb[pi] = blend_px(g.fb[pi], c, a)
+                    }
+                }
+            }
+        }
+        pen += adv
+    }
+}
+
+/// Draw text in the original helveticablack face when font_art is
+/// loaded (gh.font_art, scale DEFAULT_SCALE_MILLI), else the proxy
+/// atlas. Signature unchanged from the proxy-only implementation.
+pub fn draw_text(mut g: gh.Game, s: str, x: i32, y: i32, size_idx: u32, c: u32) {
+    if size_idx.to_u64() >= font_meta.FONT_COUNT { return }
+    if g.font_art_loaded == 1u8 {
+        gh.font_art.draw_face_scaled(mut g, gh.font_art.FACE_HELVETICA_BLACK, s, x, y, size_idx, gh.font_art.DEFAULT_SCALE_MILLI, c)
+    } else {
+        draw_text_proxy(mut g, s, x, y, size_idx, c)
+    }
+}
+
+fn draw_text_max_proxy(mut g: gh.Game, s: str, x: i32, y: i32, maxw: i32, size_idx: u32, c: u32) {
+    let base = size_idx.to_u64() * 95u64
+    let pen = x
+    let limit = x + maxw
+    for i in 0..s.len() {
+        let b = s.byte(i).to_u32()
+        if b < 32u32 || b >= 127u32 { continue }
+        let adv = font_meta.GADV[base + (b - 32u32).to_u64()].to_i32()
+        if pen + adv > limit {
+            if pen + 12 <= limit {
+                draw_text_proxy(mut g, "..", pen, y, size_idx, c)
+            }
+            return
+        }
+        let ch = s[i..i + 1u64]
+        draw_text_proxy(mut g, ch, pen, y, size_idx, c)
+        pen += adv
+    }
+}
+
+pub fn draw_text_max(mut g: gh.Game, s: str, x: i32, y: i32, maxw: i32, size_idx: u32, c: u32) {
+    if size_idx.to_u64() >= font_meta.FONT_COUNT { return }
+    if g.font_art_loaded == 1u8 {
+        gh.font_art.draw_face_max_scaled(mut g, gh.font_art.FACE_HELVETICA_BLACK, s, x, y, maxw, size_idx, gh.font_art.DEFAULT_SCALE_MILLI, c)
+    } else {
+        draw_text_max_proxy(mut g, s, x, y, maxw, size_idx, c)
+    }
+}
+
+/// Draw `s` left-aligned at (x, y) shrunk just enough to fit `maxw`
+/// (instead of draw_text_max's mid-word truncation): when the
+/// original-face width at size_idx exceeds maxw, the face scale is
+/// reduced proportionally (floored at 500 milli so the text stays
+/// legible) and the string is drawn whole. Falls back to draw_text_max
+/// on the proxy atlas. Use for row/panel labels whose full text must
+/// stay readable (song titles, artist names).
+pub fn draw_text_fit(mut g: gh.Game, s: str, x: i32, y: i32, maxw: i32, size_idx: u32, c: u32) {
+    if size_idx.to_u64() >= font_meta.FONT_COUNT { return }
+    if g.font_art_loaded == 1u8 {
+        let w = gh.font_art.text_width_scaled(gh.font_art.FACE_HELVETICA_BLACK, s, size_idx, gh.font_art.DEFAULT_SCALE_MILLI)
+        // The -3px margin absorbs the px truncation in text_width: at
+        // the exact proportional scale the total milli width can exceed
+        // draw_face_max_scaled's milli limit by a few units and the
+        // last glyph is dropped ("Tonight...Tonigh").
+        let scale0 = if w > maxw && w > 0 && maxw > 3 { gh.font_art.DEFAULT_SCALE_MILLI * (maxw - 3) / w } else { gh.font_art.DEFAULT_SCALE_MILLI }
+        let scale = if scale0 < 500 { 500 } else { scale0 }
+        gh.font_art.draw_face_max_scaled(mut g, gh.font_art.FACE_HELVETICA_BLACK, s, x, y, maxw, size_idx, scale, c)
+    } else {
+        draw_text_max_proxy(mut g, s, x, y, maxw, size_idx, c)
+    }
+}
+
+pub fn draw_text_center(mut g: gh.Game, s: str, cx: i32, y: i32, size_idx: u32, c: u32) {
+    let w = text_width_for(g, s, size_idx)
+    draw_text(mut g, s, cx - w / 2, y, size_idx, c)
+}
+
+pub fn draw_text_right(mut g: gh.Game, s: str, rx: i32, y: i32, size_idx: u32, c: u32) {
+    let w = text_width_for(g, s, size_idx)
+    draw_text(mut g, s, rx - w, y, size_idx, c)
+}
+
+fn draw_text_wrap_proxy(mut g: gh.Game, s: str, x: i32, y: i32, maxw: i32, size_idx: u32, c: u32) -> i32 {
+    let base = size_idx.to_u64() * 95u64
+    let line_h = font_meta.SIZES[size_idx.to_u64()].to_i32() + 4
+    let mut_line = 0i32
+    let start = 0u64
+    let pen = 0i32
+    let i = 0u64
+    while i <= s.len() {
+        let at_end = i == s.len()
+        let is_space = !at_end && s.byte(i) == ' '
+        if at_end || is_space {
+            let word_start = start
+            let word_end = i
+            if word_end > word_start {
+                let ww = 0i32
+                for j in word_start..word_end {
+                    let b = s.byte(j).to_u32()
+                    if b >= 32u32 && b < 127u32 {
+                        ww += font_meta.GADV[base + (b - 32u32).to_u64()].to_i32()
+                    }
+                }
+                if pen > 0 && pen + ww > maxw {
+                    mut_line += 1
+                    pen = 0i32
+                }
+                if pen > 0 {
+                    draw_text_proxy(mut g, " ", x + pen, y + mut_line * line_h, size_idx, c)
+                    pen += font_meta.GADV[base + (32u32 - 32u32).to_u64()].to_i32()
+                }
+                // draw the word as a slice
+                let word = s[word_start..word_end]
+                draw_text_proxy(mut g, word, x + pen, y + mut_line * line_h, size_idx, c)
+                pen += ww
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    (mut_line + 1) * line_h
+}
+
+pub fn draw_text_wrap(mut g: gh.Game, s: str, x: i32, y: i32, maxw: i32, size_idx: u32, c: u32) -> i32 {
+    if size_idx.to_u64() >= font_meta.FONT_COUNT { return 0 }
+    if g.font_art_loaded == 1u8 {
+        gh.font_art.draw_face_wrap_scaled(mut g, gh.font_art.FACE_HELVETICA_BLACK, s, x, y, maxw, size_idx, gh.font_art.DEFAULT_SCALE_MILLI, c)
+    } else {
+        draw_text_wrap_proxy(mut g, s, x, y, maxw, size_idx, c)
+    }
+}
+
+fn draw_u32_proxy(mut g: gh.Game, value: u32, x: i32, y: i32, size_idx: u32, c: u32) {
+    let digits: [u8; 12] = [0u8; 12]
+    let n = value
+    let len = 0u64
+    if n == 0u32 {
+        digits[0] = 48u8
+        len = 1u64
+    } else {
+        let t = n
+        while t > 0u32 {
+            digits[len] = 48u8 + (t % 10u32).to_u8()
+            len += 1u64
+            t = t / 10u32
+        }
+    }
+    let base = size_idx.to_u64() * 95u64
+    let pen = x
+    let k = len
+    while k > 0u64 {
+        k -= 1u64
+        let d = digits[k].to_u32()
+        draw_text_proxy(mut g, if d == 48u32 { "0" } else if d == 49u32 { "1" } else if d == 50u32 { "2" } else if d == 51u32 { "3" } else if d == 52u32 { "4" } else if d == 53u32 { "5" } else if d == 54u32 { "6" } else if d == 55u32 { "7" } else if d == 56u32 { "8" } else { "9" }, pen, y, size_idx, c)
+        pen += font_meta.GADV[base + (d - 32u32).to_u64()].to_i32()
+    }
+}
+
+fn draw_u32_right_proxy(mut g: gh.Game, value: u32, rx: i32, y: i32, size_idx: u32, c: u32) {
+    let digits: [u8; 12] = [0u8; 12]
+    let n = value
+    let len = 0u64
+    if n == 0u32 {
+        digits[0] = 48u8
+        len = 1u64
+    } else {
+        let t = n
+        while t > 0u32 {
+            digits[len] = 48u8 + (t % 10u32).to_u8()
+            len += 1u64
+            t = t / 10u32
+        }
+    }
+    let base = size_idx.to_u64() * 95u64
+    let w = 0i32
+    for j in 0..len {
+        let d = digits[j].to_u32()
+        w += font_meta.GADV[base + (d - 32u32).to_u64()].to_i32()
+    }
+    let pen = rx - w
+    let k = len
+    while k > 0u64 {
+        k -= 1u64
+        let d = digits[k].to_u32()
+        draw_text_proxy(mut g, if d == 48u32 { "0" } else if d == 49u32 { "1" } else if d == 50u32 { "2" } else if d == 51u32 { "3" } else if d == 52u32 { "4" } else if d == 53u32 { "5" } else if d == 54u32 { "6" } else if d == 55u32 { "7" } else if d == 56u32 { "8" } else { "9" }, pen, y, size_idx, c)
+        pen += font_meta.GADV[base + (d - 32u32).to_u64()].to_i32()
+    }
+}
+
+pub fn draw_u32(mut g: gh.Game, value: u32, x: i32, y: i32, size_idx: u32, c: u32) {
+    if size_idx.to_u64() >= font_meta.FONT_COUNT { return }
+    if g.font_art_loaded == 1u8 {
+        gh.font_art.draw_u32_face_scaled(mut g, gh.font_art.FACE_HELVETICA_BLACK, value, x, y, size_idx, gh.font_art.DEFAULT_SCALE_MILLI, c)
+    } else {
+        draw_u32_proxy(mut g, value, x, y, size_idx, c)
+    }
+}
+
+pub fn draw_u32_right(mut g: gh.Game, value: u32, rx: i32, y: i32, size_idx: u32, c: u32) {
+    if size_idx.to_u64() >= font_meta.FONT_COUNT { return }
+    if g.font_art_loaded == 1u8 {
+        gh.font_art.draw_u32_right_face_scaled(mut g, gh.font_art.FACE_HELVETICA_BLACK, value, rx, y, size_idx, gh.font_art.DEFAULT_SCALE_MILLI, c)
+    } else {
+        draw_u32_right_proxy(mut g, value, rx, y, size_idx, c)
+    }
+}
+
+/// Centered unsigned number (multiplayer results boxes): right-aligns
+/// at cx + half the rendered digit width so the value centres on cx.
+pub fn draw_u32_center(mut g: gh.Game, value: u32, cx: i32, y: i32, size_idx: u32, c: u32) {
+    let w = text_width("${value}", size_idx)
+    draw_u32_right(mut g, value, cx + w / 2, y, size_idx, c)
+}
+
+pub fn draw_text_center_shadow(mut g: gh.Game, s: str, cx: i32, y: i32, size_idx: u32, c: u32, shadow: u32) {
+    draw_text_center(mut g, s, cx + 3, y + 3, size_idx, shadow)
+    draw_text_center(mut g, s, cx, y, size_idx, c)
+}
+
+pub fn draw_text_shadow(mut g: gh.Game, s: str, x: i32, y: i32, size_idx: u32, c: u32, shadow: u32) {
+    draw_text(mut g, s, x + 2, y + 2, size_idx, shadow)
+    draw_text(mut g, s, x, y, size_idx, c)
+}
+
+// Status character sprite: idx into font_meta.STATUS_IDS, cell 64x128 RGBA
+// in g.status_art (original expanded/ui/image/status_*_keep.png renders).
+pub fn draw_status(mut g: gh.Game, idx: u32, x: i32, y: i32, dw: i32, dh: i32, alpha: u32) {
+    if idx >= 19u32 || dw <= 0 || dh <= 0 { return }
+    let base = idx.to_u64() * 32768u64
+    for dy in 0..dh {
+        let sy = (dy * 128) / dh
+        let py = y + dy
+        if py < 0 || py >= 540 { continue }
+        let row = (py * 960).to_u64()
+        for dx in 0..dw {
+            let sx = (dx * 64) / dw
+            let px = x + dx
+            if px < 0 || px >= 960 { continue }
+            let si = base + ((sy * 64 + sx) * 4).to_u64()
+            let a = g.status_art[si + 3u64].to_u32()
+            if a == 0u32 { continue }
+            let sr = g.status_art[si].to_u32()
+            let sg = g.status_art[si + 1u64].to_u32()
+            let sb = g.status_art[si + 2u64].to_u32()
+            let src = 0xff000000u32 | (sb << 16u32) | (sg << 8u32) | sr
+            let aa = (a * alpha) / 255u32
+            let pi = row + px.to_u64()
+            g.fb[pi] = blend_px(g.fb[pi], src, aa)
+        }
+    }
+}
+
+// Poster sprite: idx into font_meta.POSTER_IDS (character, guitar, outfit,
+// skin, song, video shop posters + generic/metalocalypse logos), cell 64x64.
+pub fn draw_poster(mut g: gh.Game, idx: u32, x: i32, y: i32, dw: i32, dh: i32, alpha: u32) {
+    if idx >= 8u32 || dw <= 0 || dh <= 0 { return }
+    let base = idx.to_u64() * 16384u64
+    for dy in 0..dh {
+        let sy = (dy * 64) / dh
+        let py = y + dy
+        if py < 0 || py >= 540 { continue }
+        let row = (py * 960).to_u64()
+        for dx in 0..dw {
+            let sx = (dx * 64) / dw
+            let px = x + dx
+            if px < 0 || px >= 960 { continue }
+            let si = base + ((sy * 64 + sx) * 4).to_u64()
+            let a = g.poster_art[si + 3u64].to_u32()
+            if a == 0u32 { continue }
+            let sr = g.poster_art[si].to_u32()
+            let sg = g.poster_art[si + 1u64].to_u32()
+            let sb = g.poster_art[si + 2u64].to_u32()
+            let src = 0xff000000u32 | (sb << 16u32) | (sg << 8u32) | sr
+            let aa = (a * alpha) / 255u32
+            let pi = row + px.to_u64()
+            g.fb[pi] = blend_px(g.fb[pi], src, aa)
+        }
+    }
+}
+
+test "sub12-ui sprite atlas layout matches build_ui_assets.py" {
+    assert font_meta.STATUS_BYTES == 622592u64
+    assert font_meta.STATUS_COUNT * 32768u64 == font_meta.STATUS_BYTES
+    assert font_meta.POSTER_BYTES == 131072u64
+    assert font_meta.POSTER_COUNT * 16384u64 == font_meta.POSTER_BYTES
+    assert font_meta.STATUS_IDS[2u64] == "classic0"
+    assert font_meta.STATUS_IDS[10u64] == "grim0"
+    assert font_meta.POSTER_IDS[4u64] == "song"
+    assert font_meta.POSTER_IDS[6u64] == "generic"
+}
+
+pub fn draw_logo(mut g: gh.Game, logo_idx: u32, x: i32, y: i32, dw: i32, dh: i32, alpha: u32) {
+    if logo_idx >= 22u32 || dw <= 0 || dh <= 0 { return }
+    let base = logo_idx.to_u64() * 12544u64
+    for dy in 0..dh {
+        let sy = (dy * 112) / dh
+        let py = y + dy
+        if py < 0 || py >= 540 { continue }
+        let row = (py * 960).to_u64()
+        for dx in 0..dw {
+            let sx = (dx * 112) / dw
+            let px = x + dx
+            if px < 0 || px >= 960 { continue }
+            let si = base + ((sy * 112 + sx) * 4).to_u64()
+            let a = g.logos[si + 3u64].to_u32()
+            if a == 0u32 { continue }
+            let sr = g.logos[si].to_u32()
+            let sg = g.logos[si + 1u64].to_u32()
+            let sb = g.logos[si + 2u64].to_u32()
+            let src = 0xff000000u32 | (sb << 16u32) | (sg << 8u32) | sr
+            let aa = (a * alpha) / 255u32
+            let pi = row + px.to_u64()
+            g.fb[pi] = blend_px(g.fb[pi], src, aa)
+        }
+    }
+}

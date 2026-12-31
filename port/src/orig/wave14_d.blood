@@ -1,0 +1,1289 @@
+namespace gh.orig
+
+pub fn w14d_i16(v: i32) -> i32 {
+    let m = ((v % 65536i32) + 65536i32) % 65536i32
+    if m >= 32768i32 { m - 65536i32 } else { m }
+}
+
+// ================= FUN_002af3f8 =================
+
+@repr(C) @derive(Copy)
+pub struct W14dSplice002af3f8 {
+    pub mem: [i32; 192] = [0i32; 192],
+    pub dst_base: i32 = 0i32,
+    pub src_base: i32 = 16i32,
+    pub next_alloc: i32 = 64i32,
+    pub freed_ptrs: [i32; 8] = [0i32; 8],
+    pub freed_sizes: [i32; 8] = [0i32; 8],
+    pub freed_len: i32 = 0i32,
+    pub destroyed: [i32; 64] = [0i32; 64],
+    pub refcounts: [i32; 64] = [0i32; 64],
+}
+
+pub fn w14d_splice_copy_002af3f8(mut s: W14dSplice002af3f8, dst_idx: i32, src_idx: i32) {
+    // FUN_002b7a08 copy of one 8-byte element, with the 0x10-tag retain
+    // of the referenced object ((short)*(obj+10) incremented).
+    let obj = s.mem[src_idx.to_u64()]
+    let tag = s.mem[(src_idx + 1i32).to_u64()]
+    s.mem[dst_idx.to_u64()] = obj
+    s.mem[(dst_idx + 1i32).to_u64()] = tag
+    if (tag & 16i32) != 0i32 {
+        if obj >= 0i32 && obj < 64i32 {
+            s.refcounts[obj.to_u64()] = s.refcounts[obj.to_u64()] + 1i32
+        }
+    }
+}
+
+/// FUN_002af3f8: splice-insert into the destination element vector.
+/// param_1 is the destination vector {data ptr word0, count short at
+/// +8}, param_2 the insertion index, param_3 the source vector whose
+/// (short) count at +8 is the signed delta.  When delta != 0 a new
+/// buffer of (old_count+delta)*8 bytes is allocated (FUN_002af1e8),
+/// then elements are copied (FUN_002b7a08, retaining 0x10-tagged
+/// objects) in three runs: the first param_2 old elements, delta
+/// source elements, and the remaining old elements.  The old buffer
+/// is then released exactly like FUN_002b01b8's tail: each old
+/// 0x10-tagged element decrements its object's short refcount at
+/// +10, and a 1->0 transition calls FUN_002b01b8(obj,3), destroying
+/// the object (destroyed[obj] set here; its own nested release is not
+/// walked).  The allocation bumps from next_alloc in the mem arena
+/// and the old buffer is freed via FUN_002af208 onto the free list
+/// (freed_ptrs/freed_sizes) with size ((ushort)old_count<<16)>>13
+/// (= old_count*8 for counts < 0x8000, or the computed string length
+/// +1 over the old buffer words when that size is 0 with a present
+/// pointer), and the destination count short becomes old_count+delta.
+/// Vector structs and element data live in the flat mem word array
+/// (element = two words); object refcounts live in refcounts[obj].
+pub fn w14d_splice_002af3f8(mut s: W14dSplice002af3f8, pos: i32, src_base: i32) {
+    let delta = w14d_i16(s.mem[(src_base + 2i32).to_u64()])
+    if delta == 0i32 { return }
+    let dst_base = s.dst_base
+    let old_data = s.mem[dst_base.to_u64()]
+    let old_count = w14d_i16(s.mem[(dst_base + 2i32).to_u64()])
+    let new_count = old_count + delta
+    let src_data = s.mem[src_base.to_u64()]
+    let new_data = s.next_alloc
+    s.next_alloc = s.next_alloc + new_count * 2i32
+    s.mem[dst_base.to_u64()] = new_data
+    let idx = 0i32
+    if 0i32 < pos {
+        let src_elem = old_data
+        while idx < pos {
+            let dst_elem = new_data + idx * 2i32
+            if dst_elem != 0i32 {
+                w14d_splice_copy_002af3f8(mut s, dst_elem, src_elem)
+            }
+            idx = idx + 1i32
+            src_elem = src_elem + 2i32
+        }
+    }
+    if idx < pos + delta {
+        let src_off = 0i32
+        while idx < pos + delta {
+            let dst_elem = new_data + idx * 2i32
+            if dst_elem != 0i32 {
+                w14d_splice_copy_002af3f8(mut s, dst_elem, src_data + src_off)
+            }
+            idx = idx + 1i32
+            src_off = src_off + 2i32
+        }
+        // (loop above also advances past any elements already copied
+        // in run 1 when pos+delta <= idx; the C loop guards on idx)
+    }
+    if idx < new_count {
+        let src_elem = old_data + (idx - delta) * 2i32
+        while idx < new_count {
+            let dst_elem = new_data + idx * 2i32
+            if dst_elem != 0i32 {
+                w14d_splice_copy_002af3f8(mut s, dst_elem, src_elem)
+            }
+            idx = idx + 1i32
+            src_elem = src_elem + 2i32
+        }
+    }
+    // Release the OLD elements (count re-read each iteration, as in
+    // the original, though it only changes after the free below).
+    let rel = 0i32
+    while rel < w14d_i16(s.mem[(dst_base + 2i32).to_u64()]) {
+        let e = old_data + rel * 2i32
+        let tag = s.mem[(e + 1i32).to_u64()]
+        if (tag & 16i32) != 0i32 {
+            let obj = s.mem[e.to_u64()]
+            if obj >= 0i32 && obj < 64i32 {
+                let before = s.refcounts[obj.to_u64()]
+                s.refcounts[obj.to_u64()] = before - 1i32
+                if before == 1i32 && obj != 0i32 {
+                    s.destroyed[obj.to_u64()] = 1i32
+                }
+            }
+        }
+        rel = rel + 1i32
+    }
+    // FUN_002af208(((ushort)old_count << 16) >> 13, old_data)
+    let u = s.mem[(dst_base + 2i32).to_u64()] & 65535i32
+    let free_size = if u < 32768i32 { u * 8i32 } else { u * 8i32 - 524288i32 }
+    if free_size == 0i32 && old_data != 0i32 {
+        let slen = 0i32
+        while old_data + slen >= 0i32 && old_data + slen < 192i32 && s.mem[(old_data + slen).to_u64()] != 0i32 {
+            slen += 1i32
+        }
+        free_size = slen + 1i32
+    }
+    if s.freed_len >= 0i32 && s.freed_len < 8i32 {
+        s.freed_ptrs[s.freed_len.to_u64()] = old_data
+        s.freed_sizes[s.freed_len.to_u64()] = free_size
+    }
+    s.freed_len += 1i32
+    s.mem[(dst_base + 2i32).to_u64()] = w14d_i16(new_count)
+}
+
+test "wave14d FUN_002af3f8 splice insert retains and releases" {
+    let s = W14dSplice002af3f8 {}
+    // dst at word0: data at 32, count 3; src at word16: data at 48, count 2
+    s.mem[0] = 32i32
+    s.mem[2] = 3i32
+    s.mem[16] = 48i32
+    s.mem[18] = 2i32
+    s.mem[32] = 1i32
+    s.mem[33] = 16i32
+    s.mem[34] = 2i32
+    s.mem[35] = 0i32
+    s.mem[36] = 3i32
+    s.mem[37] = 16i32
+    s.mem[48] = 4i32
+    s.mem[49] = 16i32
+    s.mem[50] = 5i32
+    s.mem[51] = 0i32
+    s.refcounts[1] = 1i32
+    s.refcounts[3] = 1i32
+    s.refcounts[4] = 0i32
+    w14d_splice_002af3f8(mut s, 1i32, 16i32)
+    assert s.next_alloc == 64i32 + 40i32 / 4i32 && s.mem[0] == 64i32 && s.mem[2] == 5i32
+    assert s.mem[64] == 1i32 && s.mem[65] == 16i32 && s.mem[66] == 4i32 && s.mem[67] == 16i32
+    assert s.mem[68] == 5i32 && s.mem[69] == 0i32 && s.mem[70] == 2i32 && s.mem[72] == 3i32 && s.mem[73] == 16i32
+    assert s.refcounts[1] == 1i32 && s.refcounts[3] == 1i32 && s.refcounts[4] == 1i32
+    assert s.destroyed[1] == 0i32 && s.freed_len == 1i32 && s.freed_ptrs[0] == 32i32 && s.freed_sizes[0] == 24i32
+}
+
+test "wave14d FUN_002af3f8 zero delta no-op and destroy on 1-to-0" {
+    let s = W14dSplice002af3f8 {}
+    s.mem[0] = 32i32
+    s.mem[2] = 1i32
+    s.mem[16] = 48i32
+    s.mem[18] = 0i32
+    s.mem[32] = 7i32
+    s.mem[33] = 16i32
+    s.refcounts[7] = 3i32
+    w14d_splice_002af3f8(mut s, 0i32, 16i32)
+    assert s.next_alloc == 64i32 && s.freed_len == 0i32 && s.mem[0] == 32i32 && s.mem[2] == 1i32 && s.refcounts[7] == 3i32
+    let t = W14dSplice002af3f8 {}
+    t.mem[0] = 32i32
+    t.mem[2] = 1i32
+    t.mem[16] = 48i32
+    t.mem[18] = 1i32
+    t.mem[32] = 7i32
+    t.mem[33] = 16i32
+    t.mem[48] = 8i32
+    t.mem[49] = 0i32
+    t.refcounts[7] = 0i32
+    w14d_splice_002af3f8(mut t, 0i32, 16i32)
+    assert t.mem[2] == 2i32 && t.mem[64] == 8i32 && t.mem[66] == 7i32
+    assert t.destroyed[7] == 1i32 && t.refcounts[7] == 0i32 && t.freed_len == 1i32 && t.freed_sizes[0] == 8i32
+}
+
+// ================= FUN_0012ea30 =================
+
+@repr(C) @derive(Copy)
+pub struct W14dStream0012ea30 {
+    pub elems: [i32; 16] = [0i32; 16],
+    pub elem_count: i32 = 0i32,
+    pub ints: [i32; 64] = [0i32; 64],
+    pub int_pos: i32 = 0i32,
+    pub names: [i32; 32] = [0i32; 32],
+    pub name_pos: i32 = 0i32,
+    pub phase1_elems: [i32; 8] = [0i32; 8],
+    pub prop_name: [i32; 16] = [0i32; 16],
+    pub prop_val: [i32; 16] = [0i32; 16],
+    pub sub_prop_name: [i32; 64] = [0i32; 64],
+    pub sub_prop_val: [i32; 64] = [0i32; 64],
+}
+
+pub fn w14d_next_int_0012ea30(mut s: W14dStream0012ea30) -> i32 {
+    let v = s.ints[s.int_pos.to_u64()]
+    s.int_pos = s.int_pos + 1i32
+    v
+}
+
+pub fn w14d_next_name_0012ea30(mut s: W14dStream0012ea30) -> i32 {
+    let v = s.names[s.name_pos.to_u64()]
+    s.name_pos = s.name_pos + 1i32
+    v
+}
+
+/// FUN_0012ea30: stream-driven per-element load over the element
+/// pointer array at param_1+0x38 (count = (*(param_1+0x3c) -
+/// *(param_1+0x38)) >> 2, kept as elem_count; the first phase walks
+/// exactly 8 entries regardless of that count).  Phase 1 calls
+/// FUN_0013c120(elem, stream, version) for entries 0..7 (the entry
+/// pointers are kept in phase1_elems).  Only when version (param_3)
+/// > 10: a count is read (FUN_002c88a8, size 4), then per entry a name
+/// (FUN_002c8528) and a value word are read and FUN_0013c2d8(elem,
+/// stream, name, value, version) loads that property into every
+/// element (prop_name/prop_val by element index; the last entry wins).
+/// Always afterwards: a second count, then per entry name+value, and
+/// for every element its four FUN_0013b000 subobjects (*(elem+0x20) +
+/// j*0x28; elems[] is that +0x20 base) each get FUN_00133330(sub,
+/// stream, name, value, version), loading the property into
+/// sub_prop_name/sub_prop_val by subobject index (elem*4+j).  The
+/// stream is the ints/names queues with int_pos/name_pos cursors.
+/// Returns the total number of per-object loads performed.
+pub fn w14d_load_0012ea30(mut s: W14dStream0012ea30, version: i32) -> i32 {
+    let loads = 8i32
+    let i1 = 0i32
+    while true {
+        s.phase1_elems[i1.to_u64()] = s.elems[i1.to_u64()]
+        i1 = i1 + 1i32
+        if 7i32 < i1 { break }
+    }
+    if 10i32 < version {
+        let count2 = w14d_next_int_0012ea30(mut s)
+        let e2 = 0i32
+        while e2 < count2 {
+            let nm = w14d_next_name_0012ea30(mut s)
+            let val = w14d_next_int_0012ea30(mut s)
+            let u = 0i32
+            while u < s.elem_count {
+                if u >= 0i32 && u < 16i32 {
+                    s.prop_name[u.to_u64()] = nm
+                    s.prop_val[u.to_u64()] = val
+                }
+                loads += 1i32
+                u = u + 1i32
+            }
+            e2 = e2 + 1i32
+        }
+    }
+    let count3 = w14d_next_int_0012ea30(mut s)
+    let e3 = 0i32
+    while e3 < count3 {
+        let nm3 = w14d_next_name_0012ea30(mut s)
+        let val3 = w14d_next_int_0012ea30(mut s)
+        let u3 = 0i32
+        while u3 < s.elem_count {
+            let j = 0i32
+            while j < 4i32 {
+                let sub = u3 * 4i32 + j
+                if sub >= 0i32 && sub < 64i32 {
+                    s.sub_prop_name[sub.to_u64()] = nm3
+                    s.sub_prop_val[sub.to_u64()] = val3
+                }
+                loads += 1i32
+                j = j + 1i32
+            }
+            u3 = u3 + 1i32
+        }
+        e3 = e3 + 1i32
+    }
+    loads
+}
+
+test "wave14d FUN_0012ea30 version-gated phases and subobjects" {
+    let s = W14dStream0012ea30 {}
+    s.elems[0] = 10i32
+    s.elems[1] = 20i32
+    s.elems[2] = 30i32
+    s.elem_count = 3i32
+    s.ints[0] = 2i32
+    s.ints[1] = 111i32
+    s.ints[2] = 222i32
+    s.ints[3] = 1i32
+    s.ints[4] = 333i32
+    s.names[0] = 900i32
+    s.names[1] = 901i32
+    s.names[2] = 902i32
+    let total = w14d_load_0012ea30(mut s, 11i32)
+    assert s.phase1_elems[0] == 10i32 && s.phase1_elems[2] == 30i32 && s.phase1_elems[7] == 0i32
+    // phase 2 loaded both entries into every element; the last wins
+    assert s.prop_name[0] == 901i32 && s.prop_val[0] == 222i32 && s.prop_name[2] == 901i32 && s.prop_val[2] == 222i32 && s.prop_name[3] == 0i32
+    // phase 3 loaded its single entry into all 12 subobjects
+    assert s.sub_prop_name[0] == 902i32 && s.sub_prop_val[0] == 333i32 && s.sub_prop_name[11] == 902i32 && s.sub_prop_val[11] == 333i32 && s.sub_prop_name[12] == 0i32
+    assert total == 26i32 && s.int_pos == 5i32 && s.name_pos == 3i32
+    let t = W14dStream0012ea30 {}
+    t.elems[0] = 10i32
+    t.elems[1] = 20i32
+    t.elem_count = 2i32
+    t.ints[0] = 1i32
+    t.ints[1] = 42i32
+    t.names[0] = 700i32
+    let total2 = w14d_load_0012ea30(mut t, 10i32)
+    assert total2 == 16i32 && t.prop_name[0] == 0i32 && t.prop_val[1] == 0i32
+    assert t.sub_prop_name[0] == 700i32 && t.sub_prop_val[0] == 42i32 && t.sub_prop_name[7] == 700i32 && t.int_pos == 2i32
+}
+
+// ================= FUN_003c1760 =================
+
+@repr(C) @derive(Copy)
+pub struct W14dVec20003c1760 {
+    pub words: [i32; 320] = [0i32; 320],
+    pub vec_begin: i32 = 0i32,
+    pub vec_end: i32 = 0i32,
+}
+
+pub fn w14d_vec20_copy_003c1760(mut s: W14dVec20003c1760, dst_elem: i32, src_elem: i32) {
+    // One 0x14-byte element: two 8-byte words plus the 4-byte word at
+    // +16 (the remaining 4 bytes are padding and are not copied).
+    s.words[(dst_elem * 5i32).to_u64()] = s.words[(src_elem * 5i32).to_u64()]
+    s.words[(dst_elem * 5i32 + 1i32).to_u64()] = s.words[(src_elem * 5i32 + 1i32).to_u64()]
+    s.words[(dst_elem * 5i32 + 2i32).to_u64()] = s.words[(src_elem * 5i32 + 2i32).to_u64()]
+}
+
+pub fn w14d_vec20_fill_003c1760(mut s: W14dVec20003c1760, dst_elem: i32, v0: i32, v1: i32, v2: i32) {
+    s.words[(dst_elem * 5i32).to_u64()] = v0
+    s.words[(dst_elem * 5i32 + 1i32).to_u64()] = v1
+    s.words[(dst_elem * 5i32 + 2i32).to_u64()] = v2
+}
+
+/// FUN_003c1760: insert n copies of the value at param_4 into the
+/// 0x14-byte-element vector {begin,finish} held at param_1, at
+/// position param_2 (the in-place fast path of FUN_003c19f8 /
+/// std::vector insert; capacity is the caller's responsibility).
+/// If the value pointer lies inside [begin,finish) it is first
+/// copied to a stack temporary and the function recurses on that
+/// snapshot.  Otherwise, with
+/// tail = finish-pos in elements: when n < tail, the last n
+/// elements are copied beyond finish, the elements in [pos,finish-n)
+/// are move-backwarded by n, finish advances by n, and n copies of
+/// the value fill [pos,pos+n).  When n >= tail, n-tail copies of
+/// the value are appended at finish, the original [pos,finish)
+/// elements are copied after them, finish becomes old_finish+n, and
+/// [pos,old_finish) is filled with the value.  The value pointer is
+/// passed as the three element words plus value_elem (the element
+/// index it points at, or -1 when external); positions are element
+/// indices into words (element stride 5 words).
+pub fn w14d_insert_003c1760(mut s: W14dVec20003c1760, pos: i32, n: i32, value: [i32; 3], value_elem: i32) {
+    let v0 = value[0]
+    let v1 = value[1]
+    let v2 = value[2]
+    if value_elem >= s.vec_begin && value_elem < s.vec_end {
+        // Stack-temporary snapshot of the aliased element, then the
+        // recursive call proceeds on the temporary.
+        let sv0 = s.words[(value_elem * 5i32).to_u64()]
+        let sv1 = s.words[(value_elem * 5i32 + 1i32).to_u64()]
+        let sv2 = s.words[(value_elem * 5i32 + 2i32).to_u64()]
+        w14d_insert_body_003c1760(mut s, pos, n, sv0, sv1, sv2)
+        return
+    }
+    w14d_insert_body_003c1760(mut s, pos, n, v0, v1, v2)
+}
+
+pub fn w14d_insert_body_003c1760(mut s: W14dVec20003c1760, pos: i32, n: i32, v0: i32, v1: i32, v2: i32) {
+    let old_end = s.vec_end
+    let tail = old_end - pos
+    if n < tail {
+        let dst = old_end
+        let src = old_end - n
+        while src != old_end {
+            w14d_vec20_copy_003c1760(mut s, dst, src)
+            src = src + 1i32
+            dst = dst + 1i32
+        }
+        let reset = old_end - n
+        s.vec_end = s.vec_end + n
+        let cnt = reset - pos
+        let d = old_end
+        let sp = reset
+        while 0i32 < cnt {
+            w14d_vec20_copy_003c1760(mut s, d - 1i32, sp - 1i32)
+            d = d - 1i32
+            sp = sp - 1i32
+            cnt = cnt - 1i32
+        }
+        let p = pos
+        while p != pos + n {
+            w14d_vec20_fill_003c1760(mut s, p, v0, v1, v2)
+            p = p + 1i32
+        }
+    } else {
+        let cnt2 = n - tail
+        let d2 = old_end
+        while cnt2 != 0i32 {
+            cnt2 = cnt2 - 1i32
+            w14d_vec20_fill_003c1760(mut s, d2, v0, v1, v2)
+            d2 = d2 + 1i32
+        }
+        s.vec_end = d2
+        let sp2 = pos
+        while sp2 != old_end {
+            w14d_vec20_copy_003c1760(mut s, d2, sp2)
+            sp2 = sp2 + 1i32
+            d2 = d2 + 1i32
+        }
+        s.vec_end = s.vec_end + tail
+        let p2 = pos
+        while p2 != old_end {
+            w14d_vec20_fill_003c1760(mut s, p2, v0, v1, v2)
+            p2 = p2 + 1i32
+        }
+    }
+}
+
+test "wave14d FUN_003c1760 insert middle, head, big-n and alias" {
+    let val: [i32; 3] = [99i32, 98i32, 97i32]
+    let s = W14dVec20003c1760 {}
+    s.vec_begin = 0i32
+    s.vec_end = 4i32
+    s.words[0] = 10i32
+    s.words[5] = 11i32
+    s.words[10] = 12i32
+    s.words[15] = 13i32
+    w14d_insert_003c1760(mut s, 2i32, 1i32, val, -1i32)
+    assert s.vec_end == 5i32 && s.words[0] == 10i32 && s.words[5] == 11i32
+    assert s.words[10] == 99i32 && s.words[11] == 98i32 && s.words[12] == 97i32
+    assert s.words[15] == 12i32 && s.words[20] == 13i32
+    let t = W14dVec20003c1760 {}
+    t.vec_end = 4i32
+    t.words[0] = 10i32
+    t.words[5] = 11i32
+    t.words[10] = 12i32
+    t.words[15] = 13i32
+    w14d_insert_003c1760(mut t, 0i32, 2i32, val, -1i32)
+    assert t.vec_end == 6i32 && t.words[0] == 99i32 && t.words[5] == 99i32 && t.words[10] == 10i32 && t.words[25] == 13i32
+    let u = W14dVec20003c1760 {}
+    u.vec_end = 4i32
+    u.words[0] = 10i32
+    u.words[5] = 11i32
+    u.words[10] = 12i32
+    u.words[15] = 13i32
+    w14d_insert_003c1760(mut u, 1i32, 5i32, val, -1i32)
+    assert u.vec_end == 9i32 && u.words[0] == 10i32
+    assert u.words[5] == 99i32 && u.words[25] == 99i32 && u.words[30] == 11i32 && u.words[40] == 13i32
+    let a = W14dVec20003c1760 {}
+    a.vec_end = 3i32
+    a.words[0] = 10i32
+    a.words[5] = 77i32
+    a.words[6] = 76i32
+    a.words[7] = 75i32
+    a.words[10] = 12i32
+    let aval: [i32; 3] = [0i32, 0i32, 0i32]
+    w14d_insert_003c1760(mut a, 0i32, 1i32, aval, 1i32)
+    assert a.vec_end == 4i32
+    assert a.words[0] == 77i32 && a.words[1] == 76i32 && a.words[5] == 10i32 && a.words[10] == 77i32 && a.words[15] == 12i32
+}
+
+// ================= FUN_002bfae8 =================
+
+@repr(C) @derive(Copy)
+pub struct W14dDelegate002bfae8 {
+    pub sentinel: i32 = 0x3dca08i32,
+    pub obj_first: i32 = 0i32,
+    pub attached_vals: [i32; 16] = [0i32; 16],
+    pub attached_count: i32 = 0i32,
+    pub found_node: i32 = -1i32,
+    pub g_next: [i32; 16] = [0i32; 16],
+    pub g_prev: [i32; 16] = [0i32; 16],
+    pub g_val: [i32; 16] = [0i32; 16],
+    pub g_count: i32 = 0i32,
+    pub m_next: [i32; 16] = [0i32; 16],
+    pub m_prev: [i32; 16] = [0i32; 16],
+    pub m_key: [i32; 16] = [0i32; 16],
+    pub m_count: i32 = 0i32,
+    pub sub_head: [i32; 17] = [-1i32; 17],
+    pub sub_owner: [i32; 64] = [0i32; 64],
+    pub sub_val: [i32; 64] = [0i32; 64],
+    pub sub_key: [i32; 64] = [0i32; 64],
+    pub sub_next: [i32; 64] = [-1i32; 64],
+    pub sub_count: i32 = 0i32,
+}
+
+pub fn w14d_bfce8_002bfae8(mut s: W14dDelegate002bfae8, owner: i32, value: i32, subkey: i32) {
+    // FUN_002bfce8: allocate a 0x10 node {value,subkey} and link it
+    // immediately after the owner's sentinel (head insertion).
+    let e = s.sub_count
+    s.sub_count = s.sub_count + 1i32
+    s.sub_owner[e.to_u64()] = owner
+    s.sub_val[e.to_u64()] = value
+    s.sub_key[e.to_u64()] = subkey
+    s.sub_next[e.to_u64()] = s.sub_head[owner.to_u64()]
+    s.sub_head[owner.to_u64()] = e
+}
+
+/// FUN_002bfae8: register a delegate value (param_2) on the object at
+/// param_1, keyed by param_3 with subkey param_4 (PTR_DAT_003dca08,
+/// held in the sentinel field, means "none").
+/// Entry calls FUN_002bfe18, which walks the existing lists for the
+/// value and unlinks a prior attachment of it (here: removed from
+/// attached_vals), and FUN_002c1738(value,*param_1), which attaches the
+/// value to the object (appended to attached_vals here).
+/// When key is the sentinel, a 0xc node holding the value is linked
+/// immediately after the sentinel list at param_1[2] (through its
+/// +4 word).  Otherwise the keyed list at param_1+5 is searched: a
+/// found key receives FUN_002bfce8(node+2,value,subkey) (subkey
+/// defaults to the key when it is the sentinel); a missing key
+/// allocates a 0x18 node whose +8 pair is built by FUN_003c65b0
+/// (key copied, sublist sentinel self-linked), links it after the
+/// param_1+5 sentinel, and registers the value through
+/// FUN_002bfce8(*(param_1+6)+8,...) on owner 16, the fallback
+/// sublist.  Lists are index-linked arrays with node 0 as each
+/// sentinel; sublist entries record (owner,value,subkey).
+pub fn w14d_register_002bfae8(mut s: W14dDelegate002bfae8, value: i32, key: i32, subkey: i32) {
+    let ai = 0i32
+    while ai < s.attached_count {
+        if s.attached_vals[ai.to_u64()] == value {
+            let sh = ai
+            while sh + 1i32 < s.attached_count {
+                s.attached_vals[sh.to_u64()] = s.attached_vals[(sh + 1i32).to_u64()]
+                sh += 1i32
+            }
+            s.attached_count -= 1i32
+            ai = s.attached_count
+        } else {
+            ai += 1i32
+        }
+    }
+    if s.attached_count < 16i32 {
+        s.attached_vals[s.attached_count.to_u64()] = value
+        s.attached_count += 1i32
+    }
+    if key == s.sentinel {
+        let node = s.g_count + 1i32
+        s.g_count = node
+        s.g_val[node.to_u64()] = value
+        let old_next = s.g_next[0]
+        s.g_prev[node.to_u64()] = 0i32
+        s.g_next[node.to_u64()] = old_next
+        if old_next != 0i32 { s.g_prev[old_next.to_u64()] = node }
+        s.g_next[0] = node
+        return
+    }
+    let eff_sub = if subkey == s.sentinel { key } else { subkey }
+    let cur = s.m_next[0]
+    s.found_node = -1i32
+    while cur != 0i32 {
+        if s.m_key[cur.to_u64()] == key {
+            s.found_node = cur
+            break
+        }
+        cur = s.m_next[cur.to_u64()]
+    }
+    if s.found_node != -1i32 {
+        w14d_bfce8_002bfae8(mut s, s.found_node, value, eff_sub)
+        return
+    }
+    let mnode = s.m_count + 1i32
+    s.m_count = mnode
+    s.m_key[mnode.to_u64()] = key
+    let m_old = s.m_next[0]
+    s.m_prev[mnode.to_u64()] = 0i32
+    s.m_next[mnode.to_u64()] = m_old
+    if m_old != 0i32 { s.m_prev[m_old.to_u64()] = mnode }
+    s.m_next[0] = mnode
+    w14d_bfce8_002bfae8(mut s, 16i32, value, eff_sub)
+}
+
+test "wave14d FUN_002bfae8 sentinel list, keyed create and reuse" {
+    let s = W14dDelegate002bfae8 {}
+    let none = 0x3dca08i32
+    w14d_register_002bfae8(mut s, 100i32, none, none)
+    w14d_register_002bfae8(mut s, 101i32, none, none)
+    assert s.attached_count == 2i32 && s.attached_vals[0] == 100i32 && s.attached_vals[1] == 101i32
+    assert s.g_count == 2i32 && s.g_next[0] == 2i32 && s.g_next[2] == 1i32 && s.g_val[1] == 100i32 && s.g_val[2] == 101i32
+    assert s.g_prev[1] == 2i32 && s.g_prev[2] == 0i32
+    w14d_register_002bfae8(mut s, 200i32, 555i32, none)
+    assert s.m_count == 1i32 && s.m_key[1] == 555i32 && s.m_next[0] == 1i32
+    assert s.sub_count == 1i32 && s.sub_owner[0] == 16i32 && s.sub_val[0] == 200i32 && s.sub_key[0] == 555i32
+    w14d_register_002bfae8(mut s, 201i32, 555i32, 777i32)
+    assert s.found_node == 1i32 && s.sub_count == 2i32
+    assert s.sub_owner[1] == 1i32 && s.sub_val[1] == 201i32 && s.sub_key[1] == 777i32
+    assert s.sub_head[1] == 1i32 && s.sub_head[16] == 0i32 && s.m_count == 1i32
+    w14d_register_002bfae8(mut s, 202i32, 556i32, 778i32)
+    assert s.attached_count == 5i32 && s.attached_vals[4] == 202i32 && s.m_next[0] == 2i32 && s.m_next[2] == 1i32 && s.m_key[2] == 556i32
+    assert s.sub_owner[2] == 16i32 && s.sub_head[16] == 2i32 && s.sub_next[2] == 0i32
+}
+
+// ================= FUN_00270d98 =================
+
+@repr(C) @derive(Copy)
+pub struct W14dAudio00270d98 {
+    pub cur: i32 = 0i32,
+    pub prev: i32 = 0i32,
+    pub prev_start: f32 = 0.0,
+    pub start: f32 = 0.0,
+    pub flag_a0: i32 = 0i32,
+    pub q_node: [i32; 16] = [0i32; 16],
+    pub q_time: [f32; 16] = [0.0; 16],
+    pub q_head: i32 = 0i32,
+    pub q_tail: i32 = 0i32,
+    pub clock1: f32 = 0.0,
+    pub node_channel: [i32; 16] = [0i32; 16],
+    pub channel_time: [f32; 16] = [0.0; 16],
+    pub node_dur: [f32; 16] = [0.0; 16],
+    pub node_pos80: [f32; 16] = [0.0; 16],
+    pub play_pos: [f32; 16] = [0.0; 16],
+    pub play_vol: [f32; 16] = [0.0; 16],
+    pub play_node: [i32; 16] = [0i32; 16],
+    pub play_flag: [i32; 16] = [0i32; 16],
+    pub play_count: i32 = 0i32,
+}
+
+pub fn w14d_play_00270d98(mut s: W14dAudio00270d98, pos: f32, vol: f32, node: i32, flag: i32) {
+    // FUN_00280c00(pos,vol,node,flag): start playback of node at pos
+    // with vol; the active play is appended to the play queue.
+    let at = s.play_count
+    if at >= 0i32 && at < 16i32 {
+        s.play_pos[at.to_u64()] = pos
+        s.play_vol[at.to_u64()] = vol
+        s.play_node[at.to_u64()] = node
+        s.play_flag[at.to_u64()] = flag
+    }
+    s.play_count = s.play_count + 1i32
+}
+
+pub fn w14d_switch_00270d98(mut s: W14dAudio00270d98, newnode: i32) {
+    // FUN_00270f90(0.0,this,newnode) first branch: the new node becomes
+    // current, the old current becomes previous with its start time,
+    // the vtable slot at +0x14 of the new node runs (its effect here is
+    // the flag/start reset below), and start takes the new node's
+    // channel time.
+    let old = s.cur
+    s.cur = newnode
+    s.prev_start = s.start
+    s.prev = old
+    let ch = s.node_channel[newnode.to_u64()]
+    s.flag_a0 = 0i32
+    s.start = s.channel_time[ch.to_u64()]
+}
+
+/// FUN_00270d98: per-tick scheduled-audio update for the subobject at
+/// parent+0x318 (called by FUN_0026e220).  The queue at +0x70/+0x80
+/// (q_head/q_tail indices into q_node/q_time) is drained while its
+/// head time (*(head)+4) is <= FUN_002c6250(0x51c110,1) (channel-1
+/// time, kept in clock1), popping via FUN_003a90d8; the last popped
+/// node, when nonzero and different from current (+0x60), becomes
+/// current through FUN_00270f90(0,this,node) (prev=+0x6c <- old
+/// current, prev_start=+0x68 <- old start +0x64, start <- channel time
+/// of the new node's channel, +0xa0 <- 0).  With a current node:
+/// position = (channel_time(channel(cur)) - start) *
+/// FUN_001ab018(cur) and fade = *(cur+0x80) / FUN_001ab018(cur).
+/// fade==0 or no previous clears prev; an active fade (now <=
+/// start+fade) crossfades both nodes via FUN_00280c00 (current at 1.0,
+/// previous at 1-(now-start)/fade, both flag 0, +0xa0 <- 0); otherwise
+/// prev is cleared and current alone plays with the +0xa0 flag, which
+/// is then set to 1.  FUN_00271f48 (empty in the original) runs last.
+/// Node/channel data comes from the node_channel/channel_time/
+/// node_dur/node_pos80 tables; FUN_00280c00 starts playback, appended
+/// to the play queue here.
+pub fn w14d_tick_00270d98(mut s: W14dAudio00270d98) {
+    let last_popped = 0i32
+    if s.q_head != s.q_tail {
+        let now = s.clock1
+        last_popped = 0i32
+        while s.q_head != s.q_tail && s.q_time[s.q_head.to_u64()] <= now {
+            last_popped = s.q_node[s.q_head.to_u64()]
+            s.q_head = s.q_head + 1i32
+        }
+        if last_popped != 0i32 {
+            if last_popped != s.cur {
+                w14d_switch_00270d98(mut s, last_popped)
+            }
+        }
+    }
+    if s.cur != 0i32 {
+        let ch = s.node_channel[s.cur.to_u64()]
+        let now2 = s.channel_time[ch.to_u64()]
+        let dur_cur = s.node_dur[s.cur.to_u64()]
+        let elapsed_pos = (now2 - s.start) * dur_cur
+        let fade = s.node_pos80[s.cur.to_u64()] / dur_cur
+        let done = false
+        if fade == 0.0 {
+            s.prev = 0i32
+        } else {
+            if s.prev == 0i32 {
+                s.prev = 0i32
+            } else {
+                if now2 <= s.start + fade {
+                    let ch2 = s.node_channel[s.cur.to_u64()]
+                    let now3 = s.channel_time[ch2.to_u64()]
+                    let prev_pos = (now3 - s.prev_start) * s.node_dur[s.prev.to_u64()]
+                    w14d_play_00270d98(mut s, elapsed_pos, 1.0, s.cur, 0i32)
+                    w14d_play_00270d98(mut s, prev_pos, 1.0 - (now2 - s.start) / fade, s.prev, 0i32)
+                    s.flag_a0 = 0i32
+                    done = true
+                } else {
+                    s.prev = 0i32
+                }
+            }
+        }
+        if !done {
+            let fl = s.flag_a0
+            w14d_play_00270d98(mut s, elapsed_pos, 1.0, s.cur, fl)
+            s.flag_a0 = 1i32
+        }
+    }
+}
+
+test "wave14d FUN_00270d98 queue drain, switch and crossfade" {
+    let s = W14dAudio00270d98 {}
+    s.cur = 2i32
+    s.prev = 1i32
+    s.prev_start = 0.0
+    s.start = 4.0
+    s.flag_a0 = 1i32
+    s.q_node[0] = 3i32
+    s.q_time[0] = 1.0
+    s.q_node[1] = 2i32
+    s.q_time[1] = 2.0
+    s.q_node[2] = 5i32
+    s.q_time[2] = 9.0
+    s.q_head = 0i32
+    s.q_tail = 3i32
+    s.clock1 = 5.0
+    s.node_channel[1] = 0i32
+    s.node_channel[2] = 0i32
+    s.channel_time[0] = 6.0
+    s.node_dur[1] = 2.0
+    s.node_dur[2] = 0.5
+    s.node_pos80[2] = 2.0
+    w14d_tick_00270d98(mut s)
+    // pops 3(t1) then 2(t2); last==cur so no switch; fade=2/0.5=4,
+    // now6 <= start4+4 -> crossfade vol 1-(6-4)/4 = 0.5
+    assert s.q_head == 2i32 && s.cur == 2i32
+    assert s.play_count == 2i32 && s.play_node[0] == 2i32 && s.play_pos[0] == 1.0 && s.play_vol[0] == 1.0 && s.play_flag[0] == 0i32
+    assert s.play_node[1] == 1i32 && s.play_pos[1] == 12.0 && s.play_vol[1] == 0.5 && s.play_flag[1] == 0i32
+    assert s.flag_a0 == 0i32 && s.prev == 1i32
+    let t = W14dAudio00270d98 {}
+    t.cur = 1i32
+    t.start = 1.0
+    t.flag_a0 = 1i32
+    t.q_node[0] = 2i32
+    t.q_time[0] = 0.5
+    t.q_tail = 1i32
+    t.clock1 = 1.0
+    t.node_channel[1] = 0i32
+    t.node_channel[2] = 1i32
+    t.channel_time[0] = 3.0
+    t.channel_time[1] = 5.0
+    t.node_dur[1] = 4.0
+    t.node_dur[2] = 2.0
+    t.node_pos80[2] = 0.0
+    w14d_tick_00270d98(mut t)
+    // switch to 2 (prev=1, prev_start=1, start=5); fade 0 -> prev
+    // cleared, single play flag = 0 (reset by switch), pos=(5-5)*2
+    assert t.cur == 2i32 && t.prev == 0i32 && t.prev_start == 1.0 && t.start == 5.0
+    assert t.play_count == 1i32 && t.play_node[0] == 2i32 && t.play_pos[0] == 0.0 && t.play_flag[0] == 0i32 && t.flag_a0 == 1i32
+    let u = W14dAudio00270d98 {}
+    w14d_tick_00270d98(mut u)
+    assert u.play_count == 0i32 && u.cur == 0i32 && u.q_head == u.q_tail
+    let v = W14dAudio00270d98 {}
+    v.cur = 1i32
+    v.prev = 0i32
+    v.start = 2.0
+    v.flag_a0 = 1i32
+    v.node_channel[1] = 0i32
+    v.channel_time[0] = 4.0
+    v.node_dur[1] = 3.0
+    v.node_pos80[1] = 6.0
+    w14d_tick_00270d98(mut v)
+    assert v.play_count == 1i32 && v.play_pos[0] == 6.0 && v.play_flag[0] == 1i32 && v.flag_a0 == 1i32
+}
+
+// ================= FUN_002fa2d8 =================
+
+@repr(C) @derive(Copy)
+pub struct W14dAsyncRead002fa2d8 {
+    pub global_enabled: bool = false,
+    pub job_present: bool = false,
+    pub job_addr: i32 = 0x52aa80i32,
+    pub job_w0: i32 = 0i32,
+    pub job_flags: i32 = 0i32,
+    pub next_sema: i32 = 77i32,
+    pub reply_by_w0: [i32; 128] = [0i32; 128],
+    pub submit_reject_by_w0: [bool; 128] = [false; 128],
+    pub gen_word: i32 = 1i32,
+    pub result_slot: i32 = 0i32,
+    pub reg_slots: [i32; 32] = [-1i32; 32],
+    pub locked: bool = false,
+    pub waited: bool = false,
+    pub signalled: bool = false,
+    pub freed_semas: [i32; 8] = [0i32; 8],
+    pub freed_len: i32 = 0i32,
+    pub flushed_addrs: [i32; 4] = [0i32; 4],
+    pub flushed_lens: [i32; 4] = [0i32; 4],
+    pub flushed_len: i32 = 0i32,
+    pub req_w0: i32 = 0i32,
+    pub req_off: i32 = 0i32,
+    pub req_cc: i32 = 0i32,
+    pub req_name: i32 = 0i32,
+    pub req_buf: i32 = 0i32,
+    pub req_len: i32 = 0i32,
+    pub req_c8: i32 = 0i32,
+    pub req_bufptr: i32 = 0i32,
+    pub req_size: i32 = 0i32,
+    pub req_sema: i32 = 0i32,
+    pub req_sema_stored: i32 = 0i32,
+    pub reg_slot: i32 = -1i32,
+}
+
+fn w14d_delete_sema_002fa2d8(mut s: W14dAsyncRead002fa2d8, sema: i32) {
+    if s.freed_len >= 0i32 && s.freed_len < 8i32 {
+        s.freed_semas[s.freed_len.to_u64()] = sema
+        s.freed_len += 1i32
+    }
+}
+
+fn w14d_flush_002fa2d8(mut s: W14dAsyncRead002fa2d8, addr: i32, len: i32) {
+    if s.flushed_len >= 0i32 && s.flushed_len < 4i32 {
+        s.flushed_addrs[s.flushed_len.to_u64()] = addr
+        s.flushed_lens[s.flushed_len.to_u64()] = len
+        s.flushed_len += 1i32
+    }
+}
+
+/// FUN_002fa2d8: asynchronous/synchronous SceStdio read submit.
+/// FUN_002f94b8() yields a job slot (job_present/job_addr/job_w0/
+/// job_flags) and FUN_002f9938(2) takes the global lock (locked set;
+/// DAT_003dee94, always released exactly once per call below).
+/// Disabled global, no job, or job flags==0 all return -9
+/// (0xfffffff7).  Otherwise the request block at 0x529580 is filled
+/// (job word0, (job_addr-0x52a280)>>4, cc=1, "SceStdioReadSema",
+/// buf/len), a semaphore is created from the next_sema bump counter,
+/// and when flags&0x8000 (async) the sema id is registered into the
+/// first free slot of the 32-entry DAT_003dee08 table under its
+/// lock (stored negated; none when all 32 slots are busy), then the
+/// waiter is signalled (signalled set).  Unless flags&0x20000000 the
+/// caller buffer is cache-flushed (FUN_002f82c0); the request block
+/// is always flushed (both flushes appended to the flushed lists),
+/// then FUN_002f93c8 submits.  A submit rejected for this job word
+/// (submit_reject_by_w0), or a zero generation word afterwards,
+/// deletes the sema (onto freed_semas) and returns -11
+/// (0xfffffff5).  Synchronous (no 0x8000 bit): wait on the sema
+/// (waited set), delete it, and return the reply word for this job
+/// word (reply_by_w0, the auStack_b0[0] filled by the submit).
+/// Async: delete the sema and return 0.
+pub fn w14d_read_002fa2d8(mut s: W14dAsyncRead002fa2d8, buf: i32, len: i32) -> i32 {
+    s.locked = true
+    if !s.global_enabled || !s.job_present {
+        s.locked = false
+        return -9i32
+    }
+    if s.job_flags != 0i32 {
+        s.req_w0 = s.job_w0
+        s.req_off = (s.job_addr - 0x52a280i32) / 16i32
+        s.req_cc = 1i32
+        s.req_name = 0x460908i32
+        s.req_buf = buf
+        s.req_len = len
+        s.req_c8 = 0i32
+        s.req_bufptr = s.result_slot
+        s.req_size = 4i32
+        s.req_sema = s.next_sema
+        s.next_sema += 1i32
+        s.req_sema_stored = s.req_sema
+        let async_bit = (s.job_flags & 0x8000i32) != 0i32
+        if async_bit {
+            if s.reg_slots[0] == -1i32 {
+                s.reg_slots[0] = s.req_sema
+                s.req_sema_stored = -s.req_sema
+                s.reg_slot = 0i32
+            } else {
+                let i = 1i32
+                while true {
+                    if 0x1fi32 < i { break }
+                    let cur = s.reg_slots[i.to_u64()]
+                    let at = i
+                    i = i + 1i32
+                    if cur == -1i32 {
+                        s.reg_slots[at.to_u64()] = s.req_sema
+                        s.req_sema_stored = -s.req_sema
+                        s.reg_slot = at
+                        break
+                    }
+                }
+            }
+            s.signalled = true
+        }
+        if (s.job_flags & 0x20000000i32) == 0i32 {
+            w14d_flush_002fa2d8(mut s, buf, len)
+        }
+        w14d_flush_002fa2d8(mut s, 0x529580i32, 32i32)
+        let w0idx = if s.job_w0 >= 0i32 && s.job_w0 < 128i32 { s.job_w0 } else { 0i32 }
+        if s.submit_reject_by_w0[w0idx.to_u64()] {
+            w14d_delete_sema_002fa2d8(mut s, s.req_sema)
+            s.locked = false
+            return -11i32
+        }
+        s.locked = false
+        if s.gen_word == 0i32 {
+            w14d_delete_sema_002fa2d8(mut s, s.req_sema)
+            return -11i32
+        }
+        if !async_bit {
+            s.waited = true
+            w14d_delete_sema_002fa2d8(mut s, s.req_sema)
+            return s.reply_by_w0[w0idx.to_u64()]
+        }
+        w14d_delete_sema_002fa2d8(mut s, s.req_sema)
+        return 0i32
+    }
+    s.locked = false
+    -9i32
+}
+
+test "wave14d FUN_002fa2d8 sync, async registration and failures" {
+    let s = W14dAsyncRead002fa2d8 {}
+    let r0 = w14d_read_002fa2d8(mut s, 4096i32, 512i32)
+    assert r0 == -9i32 && s.locked == false && s.next_sema == 77i32 && s.freed_len == 0i32
+    let t = W14dAsyncRead002fa2d8 {}
+    t.global_enabled = true
+    t.job_present = true
+    t.job_w0 = 33i32
+    t.job_flags = 0i32
+    let r1 = w14d_read_002fa2d8(mut t, 4096i32, 512i32)
+    assert r1 == -9i32 && t.locked == false && t.next_sema == 77i32 && t.freed_len == 0i32
+    let u = W14dAsyncRead002fa2d8 {}
+    u.global_enabled = true
+    u.job_present = true
+    u.job_addr = 0x52aa80i32 + 48i32
+    u.job_w0 = 44i32
+    u.job_flags = 1i32
+    u.reply_by_w0[44] = 1234i32
+    let r2 = w14d_read_002fa2d8(mut u, 8192i32, 256i32)
+    assert r2 == 1234i32 && u.req_w0 == 44i32 && u.req_off == 131i32 && u.req_cc == 1i32
+    assert u.req_buf == 8192i32 && u.req_len == 256i32 && u.req_size == 4i32 && u.req_sema == 77i32 && u.next_sema == 78i32
+    assert u.freed_len == 1i32 && u.freed_semas[0] == 77i32 && u.waited == true && u.locked == false
+    assert u.flushed_len == 2i32 && u.flushed_addrs[0] == 8192i32 && u.flushed_lens[0] == 256i32 && u.flushed_addrs[1] == 0x529580i32 && u.flushed_lens[1] == 32i32
+    assert u.signalled == false && u.reg_slot == -1i32
+    let v = W14dAsyncRead002fa2d8 {}
+    v.global_enabled = true
+    v.job_present = true
+    v.job_flags = 0x8000i32
+    v.reg_slots[0] = 555i32
+    let r3 = w14d_read_002fa2d8(mut v, 4096i32, 64i32)
+    assert r3 == 0i32 && v.reg_slot == 1i32 && v.reg_slots[1] == 77i32 && v.req_sema_stored == -77i32
+    assert v.signalled == true && v.waited == false && v.freed_len == 1i32 && v.freed_semas[0] == 77i32 && v.locked == false
+    let w = W14dAsyncRead002fa2d8 {}
+    w.global_enabled = true
+    w.job_present = true
+    w.job_flags = 0x20000001i32
+    w.reply_by_w0[0] = 7i32
+    let r4 = w14d_read_002fa2d8(mut w, 4096i32, 64i32)
+    assert r4 == 7i32 && w.flushed_len == 1i32 && w.flushed_addrs[0] == 0x529580i32
+    let x = W14dAsyncRead002fa2d8 {}
+    x.global_enabled = true
+    x.job_present = true
+    x.job_flags = 1i32
+    x.submit_reject_by_w0[0] = true
+    let r5 = w14d_read_002fa2d8(mut x, 4096i32, 64i32)
+    assert r5 == -11i32 && x.freed_len == 1i32 && x.freed_semas[0] == 77i32 && x.locked == false && x.waited == false
+    let y = W14dAsyncRead002fa2d8 {}
+    y.global_enabled = true
+    y.job_present = true
+    y.job_flags = 1i32
+    y.gen_word = 0i32
+    let r6 = w14d_read_002fa2d8(mut y, 4096i32, 64i32)
+    assert r6 == -11i32 && y.freed_len == 1i32 && y.locked == false && y.waited == false
+    let z = W14dAsyncRead002fa2d8 {}
+    z.global_enabled = true
+    z.job_present = true
+    z.job_flags = 0x8000i32
+    let zi = 0i32
+    while zi < 32i32 {
+        z.reg_slots[zi.to_u64()] = 1000i32 + zi
+        zi = zi + 1i32
+    }
+    let r7 = w14d_read_002fa2d8(mut z, 4096i32, 64i32)
+    assert r7 == 0i32 && z.reg_slot == -1i32 && z.signalled == true && z.req_sema_stored == 77i32 && z.freed_semas[0] == 77i32
+}
+
+// ================= FUN_001cb8d8 =================
+
+@repr(C) @derive(Copy)
+pub struct W14dCtor001cb8d8 {
+    pub words: [i32; 64] = [0i32; 64],
+    pub base: i32 = 65536i32,
+    pub table15: [i32; 32] = [0i32; 32],
+    pub t15b8: i32 = 0i32,
+    pub table84: [i32; 32] = [0i32; 32],
+    pub t8420: i32 = 0i32,
+    pub t8438: i32 = 0i32,
+    pub t8440: i32 = 0i32,
+    pub t8448: i32 = 0i32,
+    pub t8450: i32 = 0i32,
+    pub t8458: i32 = 0i32,
+    pub t8460: i32 = 0i32,
+    pub t8468: i32 = 0i32,
+    pub t84a0: i32 = 0i32,
+    pub ram84a2_hi: i32 = 0i32,
+    pub stack1f0_addr: i32 = 2097152i32,
+    pub stack170_addr: i32 = 2105344i32,
+    pub stackf0_addr: i32 = 2113536i32,
+    pub copy15: [i32; 32] = [0i32; 32],
+    pub copy84: [i32; 32] = [0i32; 32],
+    pub adj_1e8: i32 = 0i32,
+    pub adj_120: i32 = 0i32,
+    pub adj_1680: i32 = 0i32,
+    pub adj_150: i32 = 0i32,
+    pub adj_148: i32 = 0i32,
+    pub adj_140: i32 = 0i32,
+    pub adj_138: i32 = 0i32,
+    pub adj_130: i32 = 0i32,
+    pub adj_128: i32 = 0i32,
+    pub adj_e8_lo: i32 = 0i32,
+    pub adj_e8_hi: i32 = 0i32,
+    pub stackf0_word: i32 = 0i32,
+    pub stacke0_word: i32 = 0i32,
+}
+
+/// FUN_001cb8d8: constructor (param_2 nonzero = inplace subobject at
+/// +0x60).  Inplace: word0x22/word0 = base+0x60 and word1 =
+/// base+0x88, FUN_002c0a10(+0x60) runs, the DAT_003e15b0 table
+/// (0x80 bytes) is copied to a stack local whose address replaces
+/// the table pointer through word1, the local short at +8
+/// (DAT_003e15b8) is rebased by (short)word1 - ((short)*word1 - 8),
+/// and *(word1+4) takes DAT_003e1598.  FUN_001b54d0(this,0) base
+/// construction follows (its internal writes are overwritten below).
+/// Then *word0 = DAT_003e8418
+/// and *(word1+4) = DAT_003e8498.  When not inplace: the
+/// DAT_003e8418 table is copied to a stack local (word0 target =
+/// local), nine shorts (at local offsets for DAT_003e8420/8438/8440/
+/// 8448/8450/8458/8460/8468) are rebased by (short)this -
+/// ((short)*word0 - 0x60), the following local slots take
+/// DAT_003e8498/DAT_003e84a8, *(word1+4) = &that local pair, and the
+/// DAT_003e84a0 short is rebased by (short)this -
+/// ((short)word1 - 0x88) with the DAT_003e84a2 high bytes carried.
+/// Tail: word0xd = DAT_003e84b0, word0x10 = DAT_003e6780 then
+/// word0x11 = word0, word0x12 = 0, word0x10 = DAT_003e6758, an
+/// 8-byte zeroing (FUN_00303b4c) backs the self-linked pair at
+/// words 0x14/0x15 (both become base+0x50).  Returns param_1.
+/// Tables and stack-local addresses are struct fields; all copying
+/// and rebasing arithmetic is carried out exactly.
+pub fn w14d_construct_001cb8d8(mut s: W14dCtor001cb8d8, inplace: bool) -> i32 {
+    let base = s.base
+    if inplace {
+        let sub = base + 96i32
+        s.words[0x22] = sub
+        s.words[0] = sub
+        s.words[1] = base + 136i32
+        let t1 = (s.words[1] - base) / 4i32
+        if t1 >= 0i32 && t1 < 64i32 { s.words[t1.to_u64()] = 0x3e15b0i32 }
+        let ci = 0i32
+        while ci < 32i32 {
+            s.copy15[ci.to_u64()] = s.table15[ci.to_u64()]
+            ci = ci + 1i32
+        }
+        if t1 >= 0i32 && t1 < 64i32 { s.words[t1.to_u64()] = s.stack1f0_addr }
+        s.adj_1e8 = s.t15b8 + (w14d_i16(s.words[1]) - (w14d_i16(s.words[t1.to_u64()]) - 8i32))
+        if t1 >= 0i32 && t1 < 63i32 { s.words[(t1 + 1i32).to_u64()] = 0x3e1598i32 }
+    }
+    let i0 = (s.words[0] - base) / 4i32
+    if i0 >= 0i32 && i0 < 64i32 { s.words[i0.to_u64()] = 0x3e8418i32 }
+    let i1 = (s.words[1] - base) / 4i32
+    if i1 >= 0i32 && i1 < 63i32 { s.words[(i1 + 1i32).to_u64()] = 0x3e8498i32 }
+    if !inplace {
+        let cj = 0i32
+        while cj < 32i32 {
+            s.copy84[cj.to_u64()] = s.table84[cj.to_u64()]
+            cj = cj + 1i32
+        }
+        if i0 >= 0i32 && i0 < 64i32 { s.words[i0.to_u64()] = s.stack170_addr }
+        let delta = w14d_i16(base) - (w14d_i16(s.words[0]) - 96i32)
+        s.adj_120 = s.t8468 + delta
+        s.adj_1680 = s.t8420 + delta
+        s.adj_150 = s.t8438 + delta
+        s.adj_148 = s.t8440 + delta
+        s.adj_140 = s.t8448 + delta
+        s.adj_138 = s.t8450 + delta
+        s.adj_130 = s.t8458 + delta
+        s.adj_128 = s.t8460 + delta
+        s.stackf0_word = 0x3e8498i32
+        s.stacke0_word = 0x3e84a8i32
+        if i1 >= 0i32 && i1 < 63i32 { s.words[(i1 + 1i32).to_u64()] = s.stackf0_addr }
+        s.adj_e8_lo = s.t84a0 + (w14d_i16(base) - (w14d_i16(s.words[1]) - 136i32))
+        s.adj_e8_hi = s.ram84a2_hi
+    }
+    s.words[0xd] = 0x3e84b0i32
+    s.words[0x10] = 0x3e6780i32
+    s.words[0x11] = s.words[0]
+    s.words[0x12] = 0i32
+    s.words[0x10] = 0x3e6758i32
+    s.words[0x14] = 0i32
+    s.words[0x15] = base + 80i32
+    s.words[0x14] = base + 80i32
+    base
+}
+
+test "wave14d FUN_001cb8d8 inplace and stack-table branches" {
+    let s = W14dCtor001cb8d8 {}
+    let base = 65536i32
+    let ci = 0i32
+    while ci < 32i32 {
+        s.table15[ci.to_u64()] = 3000i32 + ci
+        ci = ci + 1i32
+    }
+    s.t15b8 = 1000i32
+    let r = w14d_construct_001cb8d8(mut s, true)
+    assert r == base
+    assert s.words[0] == base + 96i32 && s.words[1] == base + 136i32
+    assert s.copy15[0] == 3000i32 && s.copy15[31] == 3031i32
+    assert s.words[0x22] == s.stack1f0_addr
+    assert s.adj_1e8 == 1000i32 + (136i32 - (0i32 - 8i32))
+    assert s.words[0x18] == 0x3e8418i32 && s.words[0x23] == 0x3e8498i32
+    assert s.words[0xd] == 0x3e84b0i32 && s.words[0x10] == 0x3e6758i32
+    assert s.words[0x11] == base + 96i32 && s.words[0x12] == 0i32
+    assert s.words[0x14] == base + 80i32 && s.words[0x15] == base + 80i32
+    let t = W14dCtor001cb8d8 {}
+    t.words[0] = base + 48i32
+    t.words[1] = base + 136i32
+    let cj = 0i32
+    while cj < 32i32 {
+        t.table84[cj.to_u64()] = 5000i32 + cj
+        cj = cj + 1i32
+    }
+    t.t8420 = 2000i32
+    t.t8438 = 2001i32
+    t.t8440 = 2002i32
+    t.t8448 = 2003i32
+    t.t8450 = 2004i32
+    t.t8458 = 2005i32
+    t.t8460 = 2006i32
+    t.t8468 = 2007i32
+    t.t84a0 = 2008i32
+    t.ram84a2_hi = 424242i32
+    let r2 = w14d_construct_001cb8d8(mut t, false)
+    assert r2 == base && t.copy15[0] == 0i32
+    assert t.copy84[0] == 5000i32 && t.copy84[31] == 5031i32
+    assert t.words[12] == t.stack170_addr && t.words[0x23] == t.stackf0_addr
+    // delta = (short)base - ((short)(base+48) - 0x60) = 0 - (48-96) = 48
+    assert t.adj_1680 == 2048i32 && t.adj_150 == 2049i32 && t.adj_148 == 2050i32 && t.adj_140 == 2051i32
+    assert t.adj_138 == 2052i32 && t.adj_130 == 2053i32 && t.adj_128 == 2054i32 && t.adj_120 == 2055i32
+    assert t.adj_e8_lo == 2008i32 && t.adj_e8_hi == 424242i32
+    assert t.stackf0_word == 0x3e8498i32 && t.stacke0_word == 0x3e84a8i32
+    assert t.words[0x11] == base + 48i32 && t.words[0x14] == base + 80i32
+}
+
+// ================= FUN_003a8b98 =================
+
+@repr(C) @derive(Copy)
+pub struct W14dHash003a8b98 {
+    pub buckets: [i32; 16] = [0i32; 16],
+    pub buckets_len: i32 = 9i32,
+    pub n_next: [i32; 64] = [0i32; 64],
+    pub n_key: [i32; 64] = [0i32; 64],
+    pub map_count: i32 = 0i32,
+    pub next_node: i32 = 20i32,
+    pub next_alloc: i32 = 5000i32,
+    pub out_node: i32 = -1i32,
+    pub out_inserted: i32 = 0i32,
+    pub bucket_idx: i32 = -1i32,
+    pub trapped: bool = false,
+    pub clone_begin: i32 = 0i32,
+    pub clone_end: i32 = 0i32,
+    pub clone_cur: i32 = 0i32,
+    pub clone_bytes: i32 = 0i32,
+    pub clone_len: i32 = 0i32,
+    pub clone_data: [i32; 16] = [0i32; 16],
+}
+
+pub fn w14d_hash_create_003a8b98(mut s: W14dHash003a8b98, key: i32, vec: [i32; 16], vec_len: i32, idx: i32, head: i32) -> i32 {
+    // Shared node construction of FUN_003a89c8 / the not-found tail:
+    // allocate 0x18, key at +4, clone the key's vector word range
+    // (alloc (end-begin) bytes from the next_alloc arena, FUN_003039a4
+    // copy when non-empty).
+    let bytes = vec_len * 4i32
+    s.clone_bytes = bytes
+    s.clone_len = vec_len
+    s.clone_begin = s.next_alloc
+    if bytes > 0i32 { s.next_alloc = s.next_alloc + bytes }
+    s.clone_end = s.clone_begin + bytes
+    s.clone_cur = s.clone_begin
+    if vec_len > 0i32 {
+        let i = 0i32
+        while i < vec_len {
+            s.clone_data[i.to_u64()] = vec[i.to_u64()]
+            i = i + 1i32
+        }
+        s.clone_cur = s.clone_begin + bytes
+    }
+    let node = s.next_node
+    s.next_node = s.next_node + 1i32
+    s.n_key[node.to_u64()] = key
+    s.n_next[node.to_u64()] = head
+    s.buckets[idx.to_u64()] = node
+    s.map_count = s.map_count + 1i32
+    s.out_node = node
+    s.out_inserted = 1i32
+    node
+}
+
+/// FUN_003a8b98: unordered_map insert-or-find.  param_2 is the map
+/// (bucket array at +0xc, its end at +0x10, element count at +0x1c;
+/// kept as buckets/buckets_len/map_count), param_3 the key pair
+/// {key, vec_begin, vec_end} (passed as key plus a vec word array
+/// and length).  Bucket count is ((end-begin)>>2)-1 and the index is
+/// key % that count (a zero count traps: trapped set and the out pair
+/// unchanged).  An empty bucket (head == buckets[idx+1]) creates the
+/// node through FUN_003a89c8; a chain hit on node key
+/// (node+4) returns {node,0}; a miss allocates a 0x18 node, clones
+/// the value vector, links it at the bucket head and bumps the
+/// count, returning {node,1}.  Bucket sentinel node ids (>=1000,
+/// stored in buckets[idx+1]) terminate chains.  Returns out_node.
+pub fn w14d_hash_003a8b98(mut s: W14dHash003a8b98, key: i32, vec: [i32; 16], vec_len: i32) -> i32 {
+    let bc_minus1 = s.buckets_len - 1i32
+    if bc_minus1 == 0i32 {
+        s.trapped = true
+        return s.out_node
+    }
+    let idx = key % bc_minus1
+    s.bucket_idx = idx
+    let sentinel = s.buckets[(idx + 1i32).to_u64()]
+    let head = s.buckets[idx.to_u64()]
+    if head == sentinel {
+        return w14d_hash_create_003a8b98(mut s, key, vec, vec_len, idx, head)
+    }
+    let cur = head
+    while cur != sentinel {
+        if s.n_key[cur.to_u64()] == key {
+            s.out_node = cur
+            s.out_inserted = 0i32
+            return cur
+        }
+        cur = s.n_next[cur.to_u64()]
+    }
+    w14d_hash_create_003a8b98(mut s, key, vec, vec_len, idx, head)
+}
+
+test "wave14d FUN_003a8b98 find, miss-insert, empty bucket and trap" {
+    let vec: [i32; 16] = [11i32, 22i32, 33i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+    let s = W14dHash003a8b98 {}
+    s.buckets[4] = 5i32
+    s.buckets[5] = 1005i32
+    s.n_key[5] = 20i32
+    s.n_next[5] = 1005i32
+    s.map_count = 7i32
+    let r = w14d_hash_003a8b98(mut s, 20i32, vec, 3i32)
+    assert r == 5i32 && s.bucket_idx == 4i32 && s.out_node == 5i32 && s.out_inserted == 0i32
+    assert s.map_count == 7i32 && s.clone_len == 0i32 && s.trapped == false
+    let r2 = w14d_hash_003a8b98(mut s, 28i32, vec, 3i32)
+    assert r2 == 20i32 && s.out_inserted == 1i32 && s.map_count == 8i32
+    assert s.buckets[4] == 20i32 && s.n_next[20] == 5i32 && s.n_key[20] == 28i32
+    assert s.clone_len == 3i32 && s.clone_bytes == 12i32
+    assert s.clone_begin == 5000i32 && s.clone_end == 5012i32 && s.clone_cur == 5012i32
+    assert s.clone_data[0] == 11i32 && s.clone_data[1] == 22i32 && s.clone_data[2] == 33i32 && s.out_node == 20i32
+    let t = W14dHash003a8b98 {}
+    t.buckets[4] = 1004i32
+    t.buckets[5] = 1004i32
+    t.map_count = 2i32
+    let r3 = w14d_hash_003a8b98(mut t, 20i32, vec, 0i32)
+    assert r3 == 20i32 && t.out_inserted == 1i32 && t.map_count == 3i32 && t.trapped == false
+    assert t.buckets[4] == 20i32 && t.n_next[20] == 1004i32 && t.clone_bytes == 0i32
+    assert t.clone_begin == t.clone_end && t.clone_cur == t.clone_begin
+    let u = W14dHash003a8b98 {}
+    u.buckets_len = 1i32
+    u.out_node = 999i32
+    let r4 = w14d_hash_003a8b98(mut u, 20i32, vec, 3i32)
+    assert r4 == 999i32 && u.trapped == true && u.out_node == 999i32 && u.clone_len == 0i32 && u.map_count == 0i32
+    let v = W14dHash003a8b98 {}
+    v.buckets[5] = 1005i32
+    v.buckets[6] = 1005i32
+    let r5 = w14d_hash_003a8b98(mut v, 37i32, vec, 1i32)
+    assert r5 == 20i32 && v.bucket_idx == 5i32 && v.clone_data[0] == 11i32 && v.map_count == 1i32
+}

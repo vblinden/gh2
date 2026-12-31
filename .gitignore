@@ -1,0 +1,35 @@
+# Game image and extracted disc files
+Guitar Hero II.iso
+/disc/
+/expanded/
+
+# Build/scratch and binaries
+/tmp/
+*.o
+*.a
+*.so
+*.dylib
+/tools/vgs2wav
+/port/gh2-native
+/port/native/libgh2*
+/port/web/gh2.wasm
+
+# Generated game data/assets (rebuilt from the ISO with tools/build_assets.sh)
+/port/assets/
+/port/web/data/
+gh2_save.bin
+/dist/
+
+# Python/test cache
+__pycache__/
+*.pyc
+/port/data/
+
+# Ghidra project and decompilation output (regenerate with tools/ghidra)
+/decomp/
+
+# Extracted data dumps (regenerate with tools/milo_font.py, etc.)
+/docs/highway_visual_data.json
+/docs/ui_visual_data.json
+/docs/milo_font_metrics.json
+/port/gh2-capture

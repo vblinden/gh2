@@ -1,0 +1,513 @@
+namespace gh.stageart
+
+// Original venue stage backdrop for gameplay / menu fallback screens.
+//
+// Composes the curated world/venue textures packed by
+// tools/build_milo_art.py (WORLD_SOURCES: "world_*" IDs in
+// milo_art_meta, from world/<venue>/og/gen/*.milo_ps2) into the
+// 960x540 stage behind the highway:
+//   * a tiled/stretched venue backdrop (brick, cinderblock, op-art,
+//     club tile, theatre deco, arena sky, Stonehenge sky) tinted dark
+//     so it never competes with the highway or the HUD corners,
+//   * the venue's signature sign/motifs (Battle of the Bands banner +
+//     pennants, Rat Cellar neon, RedOctane logo, theatre curtains /
+//     valance / chandelier, festival banners / mountains / tree line,
+//     arena skyline / light rig, Stonehenge stone pillars / moon),
+//   * a stage-floor strip, amp/speaker stacks in the side wedges the
+//     highway leaves visible, and the original crowd figures
+//     (crowd_still / crowd_still_2 / crowd) tiled along the bottom,
+//   * additive stage lighting from the original lighting milos
+//     (spot_circle / spot_glow horizon glow, flare / lens_fade /
+//     lightbody, smoke_lights haze, smoke_particles, dry ice).
+// The band silhouettes are still drawn by gh.game after these layers
+// (draw_band_silhouettes), and the highway/HUD are drawn after the
+// whole background, so the centre of the crowd/floor strips is simply
+// covered in gameplay. When milo_art is not loaded every function
+// here is a no-op and gh.game keeps its procedural backdrop.
+//
+// Composition is deliberately axis-aligned (the gh.miloart blitters
+// are rect blits): venue textures that were diffuse maps for 3D
+// meshes are used as dark-tinted wall/floor/amp panels, while true
+// sprite textures (crowd, neon signs, flares, moon, curtains) keep
+// their transparency. Pure selection/layout helpers are unit-tested
+// below without a Game value.
+
+/// Canonical texture index of `id`, or -1 when unknown.
+pub fn idx(id: str) -> i32 {
+    gh.miloart.tex_index(id)
+}
+
+/// Venue key for the songs.VENUE_OF index (0 battle, 1 small1,
+/// 2 small2, 3 big, 4 theatre, 5 fest, 6 arena, 7 stone).
+pub fn venue_key(v: u32) -> str {
+    if v == 0u32 { return "battle" }
+    if v == 1u32 { return "small1" }
+    if v == 2u32 { return "small2" }
+    if v == 3u32 { return "big" }
+    if v == 4u32 { return "theatre" }
+    if v == 5u32 { return "fest" }
+    if v == 6u32 { return "arena" }
+    if v == 7u32 { return "stone" }
+    "battle"
+}
+
+/// Primary backdrop wall/sky texture tiled behind the stage per venue.
+pub fn backdrop_id(v: u32) -> str {
+    if v == 1u32 { return "world_small1_wall_bricks_black" }
+    if v == 2u32 { return "world_small2_op_wallcolor" }
+    if v == 3u32 { return "world_big_tile_dark" }
+    if v == 4u32 { return "world_theatre_deco_wall" }
+    if v == 6u32 { return "world_arena_stage_bkg_sky" }
+    if v == 7u32 { return "world_stone_st_sky01" }
+    if v == 5u32 { return "world_fest_mountain_range" }
+    "world_battle_bar_cinderblock2"
+}
+
+/// Centred top sign/banner texture per venue (behind the band).
+pub fn sign_id(v: u32) -> str {
+    if v == 1u32 { return "world_small1_sign_ratcellar_neon" }
+    if v == 3u32 { return "world_big_redoctanelogo" }
+    if v == 4u32 { return "world_theatre_curtain_trim" }
+    if v == 5u32 { return "world_fest_banner03" }
+    if v == 6u32 { return "world_arena_lightrig" }
+    if v == 7u32 { return "world_shared_moon" }
+    if v == 2u32 { return "world_small2_op_stagelight02" }
+    "world_battle_bat_battle"
+}
+
+/// Left amp/speaker stack texture per venue.
+pub fn amp_id(v: u32) -> str {
+    if v == 0u32 { return "world_battle_bat_amp_thor" }
+    if v == 2u32 { return "world_small2_orange_amp" }
+    if v == 3u32 { return "world_shared_speakers" }
+    if v == 4u32 { return "world_theatre_krank_amp" }
+    if v == 5u32 { return "world_shared_mesa_boogie_amp_mip" }
+    if v == 6u32 { return "world_shared_mesa_boogie_amp_mip" }
+    if v == 7u32 { return "world_shared_mesa_boogie_amp_mip" }
+    "world_shared_amp_mip"
+}
+
+/// Right amp/speaker stack texture per venue (mirrors the left stack
+/// with the venue's second cabinet where the originals have one).
+pub fn amp_id_right(v: u32) -> str {
+    if v == 2u32 { return "world_shared_amp_mip" }
+    if v == 3u32 { return "world_big_vht_amp_mip" }
+    if v == 4u32 { return "world_shared_mesa_boogie_amp_mip" }
+    if v == 6u32 { return "world_shared_speakers" }
+    if v == 7u32 { return "world_shared_speakers" }
+    amp_id(v)
+}
+
+/// Crowd strip texture per venue (original figure rows; the small2
+/// Blackout Bar crowd uses the wide, small-figure `crowd` texture).
+pub fn crowd_id(v: u32) -> str {
+    if v == 2u32 { return "world_shared_crowd" }
+    if v == 0u32 { return "world_shared_crowd_still_2" }
+    if v == 4u32 { return "world_shared_crowd_still_2" }
+    if v == 6u32 { return "world_shared_crowd_still_2" }
+    "world_shared_crowd_still"
+}
+
+/// Stage-floor strip texture per venue (mostly hidden by the highway
+/// in gameplay; visible in the side wedges and in menus).
+pub fn floor_id(v: u32) -> str {
+    if v == 0u32 { return "world_battle_bat_bleachers" }
+    if v == 2u32 { return "world_small2_op_stagefront" }
+    if v == 4u32 { return "world_theatre_stage_floor" }
+    if v == 7u32 { return "world_stone_st_wood01" }
+    "world_big_floor_plywood"
+}
+
+/// Tint for the tiled backdrop: dark enough that wall detail stays a
+/// texture behind the highway, dimmer still behind menu text, but
+/// bright enough that the authored wall texture (brick, tile,
+/// op-art) reads as a venue instead of a muddy wash. The
+/// psychedelic small2 op-art wall gets the darkest tint of all.
+pub fn backdrop_tint(v: u32, live: bool) -> u32 {
+    let s = if live { 100u32 } else { 78u32 }
+    if v == 2u32 { return gh.draw.rgb(86u32 * s / 100u32, 86u32 * s / 100u32, 104u32 * s / 100u32) }
+    if v == 4u32 { return gh.draw.rgb(165u32 * s / 100u32, 148u32 * s / 100u32, 128u32 * s / 100u32) }
+    if v == 6u32 { return gh.draw.rgb(185u32 * s / 100u32, 175u32 * s / 100u32, 195u32 * s / 100u32) }
+    if v == 7u32 { return gh.draw.rgb(170u32 * s / 100u32, 175u32 * s / 100u32, 165u32 * s / 100u32) }
+    gh.draw.rgb(150u32 * s / 100u32, 142u32 * s / 100u32, 135u32 * s / 100u32)
+}
+
+/// Crowd vertical bob in px (negative = up) for a beat `pulse` in
+/// 0..39: the crowd bounces more while the player is on a streak /
+/// in star power, barely moves behind menus, matching the procedural
+/// crowd it replaces.
+pub fn crowd_bob(live: bool, excited: bool, pulse: i32) -> i32 {
+    if !live { return -(pulse / 16) }
+    if excited { -(pulse / 6) } else { -(pulse / 12) }
+}
+
+/// Amp stack rect for one side: square stacks sitting in the wedges
+/// beside the highway (left edge x=0 / right edge x=960, bottom of
+/// the frame), so the highway covers only their inner-bottom corner.
+pub fn amp_rect(right: bool) -> (i32, i32, i32, i32) {
+    if right { (772, 338, 188, 188) } else { (0, 338, 188, 188) }
+}
+
+/// Crowd strip rect (full width; the highway covers the centre in
+/// gameplay) for a given bob offset.
+pub fn crowd_rect(bob: i32) -> (i32, i32, i32, i32) {
+    (0, 428 + bob, 960, 104)
+}
+
+/// Sign rect per venue: centred in the top band above the band
+/// silhouettes (heads start around y=60, bodies end at the horizon
+/// y=124), sized to each texture's aspect where practical.
+pub fn sign_rect(v: u32) -> (i32, i32, i32, i32) {
+    if v == 1u32 { return (320, 2, 320, 160) }
+    if v == 3u32 { return (392, 0, 176, 176) }
+    if v == 4u32 { return (0, 0, 960, 92) }
+    if v == 5u32 { return (315, 12, 330, 82) }
+    if v == 6u32 { return (120, 0, 720, 72) }
+    if v == 7u32 { return (692, 132, 64, 64) }
+    if v == 2u32 { return (36, 24, 110, 110) }
+    (245, 14, 470, 59)
+}
+
+fn tint3(r: u32, g: u32, b: u32, live: bool) -> u32 {
+    let s = if live { 100u32 } else { 78u32 }
+    gh.draw.rgb(r * s / 100u32, g * s / 100u32, b * s / 100u32)
+}
+
+fn alpha_for(live: bool, base: u32) -> u32 {
+    if live { base } else { base * 78u32 / 100u32 }
+}
+
+fn tex_tint(mut g: gh.Game, id: str, x: i32, y: i32, w: i32, h: i32, alpha: u32, tint: u32) {
+    if g.milo_art_loaded == 0u8 { return }
+    let idx = idx(id)
+    if idx < 0i32 { return }
+    gh.miloart.draw_tex_tint(mut g, idx.to_u32(), x, y, w, h, alpha, tint)
+}
+
+fn tex_plain(mut g: gh.Game, id: str, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    if g.milo_art_loaded == 0u8 { return }
+    let idx = idx(id)
+    if idx < 0i32 { return }
+    gh.miloart.draw_tex(mut g, idx.to_u32(), x, y, w, h, alpha)
+}
+
+fn tex_add(mut g: gh.Game, id: str, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    if g.milo_art_loaded == 0u8 { return }
+    let idx = idx(id)
+    if idx < 0i32 { return }
+    gh.miloart.draw_tex_add(mut g, idx.to_u32(), x, y, w, h, alpha)
+}
+
+fn tile_tint(mut g: gh.Game, id: str, x: i32, y: i32, w: i32, h: i32, tw: i32, th: i32, alpha: u32, tint: u32) {
+    if tw <= 0i32 || th <= 0i32 || w <= 0i32 || h <= 0i32 { return }
+    let ty = y
+    while ty < y + h {
+        let tx = x
+        while tx < x + w {
+            tex_tint(mut g, id, tx, ty, tw, th, alpha, tint)
+            tx += tw
+        }
+        ty += th
+    }
+}
+
+fn draw_amp_stacks(mut g: gh.Game, live: bool, venue: u32) {
+    let (lx, ly, lw, lh) = amp_rect(false)
+    let (rx, ry, rw, rh) = amp_rect(true)
+    let atint = tint3(145u32, 140u32, 140u32, live)
+    tex_tint(mut g, amp_id(venue), lx, ly, lw, lh, 235u32, atint)
+    tex_tint(mut g, amp_id_right(venue), rx, ry, rw, rh, 235u32, atint)
+    // Small floor-monitor speakers in front of each stack (the cone
+    // texture is a clean 64x64 cabinet speaker in the originals;
+    // drawn at the inner top corner of the stacks, where the highway
+    // wedge leaves the stage floor visible).
+    tex_tint(mut g, "world_shared_speaker_cone", lx + 150, ly + 30, 54, 54, alpha_for(live, 150u32), tint3(125u32, 125u32, 125u32, live))
+    tex_tint(mut g, "world_shared_speaker_cone", rx - 58, ry + 30, 54, 54, alpha_for(live, 150u32), tint3(125u32, 125u32, 125u32, live))
+}
+
+fn draw_crowd(mut g: gh.Game, live: bool, venue: u32) {
+    let excited = live && (g.combo >= 15u32 || g.sp_timer > 0u32)
+    let pulse = ((g.anim_ms / 30u32) % 40u32).to_i32()
+    let bob = crowd_bob(live, excited, pulse)
+    let (cx, cy, cw, ch) = crowd_rect(bob)
+    // Tile the figure row across the bottom; in gameplay the highway
+    // covers the centre tile(s), leaving figures in both side wedges.
+    tile_tint(mut g, crowd_id(venue), cx, cy, cw, ch, 220, ch, 235u32, tint3(118u32, 112u32, 122u32, live))
+}
+
+/// Animated stage-lighting overlay (searchlight beams + additive
+/// spot/flare/smoke sprites + dry-ice puffs), drawn live every
+/// frame: over the 2D composite in menus, and over the cached 3D
+/// venue backdrop in gameplay (game.blood draw_background calls it
+/// after the venue_cache blit, before the band silhouettes).
+pub fn draw_dynamic_lights(mut g: gh.Game, live: bool, venue: u32) {
+    // Restraint is the point of this overlay: over the lit 3D stage
+    // (gameplay) the real rigs are already in the geometry, so
+    // these fixed screen-space sprites only add haze. Stacked at
+    // full strength they blew out the centre of the frame (theatre
+    // whiteout) and laid a black blob under the band. Alphas here
+    // are a subtle floor/edge haze, not a second lighting rig.
+    let sway = ((g.anim_ms / 24u32) % 120u32).to_i32() - 60i32
+    let beam_a = alpha_for(live, 7u32)
+    gh.draw.fill_trap_a(mut g, 0, 380, 120 + sway, 260 + sway, 20, 320, gh.draw.rgb(255u32, 190u32, 100u32), beam_a)
+    gh.draw.fill_trap_a(mut g, 0, 380, 700 - sway, 840 - sway, 640, 940, gh.draw.rgb(255u32, 160u32, 80u32), beam_a)
+    gh.draw.fill_trap_a(mut g, 0, 420, 400 - sway / 2, 560 - sway / 2, 360, 600, gh.draw.rgb(255u32, 220u32, 160u32), alpha_for(live, 5u32))
+    // Original lighting sprites (additive): horizon spot, lens and
+    // flares at the rig positions, haze/smoke over the stage floor.
+    tex_add(mut g, "world_shared_smoke_lights", 210, 110, 540, 250, alpha_for(live, 9u32))
+    tex_add(mut g, "world_shared_spot_circle", 355, 55, 250, 125, alpha_for(live, 26u32))
+    tex_add(mut g, "world_shared_spot_glow", 400, 115, 160, 80, alpha_for(live, 18u32))
+    tex_add(mut g, "world_shared_lens_fade", 430, 78, 100, 100, alpha_for(live, 18u32))
+    tex_add(mut g, "world_shared_flare", 105, 22, 72, 72, alpha_for(live, 40u32))
+    tex_add(mut g, "world_shared_flare", 783, 22, 72, 72, alpha_for(live, 40u32))
+    tex_add(mut g, "world_shared_lightbody", 330, 0, 300, 55, alpha_for(live, 22u32))
+    tex_add(mut g, "world_shared_smoke_particles", 180, 330, 600, 170, alpha_for(live, 16u32))
+    // Dry-ice puffs at the front corners of the stage.
+    tex_tint(mut g, "world_shared_dry_ice_particle2", 24, 398, 130, 130, alpha_for(live, 50u32), tint3(115u32, 115u32, 120u32, live))
+    tex_tint(mut g, "world_shared_dry_ice_particle2", 806, 398, 130, 130, alpha_for(live, 50u32), tint3(115u32, 115u32, 120u32, live))
+    // Faint contact shadow under the band at the horizon (drawn
+    // dark by tinting the alpha texture black) — kept small and
+    // weak so it grounds the performers without reading as a
+    // black bar over the stage floor.
+    tex_tint(mut g, "world_shared_band_shadow", 360, 104, 240, 36, alpha_for(live, 35u32), gh.draw.rgb(0u32, 0u32, 0u32))
+    let _ = venue
+}
+
+/// Venue backdrop + signature motifs (everything behind the band).
+pub fn draw_venue_backdrop(mut g: gh.Game, live: bool, venue: u32) {
+    if g.milo_art_loaded == 0u8 { return }
+    let bt = backdrop_tint(venue, live)
+    let ba = alpha_for(live, 185u32)
+    if venue == 0u32 {
+        // Battle of the Bands: gym cinderblock wall, banner sign
+        // with pennants, lamp rigs in the top corners.
+        tile_tint(mut g, backdrop_id(venue), 0, 0, 960, 250, 260, 150, ba, bt)
+        let (sx, sy, sw, sh) = sign_rect(venue)
+        tex_tint(mut g, sign_id(venue), sx, sy, sw, sh, 215u32, tint3(205u32, 195u32, 185u32, live))
+        tex_tint(mut g, "world_battle_bat_banner01", 132, 8, 42, 84, 210u32, tint3(190u32, 170u32, 150u32, live))
+        tex_tint(mut g, "world_battle_bat_banner02", 786, 8, 42, 84, 210u32, tint3(150u32, 170u32, 200u32, live))
+        tex_tint(mut g, "world_battle_bat_lightrig01", 28, 95, 120, 120, alpha_for(live, 160u32), tint3(120u32, 115u32, 110u32, live))
+        tex_tint(mut g, "world_battle_bat_lightrig01", 812, 95, 120, 120, alpha_for(live, 160u32), tint3(120u32, 115u32, 110u32, live))
+    } else if venue == 1u32 {
+        // Rat Cellar: black brick wall, neon cellar sign, cobweb
+        // corner, flaming-shot neon and the gold Rat Cellar plaque.
+        tile_tint(mut g, backdrop_id(venue), 0, 0, 960, 300, 190, 210, ba, bt)
+        let (sx, sy, sw, sh) = sign_rect(venue)
+        tex_plain(mut g, sign_id(venue), sx, sy, sw, sh, alpha_for(live, 225u32))
+        tex_tint(mut g, "world_small1_sign_tsh", 795, 150, 130, 130, alpha_for(live, 165u32), tint3(145u32, 135u32, 115u32, live))
+        tex_tint(mut g, "world_small1_sign_flaming_shot", 830, 290, 48, 96, alpha_for(live, 190u32), tint3(200u32, 190u32, 190u32, live))
+        tex_tint(mut g, "world_small1_web_shadow_decal_left", 0, 0, 170, 255, alpha_for(live, 150u32), tint3(90u32, 90u32, 95u32, live))
+        tex_tint(mut g, "world_small1_op_stagelight01", 838, 24, 100, 100, alpha_for(live, 170u32), tint3(150u32, 130u32, 130u32, live))
+    } else if venue == 2u32 {
+        // Blackout Bar: heavily darkened op-art wall, striped
+        // pillars, blue stage-light panels, neon floor glow strips.
+        tile_tint(mut g, backdrop_id(venue), 0, 0, 960, 270, 320, 200, alpha_for(live, 165u32), bt)
+        tex_tint(mut g, "world_small2_op_pillar", 105, 40, 54, 260, alpha_for(live, 170u32), tint3(150u32, 150u32, 150u32, live))
+        tex_tint(mut g, "world_small2_op_pillar", 801, 40, 54, 260, alpha_for(live, 170u32), tint3(150u32, 150u32, 150u32, live))
+        tex_tint(mut g, "world_small2_op_stagelight02", 36, 24, 110, 110, alpha_for(live, 180u32), tint3(130u32, 135u32, 150u32, live))
+        tex_tint(mut g, "world_small2_op_stagelight02", 814, 24, 110, 110, alpha_for(live, 180u32), tint3(130u32, 135u32, 150u32, live))
+        tex_add(mut g, "world_small2_neon_glow_blue", 0, 455, 300, 75, alpha_for(live, 70u32))
+        tex_add(mut g, "world_small2_neon_glow_blue", 660, 455, 300, 75, alpha_for(live, 70u32))
+    } else if venue == 3u32 {
+        // RedOctane big club: dark tile wall, logo sign, leopard
+        // valance, gear stars and dome light fixtures.
+        tile_tint(mut g, backdrop_id(venue), 0, 0, 960, 280, 260, 190, ba, bt)
+        tile_tint(mut g, "world_big_leopardskin", 0, 0, 960, 36, 180, 36, alpha_for(live, 140u32), tint3(125u32, 95u32, 85u32, live))
+        let (sx, sy, sw, sh) = sign_rect(venue)
+        tex_tint(mut g, sign_id(venue), sx, sy, sw, sh, 200u32, tint3(185u32, 165u32, 155u32, live))
+        tex_tint(mut g, "world_big_gear_star", 20, 205, 105, 105, alpha_for(live, 150u32), tint3(200u32, 170u32, 90u32, live))
+        tex_tint(mut g, "world_big_gear_star", 835, 205, 105, 105, alpha_for(live, 150u32), tint3(200u32, 170u32, 90u32, live))
+        tex_tint(mut g, "world_big_light_fixture", 150, 28, 64, 64, alpha_for(live, 170u32), tint3(160u32, 160u32, 160u32, live))
+        tex_tint(mut g, "world_big_light_fixture", 746, 28, 64, 64, alpha_for(live, 170u32), tint3(160u32, 160u32, 160u32, live))
+    } else if venue == 4u32 {
+        // Theatre: deco wall, curtain valance across the top, red
+        // side curtains, chandelier, scaffold trusses.
+        tile_tint(mut g, backdrop_id(venue), 0, 0, 960, 250, 230, 170, ba, bt)
+        tile_tint(mut g, "world_theatre_curtain_round", 0, 0, 118, 400, 118, 150, 235u32, tint3(175u32, 145u32, 145u32, live))
+        tile_tint(mut g, "world_theatre_curtain_round", 842, 0, 118, 400, 118, 150, 235u32, tint3(175u32, 145u32, 145u32, live))
+        tile_tint(mut g, sign_id(venue), 0, 0, 960, 92, 240, 80, 225u32, tint3(205u32, 185u32, 165u32, live))
+        tex_tint(mut g, "world_theatre_chandalier", 448, 18, 64, 128, alpha_for(live, 185u32), tint3(210u32, 190u32, 150u32, live))
+        tex_tint(mut g, "world_theatre_scaffold", 150, 105, 150, 75, alpha_for(live, 140u32), tint3(120u32, 115u32, 110u32, live))
+        tex_tint(mut g, "world_theatre_scaffold", 660, 105, 150, 75, alpha_for(live, 140u32), tint3(120u32, 115u32, 110u32, live))
+    } else if venue == 5u32 {
+        // Festival: mountain range and pine tree line on the dusk
+        // gradient, sponsor banner sign, side banners, bunting,
+        // skull neon, statue flames at the stage sides.
+        tile_tint(mut g, "world_fest_mountain_range", 0, 95, 960, 120, 320, 110, alpha_for(live, 200u32), tint3(95u32, 95u32, 130u32, live))
+        tile_tint(mut g, "world_fest_tree_line", 0, 175, 960, 110, 240, 110, alpha_for(live, 205u32), tint3(48u32, 58u32, 48u32, live))
+        let (sx, sy, sw, sh) = sign_rect(venue)
+        tex_tint(mut g, sign_id(venue), sx, sy, sw, sh, 195u32, tint3(165u32, 165u32, 165u32, live))
+        tex_tint(mut g, "world_fest_side_banner01", 52, 105, 170, 85, alpha_for(live, 165u32), tint3(150u32, 140u32, 150u32, live))
+        tex_tint(mut g, "world_fest_side_banner01", 738, 105, 170, 85, alpha_for(live, 165u32), tint3(150u32, 140u32, 150u32, live))
+        tex_tint(mut g, "world_fest_tent_flags", 180, 28, 128, 64, alpha_for(live, 180u32), tint3(190u32, 190u32, 190u32, live))
+        tex_tint(mut g, "world_fest_tent_flags", 652, 28, 128, 64, alpha_for(live, 180u32), tint3(190u32, 190u32, 190u32, live))
+        tex_add(mut g, "world_fest_skull_neon", 120, 185, 64, 64, alpha_for(live, 75u32))
+        tex_add(mut g, "world_fest_skull_neon", 776, 185, 64, 64, alpha_for(live, 75u32))
+        tex_add(mut g, "world_fest_statue_fire_x1", 70, 350, 72, 72, alpha_for(live, 135u32))
+        tex_add(mut g, "world_fest_statue_fire_x1", 818, 350, 72, 72, alpha_for(live, 135u32))
+        tex_tint(mut g, "world_shared_moon", 692, 132, 64, 64, alpha_for(live, 200u32), tint3(200u32, 200u32, 205u32, live))
+    } else if venue == 6u32 {
+        // Arena: purple sky gradient, city skyline panels, hills at
+        // the horizon, light rig + track-light strip across the top.
+        tex_tint(mut g, backdrop_id(venue), 0, 0, 960, 285, ba, bt)
+        tex_tint(mut g, "world_arena_city_skyscrapers", 0, 0, 280, 210, alpha_for(live, 170u32), tint3(78u32, 75u32, 118u32, live))
+        tex_tint(mut g, "world_arena_city_skyscrapers", 680, 0, 280, 210, alpha_for(live, 170u32), tint3(78u32, 75u32, 118u32, live))
+        tex_tint(mut g, "world_arena_city_hills", 0, 190, 960, 95, alpha_for(live, 120u32), tint3(52u32, 60u32, 60u32, live))
+        tile_tint(mut g, sign_id(venue), 120, 0, 720, 72, 240, 60, alpha_for(live, 175u32), tint3(200u32, 200u32, 200u32, live))
+        tile_tint(mut g, "world_arena_track_light_obj", 270, 62, 420, 52, 210, 52, alpha_for(live, 135u32), tint3(150u32, 150u32, 150u32, live))
+    } else if venue == 7u32 {
+        // Stonehenge: swirling night sky + clouds, full moon, stone
+        // pillar panels at both sides, grass foreground strip.
+        tile_tint(mut g, backdrop_id(venue), 0, 0, 960, 285, 250, 190, ba, bt)
+        tile_tint(mut g, "world_stone_st_clouds01", 0, 0, 960, 200, 260, 150, alpha_for(live, 85u32), tint3(92u32, 96u32, 106u32, live))
+        tex_tint(mut g, "world_stone_st_stone01_mip", 0, 60, 125, 360, 205u32, tint3(135u32, 130u32, 120u32, live))
+        tile_tint(mut g, "world_stone_st_stone02", 835, 60, 125, 360, 125, 180, 205u32, tint3(135u32, 130u32, 120u32, live))
+        tex_tint(mut g, sign_id(venue), 692, 132, 64, 64, alpha_for(live, 210u32), tint3(205u32, 205u32, 210u32, live))
+        tile_tint(mut g, "world_stone_st_grass01_mip", 0, 482, 960, 58, 180, 58, alpha_for(live, 150u32), tint3(82u32, 96u32, 82u32, live))
+    } else {
+        tile_tint(mut g, backdrop_id(venue), 0, 0, 960, 250, 260, 150, ba, bt)
+    }
+    let _ = bt
+}
+
+/// Crowd strip only, for the baked-3D venue path in
+/// gh.game.draw_background: the cached 3D stage contains no crowd
+/// (the venue mesh builder curates crowd/bleacher meshes out), so
+/// the animated crowd figures are drawn over the cache each frame
+/// with the same bob/excitement as the 2D composite below.
+pub fn draw_crowd_strip(mut g: gh.Game, live: bool, venue: u32) {
+    if g.milo_art_loaded == 0u8 { return }
+    draw_crowd(mut g, live, venue)
+}
+
+/// All stage layers behind the band/highway, in draw order: venue
+/// backdrop + motifs, stage floor, spot beams + lighting sprites,
+/// amp stacks, crowd, then a dark wash over the top HUD corners so
+/// the rock meter (left) and score/streak (right) stay readable over
+/// any busy wall texture. No-op without milo_art.
+pub fn draw_stage_layers(mut g: gh.Game, live: bool, venue: u32) {
+    if g.milo_art_loaded == 0u8 { return }
+    draw_venue_backdrop(mut g, live, venue)
+    // Stage floor strip (the highway covers its centre in gameplay).
+    tile_tint(mut g, floor_id(venue), 0, 355, 960, 185, 250, 130, alpha_for(live, 170u32), tint3(118u32, 110u32, 106u32, live))
+    draw_dynamic_lights(mut g, live, venue)
+    draw_amp_stacks(mut g, live, venue)
+    draw_crowd(mut g, live, venue)
+    let corner_a = alpha_for(live, 55u32)
+    gh.draw.fill_rect_a(mut g, 0, 0, 300, 120, gh.draw.rgb(4u32, 4u32, 8u32), corner_a)
+    gh.draw.fill_rect_a(mut g, 660, 0, 300, 120, gh.draw.rgb(4u32, 4u32, 8u32), corner_a)
+}
+
+test "stage_art venue selection helpers" {
+    assert venue_key(0u32) == "battle"
+    assert venue_key(1u32) == "small1"
+    assert venue_key(2u32) == "small2"
+    assert venue_key(3u32) == "big"
+    assert venue_key(4u32) == "theatre"
+    assert venue_key(5u32) == "fest"
+    assert venue_key(6u32) == "arena"
+    assert venue_key(7u32) == "stone"
+    assert venue_key(99u32) == "battle"
+    assert backdrop_id(0u32) == "world_battle_bar_cinderblock2"
+    assert backdrop_id(1u32) == "world_small1_wall_bricks_black"
+    assert backdrop_id(2u32) == "world_small2_op_wallcolor"
+    assert backdrop_id(3u32) == "world_big_tile_dark"
+    assert backdrop_id(4u32) == "world_theatre_deco_wall"
+    assert backdrop_id(5u32) == "world_fest_mountain_range"
+    assert backdrop_id(6u32) == "world_arena_stage_bkg_sky"
+    assert backdrop_id(7u32) == "world_stone_st_sky01"
+    assert sign_id(0u32) == "world_battle_bat_battle"
+    assert sign_id(1u32) == "world_small1_sign_ratcellar_neon"
+    assert sign_id(3u32) == "world_big_redoctanelogo"
+    assert sign_id(4u32) == "world_theatre_curtain_trim"
+    assert sign_id(5u32) == "world_fest_banner03"
+    assert sign_id(6u32) == "world_arena_lightrig"
+    assert sign_id(7u32) == "world_shared_moon"
+    assert sign_id(2u32) == "world_small2_op_stagelight02"
+    assert amp_id(0u32) == "world_battle_bat_amp_thor"
+    assert amp_id(1u32) == "world_shared_amp_mip"
+    assert amp_id(2u32) == "world_small2_orange_amp"
+    assert amp_id(3u32) == "world_shared_speakers"
+    assert amp_id(4u32) == "world_theatre_krank_amp"
+    assert amp_id_right(3u32) == "world_big_vht_amp_mip"
+    assert crowd_id(2u32) == "world_shared_crowd"
+    assert crowd_id(0u32) == "world_shared_crowd_still_2"
+    assert crowd_id(1u32) == "world_shared_crowd_still"
+    assert floor_id(4u32) == "world_theatre_stage_floor"
+    assert floor_id(7u32) == "world_stone_st_wood01"
+    assert floor_id(1u32) == "world_big_floor_plywood"
+}
+
+test "stage_art layout and tint helpers" {
+    // Amp stacks hug the frame sides, clear of the highway vanishing
+    // point (half-width 118px at the horizon, x 362..598).
+    let (lx, ly, lw, lh) = amp_rect(false)
+    let (rx, ry, rw, rh) = amp_rect(true)
+    assert lx == 0 && ly == 338 && lw == 188 && lh == 188
+    assert rx + rw == 960 && ry == ly && rh == lh
+    assert lx + lw < 362 && rx > 598
+    // Crowd bobs with the beat, more when excited, least in menus.
+    assert crowd_bob(true, true, 36) == -6
+    assert crowd_bob(true, false, 36) == -3
+    assert crowd_bob(false, true, 32) == -2
+    assert crowd_bob(true, true, 0) == 0
+    let (cx, cy, cw, ch) = crowd_rect(-3)
+    assert cx == 0 && cw == 960 && ch == 104 && cy == 425
+    // Signs stay in the top band (y < 200) and inside the frame.
+    let v = 0u32
+    while v < 8u32 {
+        let (sx, sy, sw, sh) = sign_rect(v)
+        assert sx >= 0 && sy >= 0 && sx + sw <= 960 && sy + sh <= 210
+        assert sw > 0 && sh > 0
+        v += 1u32
+    }
+    // Backdrops are dimmer behind menus than in gameplay, and the
+    // op-art wall is the darkest of all venues live.
+    assert backdrop_tint(2u32, true) == gh.draw.rgb(86u32, 86u32, 104u32)
+    assert (backdrop_tint(0u32, false) & 255u32) < (backdrop_tint(0u32, true) & 255u32)
+    assert (backdrop_tint(0u32, true) & 255u32) == 150u32
+    // Every venue's live backdrop tint stays readable (no venue
+    // crushes below the blackout-bar floor) and menu tints dim.
+    let vv = 0u32
+    while vv < 8u32 {
+        assert (backdrop_tint(vv, true) & 255u32) >= 86u32
+        assert (backdrop_tint(vv, false) & 255u32) < (backdrop_tint(vv, true) & 255u32)
+        vv += 1u32
+    }
+}
+
+test "stage_art texture ids resolve and dims are sane" {
+    let v = 0u32
+    while v < 8u32 {
+        assert idx(backdrop_id(v)) >= 0i32
+        assert idx(sign_id(v)) >= 0i32
+        assert idx(amp_id(v)) >= 0i32
+        assert idx(amp_id_right(v)) >= 0i32
+        assert idx(crowd_id(v)) >= 0i32
+        assert idx(floor_id(v)) >= 0i32
+        v += 1u32
+    }
+    // Shared lighting/crowd sprites the compositor draws every frame.
+    assert idx("world_shared_crowd_still") == 471i32
+    assert idx("world_shared_crowd_still_2") == 472i32
+    assert idx("world_shared_smoke_lights") >= 0i32
+    assert idx("world_shared_smoke_particles") >= 0i32
+    assert idx("world_shared_spot_circle") >= 0i32
+    assert idx("world_shared_spot_glow") >= 0i32
+    assert idx("world_shared_flare") >= 0i32
+    assert idx("world_shared_lens_fade") >= 0i32
+    assert idx("world_shared_lightbody") >= 0i32
+    assert idx("world_shared_dry_ice_particle2") >= 0i32
+    assert idx("world_shared_band_shadow") >= 0i32
+    assert idx("world_shared_speaker_cone") >= 0i32
+    assert idx("world_shared_speakers") >= 0i32
+    assert idx("world_shared_moon") >= 0i32
+    assert idx("world_shared_amp_mip") >= 0i32
+    assert idx("world_shared_mesa_boogie_amp_mip") >= 0i32
+    assert gh.miloart.tex_width(idx("world_shared_crowd_still").to_u32()) == 128u32
+    assert gh.miloart.tex_height(idx("world_shared_crowd_still").to_u32()) == 64u32
+    assert gh.miloart.tex_width(idx("world_battle_bat_battle").to_u32()) == 512u32
+    assert gh.miloart.tex_height(idx("world_battle_bat_battle").to_u32()) == 64u32
+    assert gh.miloart.tex_width(idx("world_arena_city_skyscrapers").to_u32()) == 256u32
+    assert idx("no_such_world_texture") == -1i32
+}

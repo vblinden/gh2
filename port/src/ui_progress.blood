@@ -1,0 +1,470 @@
+namespace gh.ui_progress
+
+// Per-song progress state for the song list (plan §6/§11 P1-9):
+// best score, star review and beaten flag per global song id PER
+// DIFFICULTY (goal-careerplus), stored in `gh.Game` trailing fields
+// (song_*_diff[256], index diff*64+sid — the original keeps separate
+// tour records per difficulty) and persisted in save v4 (see
+// gh.career_state). The legacy song_* arrays mirror the career
+// difficulty slice only; readers use the *_at helpers below.
+//
+// Recording rule: `record_result` is called by `gh.game.tick` exactly when
+// an attempt transitions into the results phase (phase 4). It is latched by
+// `g.progress_recorded` (cleared by start_chart for each new attempt), so
+// repeated ticks on the results screen cannot double-record. Only a
+// completed (not failed) attempt updates best score / stars / beaten.
+//
+// Locking rule (HARD lockout, campaign.dtb `required_songs`): per
+// difficulty pairs Easy [3,4], Medium [4,5], Hard/Expert [5,5] -- pair[0]
+// for every venue but the last, pair[1] for the last (FUN_001313d8). Above
+// Easy the required songs must include the encore; a venue unlocks when
+// the previous one is complete; locked songs show
+// the locale blurbs (`song_current_venue` = "Beat %i/4 songs to
+// continue", `song_old_venue`, `song_quickplay` for unpurchased bonus
+// songs) and CONTINUE is rejected. The playtest opt-out is
+// `career.lockout_off` (Options > Data Settings toggle, persisted in save
+// v2, seedable by hosts via gh_set_lockout_off); Practice always bypasses
+// (callers check practice_active separately). Progress is
+// per-difficulty: the gating difficulty is the career difficulty in
+// career flow, the chosen difficulty in quickplay, and each reads
+// only its own tour slice.
+
+pub const BLURB_NONE: u32 = 0u32 // playable, no blurb
+pub const BLURB_CURRENT_VENUE: u32 = 1u32 // song_current_venue: beat the latest venue
+pub const BLURB_OLD_VENUE: u32 = 2u32 // song_old_venue: play in the latest venue
+pub const BLURB_QUICKPLAY: u32 = 3u32 // song_quickplay: bonus song not bought yet
+pub const BLURB_STORE: u32 = 4u32 // bonus song not bought yet (career list)
+pub const BLURB_ENCORE: u32 = 5u32 // encore_song_listing: venue encore not open yet
+
+/// campaign.dtb required_songs pair for a difficulty: [venues 0..5,
+/// venues 6..7] = Easy [3,4], Medium [4,5], Hard/Expert [5,5].
+pub fn required_songs(diff: u32, venue: u32) -> u32 {
+    let last = venue + 1u32 >= venue_count(diff)
+    let d = diff % 4u32
+    if d == 0u32 { if last { 4u32 } else { 3u32 } }
+    else if d == 1u32 { if last { 5u32 } else { 4u32 } }
+    else { 5u32 }
+}
+
+/// Star review for a finished attempt, mirroring draw_results
+/// (FUN_0011c558/0011ca28 via scoring.dtb thresholds): a failed attempt or
+/// an empty chart earns no stars.
+pub fn stars_for_result(score: u32, base_score: u32, failed: bool) -> u32 {
+    if failed || base_score == 0u32 { return 0u32 }
+    let star_row: [f32; 3] = [0.0, gh.orig.STAR_RATING_4X, gh.orig.STAR_RATING_5X]
+    gh.orig.star_rating_for_song(star_row, score.to_i32(), base_score.to_i32()).to_u32()
+}
+
+/// Beaten career songs (of the venue's 5) in a raw beaten-flag slice
+/// indexed by global song id.
+pub fn venue_beaten_count_in(beaten: [u8], venue: u32) -> u32 {
+    let n = 0u32
+    let i = 0u32
+    while i < 5u32 {
+        let sid = (venue * 5u32 + i).to_u64()
+        if sid < beaten.len() && beaten[sid] != 0u8 { n += 1u32 }
+        i += 1u32
+    }
+    n
+}
+
+/// Career venues on `diff`: Easy stops before the last one (FUN_00130c58).
+pub fn venue_count(diff: u32) -> u32 {
+    if diff % 4u32 == 0u32 { 7u32 } else { 8u32 }
+}
+
+/// Venue `v` is complete: enough songs beaten and, above Easy, its
+/// encore (the fifth song) among them (FUN_001322c8).
+pub fn venue_complete(beaten: [u8], diff: u32, v: u32) -> bool {
+    let enc = (v * 5u32 + 4u32).to_u64()
+    venue_beaten_count_in(beaten, v) >= required_songs(diff, v)
+        && (diff % 4u32 == 0u32 || (enc < beaten.len() && beaten[enc] != 0u8))
+}
+
+/// Complete, or already left behind: a beaten song in a later venue keeps
+/// saves made before encores were required from losing venues.
+pub fn venue_passed(beaten: [u8], diff: u32, v: u32) -> bool {
+    if venue_complete(beaten, diff, v) { return true }
+    let w = v + 1u32
+    while w < venue_count(diff) {
+        if venue_beaten_count_in(beaten, w) > 0u32 { return true }
+        w += 1u32
+    }
+    false
+}
+
+/// A venue's encore stays locked until the other songs have brought the
+/// venue one short of its required count (FUN_00132c10). Easy has no encores.
+pub fn encore_locked(beaten: [u8], diff: u32, sid: u32) -> bool {
+    if sid >= 40u32 || sid % 5u32 != 4u32 || diff % 4u32 == 0u32 { return false }
+    if sid.to_u64() < beaten.len() && beaten[sid.to_u64()] != 0u8 { return false }
+    let v = sid / 5u32
+    !venue_passed(beaten, diff, v) && venue_beaten_count_in(beaten, v) + 1u32 < required_songs(diff, v)
+}
+
+/// campaign encore_unlock_potential (FUN_00132b18), asked before `sid` is
+/// recorded: finishing it opens this venue's encore.
+pub fn encore_potential(beaten: [u8], diff: u32, sid: u32) -> bool {
+    if sid >= 40u32 || sid % 5u32 == 4u32 || diff % 4u32 == 0u32 { return false }
+    if sid.to_u64() < beaten.len() && beaten[sid.to_u64()] != 0u8 { return false }
+    let v = sid / 5u32
+    !venue_passed(beaten, diff, v) && venue_beaten_count_in(beaten, v) + 2u32 == required_songs(diff, v)
+}
+
+/// Highest career venue index unlocked by `beaten` at `diff`: venue 0
+/// always, venue v+1 once venue v is passed.
+pub fn latest_unlocked_venue_in_diff(beaten: [u8], diff: u32) -> u32 {
+    let v = 0u32
+    while v + 1u32 < venue_count(diff) && venue_passed(beaten, diff, v) {
+        v += 1u32
+    }
+    v
+}
+
+/// Medium-difficulty form (the pre-existing callers' rule).
+pub fn latest_unlocked_venue_in(beaten: [u8]) -> u32 {
+    latest_unlocked_venue_in_diff(beaten, 1u32)
+}
+
+pub fn venue_unlocked_in_diff(beaten: [u8], diff: u32, venue: u32) -> bool {
+    venue <= latest_unlocked_venue_in_diff(beaten, diff)
+}
+
+pub fn venue_unlocked_in(beaten: [u8], venue: u32) -> bool {
+    venue_unlocked_in_diff(beaten, 1u32, venue)
+}
+
+/// Locked-blurb kind for a campaign song at `diff` (see BLURB_*). Bonus
+/// songs return BLURB_NONE here (store ownership is a Game-level check,
+/// see blurb_kind). Career records in a venue past the latest unlocked
+/// one get BLURB_CURRENT_VENUE (next venue) or BLURB_OLD_VENUE (further
+/// venues, and unplayed songs left behind in an older venue -- those stay
+/// playable in the original once their venue was unlocked).
+pub fn blurb_kind_in_diff(beaten: [u8], diff: u32, sid: u32) -> u32 {
+    if sid >= 40u32 { return BLURB_NONE }
+    let venue = sid / 5u32
+    let latest = latest_unlocked_venue_in_diff(beaten, diff)
+    // Every song in an unlocked venue stays playable (the player can go
+    // back and finish a left-behind song); only venues past the latest
+    // unlocked one are locked.
+    if venue <= latest { return if encore_locked(beaten, diff, sid) { BLURB_ENCORE } else { BLURB_NONE } }
+    if venue == latest + 1u32 { return BLURB_CURRENT_VENUE }
+    BLURB_OLD_VENUE
+}
+
+pub fn blurb_kind_in(beaten: [u8], sid: u32) -> u32 {
+    blurb_kind_in_diff(beaten, 1u32, sid)
+}
+
+// ---- per-difficulty progress (256-slot arrays, diff*64+sid) ---------------
+
+pub fn diff_slot(diff: u32, sid: u32) -> u64 {
+    (diff % 4u32).to_u64() * 64u64 + (sid % 64u32).to_u64()
+}
+
+pub fn best_at(g: gh.Game, diff: u32, sid: u32) -> u32 {
+    if sid >= 64u32 { return 0u32 }
+    g.song_best_diff[diff_slot(diff, sid)]
+}
+
+pub fn stars_at(g: gh.Game, diff: u32, sid: u32) -> u32 {
+    if sid >= 64u32 { return 0u32 }
+    g.song_stars_diff[diff_slot(diff, sid)].to_u32()
+}
+
+pub fn beaten_at(g: gh.Game, diff: u32, sid: u32) -> u8 {
+    if sid >= 64u32 { return 0u8 }
+    g.song_beaten_diff[diff_slot(diff, sid)]
+}
+
+/// One difficulty's beaten slice as a standalone 64-slot array (the
+/// shape gh.career_state.apply_finish/status_for_diff consume).
+pub fn beaten_slice(g: gh.Game, diff: u32) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    let base = (diff % 4u32) * 64u32
+    let i = 0u32
+    while i < 64u32 {
+        out[i.to_u64()] = g.song_beaten_diff[(base + i).to_u64()]
+        i += 1u32
+    }
+    out
+}
+
+pub fn stars_slice(g: gh.Game, diff: u32) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    let base = (diff % 4u32) * 64u32
+    let i = 0u32
+    while i < 64u32 {
+        out[i.to_u64()] = g.song_stars_diff[(base + i).to_u64()]
+        i += 1u32
+    }
+    out
+}
+
+pub fn venue_beaten_count_at(g: gh.Game, diff: u32, venue: u32) -> u32 {
+    let n = 0u32
+    let i = 0u32
+    while i < 5u32 {
+        if beaten_at(g, diff, venue * 5u32 + i) != 0u8 { n += 1u32 }
+        i += 1u32
+    }
+    n
+}
+
+pub fn latest_unlocked_venue_at(g: gh.Game, diff: u32) -> u32 {
+    latest_unlocked_venue_in_diff(beaten_slice(g, diff), diff)
+}
+
+/// Beaten career songs (0..39) on one difficulty (difficulty-screen
+/// "(N OF 40 SONGS)" labels, reward-guitar tour checks).
+pub fn career_beaten_at(g: gh.Game, diff: u32) -> u32 {
+    let n = 0u32
+    let i = 0u32
+    while i < 40u32 {
+        if beaten_at(g, diff, i) != 0u8 { n += 1u32 }
+        i += 1u32
+    }
+    n
+}
+
+/// All beaten songs (0..63) on one difficulty.
+pub fn beaten_total_at(g: gh.Game, diff: u32) -> u32 {
+    let n = 0u32
+    let i = 0u32
+    while i < 64u32 {
+        if beaten_at(g, diff, i) != 0u8 { n += 1u32 }
+        i += 1u32
+    }
+    n
+}
+
+/// Difficulty whose required-songs pairs gate this menu: the career
+/// difficulty once a tour has started, otherwise the current selection.
+pub fn gating_diff(g: gh.Game) -> u32 {
+    if g.career.started != 0u8 { return g.career.difficulty.to_u32() }
+    g.diff.to_u32()
+}
+
+/// Difficulty whose progress the current screen displays: the gating
+/// (career) difficulty in career flow, the chosen difficulty in
+/// quickplay. During play/results this is the played difficulty.
+pub fn display_diff(g: gh.Game) -> u32 {
+    if g.menu_mode == 1u8 { return gating_diff(g) }
+    g.diff.to_u32()
+}
+
+pub fn best_display(g: gh.Game, sid: u32) -> u32 {
+    best_at(g, display_diff(g), sid)
+}
+
+pub fn stars_display(g: gh.Game, sid: u32) -> u32 {
+    stars_at(g, display_diff(g), sid)
+}
+
+pub fn beaten_display(g: gh.Game, sid: u32) -> u8 {
+    beaten_at(g, display_diff(g), sid)
+}
+
+/// Sync the legacy shared arrays to one difficulty's slice (they are
+/// a mirror for save-downgrade/stat compatibility, not authoritative).
+pub fn sync_legacy(mut g: gh.Game, diff: u32) {
+    let i = 0u32
+    while i < 64u32 {
+        let slot = diff_slot(diff, i)
+        g.song_best_score[i.to_u64()] = g.song_best_diff[slot]
+        g.song_stars[i.to_u64()] = g.song_stars_diff[slot]
+        g.song_beaten[i.to_u64()] = g.song_beaten_diff[slot]
+        i += 1u32
+    }
+}
+
+// ---- Game wrappers (gating difficulty = the career tour) -------------------
+
+pub fn venue_beaten_count(g: gh.Game, venue: u32) -> u32 {
+    venue_beaten_count_at(g, gating_diff(g), venue)
+}
+
+pub fn latest_unlocked_venue(g: gh.Game) -> u32 {
+    if g.career.lockout_off != 0u8 { return 7u32 }
+    latest_unlocked_venue_at(g, gating_diff(g))
+}
+
+pub fn venue_unlocked(g: gh.Game, venue: u32) -> bool {
+    if g.career.lockout_off != 0u8 { return true }
+    venue <= latest_unlocked_venue_at(g, gating_diff(g))
+}
+
+/// Full lock state for a song: campaign venue gating (per gating_diff)
+/// plus store ownership for bonus songs. BLURB_NONE = playable.
+pub fn blurb_kind(g: gh.Game, sid: u32) -> u32 {
+    if g.career.lockout_off != 0u8 { return BLURB_NONE }
+    if sid >= 40u32 {
+        if gh.career_state.bonus_song_unlocked(g.career, sid) { return BLURB_NONE }
+        return if g.menu_mode == 1u8 { BLURB_STORE } else { BLURB_QUICKPLAY }
+    }
+    let venue = sid / 5u32
+    let diff = gating_diff(g)
+    let beaten = beaten_slice(g, diff)
+    let latest = latest_unlocked_venue_in_diff(beaten, diff)
+    if venue <= latest { return if encore_locked(beaten, diff, sid) { BLURB_ENCORE } else { BLURB_NONE } }
+    // Easy's career never reaches the last venue; quickplay still opens it.
+    if venue >= venue_count(diff) && g.menu_mode != 1u8 && venue_passed(beaten, diff, venue - 1u32) { return BLURB_NONE }
+    if venue == latest + 1u32 { return BLURB_CURRENT_VENUE }
+    BLURB_OLD_VENUE
+}
+
+pub fn song_playable(g: gh.Game, sid: u32) -> bool {
+    blurb_kind(g, sid) == BLURB_NONE
+}
+
+/// Ask the host to persist the career (save request kind 1) when
+/// autosave is on. Hosts poll gh_stat 136/137 and ack via gh_save_ack;
+/// with autosave off only an explicit Options > Data Settings SAVE
+/// writes the save (the original memory-card rule).
+pub fn request_autosave(mut g: gh.Game) {
+    if g.opt_autosave_off != 0u8 { return }
+    g.save_req = 1u8
+    g.save_req_seq += 1u32
+    g.save_result = 0u8
+}
+
+/// Total beaten songs across both lists on the gating difficulty
+/// (hub/memcard career stats).
+pub fn beaten_total(g: gh.Game) -> u32 {
+    beaten_total_at(g, gating_diff(g))
+}
+
+/// Record the just-finished attempt (`g.cur_song`, `g.score`, `g.failed`)
+/// into the per-song arrays. Latched by `g.progress_recorded`; callers run
+/// this on the transition into the results phase.
+///
+/// Career hook (gh.career_state): a completed attempt in the career flow
+/// (`g.menu_mode == 1`) also applies the campaign finish rules -- star/status
+/// cash awards, venue/status/guitar unlock events and the interstitial
+/// queue consumed by the results CONTINUE path. Quickplay completions only
+/// update the per-song records. Pre-update status/latest-venue are captured
+/// before the beaten flags change so unlock events fire exactly once.
+pub fn record_result(mut g: gh.Game) {
+    if g.progress_recorded != 0u8 { return }
+    g.progress_recorded = 1u8
+    if g.failed != 0u8 {
+        // A failed encore stays open in the setlist.
+        g.career.encore_attempt = 0u8
+        gh.career_state.queue_clear(mut g.career)
+        return
+    }
+    let sid = g.cur_song.to_u64()
+    if sid >= 64u64 { return }
+    // Record into the played difficulty's own tour slice only.
+    let diff = g.diff.to_u32()
+    let slot = diff_slot(diff, sid.to_u32())
+    let prev_status = gh.career_state.status_for_diff(beaten_slice(g, diff), diff, g.career.encore_done != 0u8)
+    let prev_latest = if g.career.lockout_off != 0u8 { 7u32 } else { latest_unlocked_venue_at(g, diff) }
+    let offer = encore_potential(beaten_slice(g, diff), diff, sid.to_u32())
+    let stars = stars_for_result(g.score, g.base_score, false)
+    if stars > g.song_stars_diff[slot].to_u32() { g.song_stars_diff[slot] = stars.to_u8() }
+    if g.score > g.song_best_diff[slot] { g.song_best_diff[slot] = g.score }
+    g.song_beaten_diff[slot] = 1u8
+    sync_legacy(mut g, diff)
+    gh.career_state.hs_load(mut g.hs, mut g.career, gh.career_state.hs_board_of(diff, sid.to_u32()))
+    if g.menu_mode == 1u8 {
+        let _flags = gh.career_state.apply_finish(mut g.career, diff, sid.to_u32(), stars, g.score, beaten_slice(g, diff), stars_slice(g, diff), prev_status, prev_latest, offer)
+        gh.career_state.hs_store(mut g.hs, g.career)
+        request_autosave(mut g)
+    } else {
+        gh.career_state.queue_quickplay(mut g.career, sid.to_u32(), g.score)
+    }
+}
+
+test "ui_progress star rule mirrors results thresholds" {
+    // No base score (empty/failed chart) never earns stars.
+    assert stars_for_result(10000u32, 0u32, false) == 0u32
+    assert stars_for_result(10000u32, 10000u32, true) == 0u32
+    // Full-base score clears the 5-star threshold row (3 stars is the
+    // guaranteed row in scoring.dtb, so at least 3 at full base).
+    assert stars_for_result(10000u32, 10000u32, false) >= 3u32
+    // The threshold scan floors a completed song at 3 stars (FUN_0011c558
+    // returns 3/4/5), matching draw_results.
+    assert stars_for_result(0u32, 10000u32, false) == 3u32
+}
+
+test "ui_progress venue unlock and blurb kinds" {
+    let beaten: [u8; 64] = [0u8; 64]
+    assert venue_beaten_count_in(beaten, 0u32) == 0u32
+    assert latest_unlocked_venue_in(beaten) == 0u32
+    assert venue_unlocked_in(beaten, 0u32)
+    assert !venue_unlocked_in(beaten, 1u32)
+    // Venue 0 is the current venue: playable, no blurb.
+    assert blurb_kind_in(beaten, 0u32) == BLURB_NONE
+    assert blurb_kind_in(beaten, 4u32) == BLURB_ENCORE
+    // Next venue: beat 0/4 songs of the current venue first.
+    assert blurb_kind_in(beaten, 5u32) == BLURB_CURRENT_VENUE
+    // Further venues: generic latest-venue blurb.
+    assert blurb_kind_in(beaten, 39u32) == BLURB_OLD_VENUE
+    // Bonus songs are always open in this build.
+    assert blurb_kind_in(beaten, 40u32) == BLURB_NONE
+    assert blurb_kind_in(beaten, 63u32) == BLURB_NONE
+    // Beat 4 of venue 0: venue 1 unlocks, venue 2 becomes current-locked,
+    // (the encore among them) and the unplayed venue-0 song stays playable (unlocked venues
+    // remain open in the original).
+    let b2: [u8; 64] = [0u8; 64]
+    b2[0u64] = 1u8
+    b2[1u64] = 1u8
+    b2[2u64] = 1u8
+    b2[4u64] = 1u8
+    assert venue_beaten_count_in(b2, 0u32) == 4u32
+    assert latest_unlocked_venue_in(b2) == 1u32
+    assert venue_unlocked_in(b2, 1u32)
+    assert blurb_kind_in(b2, 3u32) == BLURB_NONE
+    assert blurb_kind_in(b2, 5u32) == BLURB_NONE
+    assert blurb_kind_in(b2, 10u32) == BLURB_CURRENT_VENUE
+    assert blurb_kind_in(b2, 39u32) == BLURB_OLD_VENUE
+}
+
+test "ui_progress required songs pairs per difficulty" {
+    // campaign.dtb required_songs: Easy [3,4], Medium [4,5], Hard/Expert [5,5].
+    assert required_songs(0u32, 0u32) == 3u32
+    assert required_songs(0u32, 5u32) == 3u32
+    assert required_songs(0u32, 6u32) == 4u32
+    assert required_songs(1u32, 6u32) == 4u32
+    assert required_songs(1u32, 0u32) == 4u32
+    assert required_songs(1u32, 7u32) == 5u32
+    assert required_songs(2u32, 0u32) == 5u32
+    assert required_songs(3u32, 6u32) == 5u32
+    // Easy unlocks venue 1 after 3 beaten; Medium needs 4, Hard all 5.
+    let b: [u8; 64] = [0u8; 64]
+    b[0u64] = 1u8
+    b[1u64] = 1u8
+    b[2u64] = 1u8
+    assert latest_unlocked_venue_in_diff(b, 0u32) == 1u32
+    assert latest_unlocked_venue_in_diff(b, 1u32) == 0u32
+    assert latest_unlocked_venue_in_diff(b, 3u32) == 0u32
+    assert blurb_kind_in_diff(b, 0u32, 5u32) == BLURB_NONE
+    assert blurb_kind_in_diff(b, 1u32, 5u32) == BLURB_CURRENT_VENUE
+}
+
+test "ui_progress encores open one short and gate the next venue" {
+    let beaten: [u8; 64] = [0u8; 64]
+    beaten[0u64] = 1u8
+    beaten[1u64] = 1u8
+    assert encore_locked(beaten, 1u32, 4u32)
+    assert encore_potential(beaten, 1u32, 2u32)
+    assert !encore_potential(beaten, 1u32, 0u32)
+    beaten[2u64] = 1u8
+    assert !encore_locked(beaten, 1u32, 4u32)
+    beaten[3u64] = 1u8
+    // Four of five without the encore does not open the next venue.
+    assert latest_unlocked_venue_in_diff(beaten, 1u32) == 0u32
+    assert latest_unlocked_venue_in_diff(beaten, 0u32) == 1u32
+    beaten[4u64] = 1u8
+    assert latest_unlocked_venue_in_diff(beaten, 1u32) == 1u32
+    // Easy has neither encores nor the last venue.
+    assert !encore_locked(beaten, 0u32, 9u32)
+    let all: [u8; 64] = [1u8; 64]
+    assert latest_unlocked_venue_in_diff(all, 0u32) == 6u32
+    assert latest_unlocked_venue_in_diff(all, 3u32) == 7u32
+    // A save from before encores keeps a venue it already played past.
+    let old: [u8; 64] = [0u8; 64]
+    old[5u64] = 1u8
+    assert latest_unlocked_venue_in_diff(old, 1u32) == 1u32
+}

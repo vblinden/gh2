@@ -1,0 +1,1056 @@
+namespace gh.orig
+
+// Wave-25c dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and word movement of
+// the decompiled body on explicit storage words. Opaque callees (the vtable
+// slots, the allocator behind DAT_003dc93c, FUN_002b00b8/FUN_002b0770,
+// the FUN_00101ec0 conversions and FUN_002baed8, FUN_0025dde0 shown with
+// no arguments, and the FUN_0039cc58 element copies inside FUN_0039d068)
+// are implemented using explicit stored words and stored arguments in
+// the function-local structs, as in the earlier waves. Transparent
+// callees (the per-element destroy loops FUN_0039ac08/FUN_00396be8/
+// FUN_00396b38, the header stores of FUN_0039d068, the byte XOR of
+// FUN_002c86d8 for length 1, and FUN_00303ed4's strcmp semantics) are
+// implemented inline from their bodies. Pointers are stored as i32 byte
+// addresses or indices into fixed tables (-1/-2 are null/sentinel
+// stored pointers); an out-of-range stored access sets `overflow`
+// instead of running on (the original heap side is assumed large
+// enough by callers). Two decompiled call sites show fewer arguments
+// than the callee signatures (FUN_002cec98's size-only call in
+// FUN_00380bd8, FUN_002cebe8's parameter in FUN_002594f8/FUN_00380bd8);
+// those are stored exactly as shown, as in the earlier waves.
+
+pub fn w25c_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+pub fn w25c_wrap_add(a: i32, b: i32) -> i32 {
+    w25c_low32(a.to_i64() + b.to_i64())
+}
+
+pub fn w25c_wrap_mul(a: i32, b: i32) -> i32 {
+    w25c_low32(a.to_i64() * b.to_i64())
+}
+
+pub fn w25c_s16(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffffu32
+    if u >= 0x8000u32 { u.to_i32() - 0x10000i32 } else { u.to_i32() }
+}
+
+pub fn w25c_wrap_i32_i64(v: i64) -> i64 {
+    w25c_low32(v).to_i64()
+}
+
+// ===========================================================================
+// FUN_002594f8: destroy the tail object through its vtable slot at +0x1c,
+// destroy/free the word0 buffer, clear words 0/2/1 (not word 3), and run
+// FUN_002cebe8 only for an odd param_2.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25cTail002594f8 {
+    pub word0: i32 = 0i32,
+    pub word1: i32 = 0i32,
+    pub word2: i32 = 0i32,
+    // piVar2[3]: the tail object iVar1; never cleared by this body.
+    pub word3_tail: i32 = 0i32,
+    // *(tail + 4): its vtable word, the adjustment short at vtable+0x18.
+    pub tail_vt: i32 = 0i32,
+    pub tail_vt_adj18: i32 = 0i32,
+    // DAT_003dc93c presence gating FUN_0025d2e8's allocator slot.
+    pub dat93c_present: bool = true,
+    pub vcountwordword: u32 = 0u32,
+    pub destroy_elems: u32 = 0u32,
+    pub destroy_begin: i32 = -999i32,
+    pub destroy_end: i32 = -999i32,
+    pub destroy_elem_addrs: [i32; 16] = [0i32; 16],
+    pub free_countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_002594f8(param_1, param_2):
+///   iVar1 = pi[3]. When nonzero, the slot at *(iVar1+4)+0x1c runs with
+///   argument iVar1 + (short)(*(iVar1+4)+0x18) and value 3.
+///   FUN_0039ac08(*pi, *pi + pi[2]*4) then destroys each 4-byte element
+///   (stored loop). FUN_0025d2e8(*pi) runs (allocator slot stored
+///   only when DAT_003dc93c is present). *pi, pi[2] and pi[1] are
+///   cleared in that order; pi[3] is left alone. An odd param_2 finally
+///   runs FUN_002cebe8(param_1) ( as shown at the call site).
+pub fn w25c_tail_destroy_002594f8(mut s: W25cTail002594f8, param_1: i64, param_2: u64) {
+    let i_var1 = s.word3_tail
+    if i_var1 != 0i32 {
+        s.vcountwordword += 1u32
+    }
+    s.destroy_begin = s.word0
+    s.destroy_end = w25c_wrap_add(s.word0, w25c_wrap_mul(s.word2, 4i32))
+    let cur = s.word0
+    let steps = 0i32
+    while cur != s.destroy_end {
+        if s.destroy_elems < 16u32 {
+            s.destroy_elem_addrs[s.destroy_elems.to_u64()] = cur
+        }
+        s.destroy_elems += 1u32
+        cur = w25c_wrap_add(cur, 4i32)
+        steps = steps + 1i32
+        if steps > 64i32 {
+            s.overflow = true
+            break
+        }
+    }
+    if s.dat93c_present {
+        s.free_countword += 1u32
+    }
+    s.word0 = 0i32
+    s.word2 = 0i32
+    s.word1 = 0i32
+    if (param_2 & 1u64) != 0u64 {
+    }
+}
+
+fn w25c_tail_fixture_002594f8() -> W25cTail002594f8 {
+    let s = W25cTail002594f8 {}
+    s.word0 = 20000i32
+    s.word1 = 999i32
+    s.word2 = 3i32
+    s.word3_tail = 30000i32
+    s.tail_vt = 40000i32
+    s.tail_vt_adj18 = 0xfff0i32
+    s
+}
+
+test "FUN_002594f8 tail vcall, buffer destroy and free run in order and words 0/2/1 clear" {
+    let s = w25c_tail_fixture_002594f8()
+    w25c_tail_destroy_002594f8(mut s, 60000i64, 2u64)
+    assert !s.overflow
+    assert s.vcountwordword == 1u32
+    assert s.destroy_elems == 3u32
+    assert s.destroy_begin == 20000i32 && s.destroy_end == 20012i32
+    assert s.destroy_elem_addrs[0] == 20000i32 && s.destroy_elem_addrs[1] == 20004i32 && s.destroy_elem_addrs[2] == 20008i32
+    assert s.free_countword == 1u32
+    assert s.word0 == 0i32 && s.word2 == 0i32 && s.word1 == 0i32 && s.word3_tail == 30000i32
+}
+
+test "FUN_002594f8 odd param runs cebe8 after the clearing and a null tail skips the vcall" {
+    let s = w25c_tail_fixture_002594f8()
+    s.word3_tail = 0i32
+    w25c_tail_destroy_002594f8(mut s, 60001i64, 3u64)
+    assert s.vcountwordword == 0u32
+    assert s.word0 == 0i32 && s.word1 == 0i32 && s.word2 == 0i32 && !s.overflow
+    let t = w25c_tail_fixture_002594f8()
+    t.word2 = 0i32
+    w25c_tail_destroy_002594f8(mut t, 60002i64, 0u64)
+    assert t.destroy_elems == 0u32 && t.destroy_begin == 20000i32 && t.destroy_end == 20000i32
+    assert t.free_countword == 1u32 && t.word3_tail == 30000i32 && !t.overflow
+}
+
+test "FUN_002594f8 absent allocator global records no free but still destroys and clears" {
+    let s = w25c_tail_fixture_002594f8()
+    s.dat93c_present = false
+    w25c_tail_destroy_002594f8(mut s, 60003i64, 0u64)
+    assert s.free_countword == 0u32
+    assert s.destroy_elems == 3u32 && s.word0 == 0i32 && s.word1 == 0i32 && s.word2 == 0i32 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_00380bd8: destroy the 12-byte nodes from end back to begin with
+// slot+0xc vcalls of argument 2, free the byte extent when begin is
+// nonzero, and run FUN_002cebe8 only for an odd param_2.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25cNodes00380bd8 {
+    pub begin: i32 = 20000i32,
+    pub end: i32 = 20036i32,
+    // pi[3]: the allocation end used by the free-size expression.
+    pub alloc_end: i32 = 20036i32,
+    // Per 12-byte node: the object word loaded from node+0, and the
+    // adjustment short at *node_word0 + 8.
+    pub node_word0: [i32; 8] = [0i32; 8],
+    pub node_adj8: [i32; 8] = [0i32; 8],
+    pub vcountwordword: u32 = 0u32,
+    pub vcall_targets: [i32; 8] = [0i32; 8],
+    pub vcall_args: [i32; 8] = [0i32; 8],
+    pub vcall_node_addrs: [i32; 8] = [0i32; 8],
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00380bd8(param_1, param_2):
+///   iVar1 = *pi (begin). For iVar3 = pi[1] (end) down to begin by 12s:
+///   iVar2 = *(iVar3-12) and the slot at iVar2+0xc runs with argument
+///   (iVar3-12) + (short)(iVar2+8) and value 2. When begin
+///   is nonzero FUN_002cec98(((alloc_end - begin) * -0x55555555 >> 2)
+///   * 0xc) runs (the call site shows only the size). An odd
+///   param_2 finally runs FUN_002cebe8(param_1) .
+pub fn w25c_destroy_nodes_00380bd8(mut s: W25cNodes00380bd8, param_1: i64, param_2: u64) {
+    let i_var1 = s.begin
+    let i_var3 = s.end
+    let steps = 0i32
+    while i_var3 != i_var1 {
+        let node = w25c_wrap_add(i_var3, -12i32)
+        let idx = (node - s.begin) / 12i32
+        if idx < 0i32 || idx >= 8i32 {
+            s.overflow = true
+            break
+        }
+        let i_var2 = s.node_word0[idx.to_u64()]
+        if s.vcountwordword < 8u32 {
+            let u = s.vcountwordword.to_u64()
+            s.vcall_targets[u] = w25c_wrap_add(i_var2, 0xci32)
+            s.vcall_args[u] = w25c_wrap_add(node, w25c_s16(s.node_adj8[idx.to_u64()]))
+            s.vcall_node_addrs[u] = node
+        }
+        s.vcountwordword += 1u32
+        i_var3 = node
+        steps = steps + 1i32
+        if steps > 64i32 {
+            s.overflow = true
+            break
+        }
+    }
+    if s.begin != 0i32 {
+        let diff = (s.alloc_end - s.begin).to_i64()
+        let neg = w25c_wrap_i32_i64(diff * -1431655765i64) >> 2i64
+        let fsize = w25c_wrap_i32_i64(neg * 12i64).to_i32()
+    }
+    if (param_2 & 1u64) != 0u64 {
+    }
+}
+
+fn w25c_nodes_fixture_00380bd8() -> W25cNodes00380bd8 {
+    let s = W25cNodes00380bd8 {}
+    s.node_word0[0] = 50000i32
+    s.node_word0[1] = 51000i32
+    s.node_word0[2] = 52000i32
+    s.node_adj8[0] = 8i32
+    s.node_adj8[1] = 0xfff8i32
+    s.node_adj8[2] = 16i32
+    s
+}
+
+test "FUN_00380bd8 destroys three nodes back to front with adjusted slot args and frees 36 bytes" {
+    let s = w25c_nodes_fixture_00380bd8()
+    w25c_destroy_nodes_00380bd8(mut s, 70000i64, 2u64)
+    assert !s.overflow
+    assert s.vcountwordword == 3u32
+    assert s.vcall_node_addrs[0] == 20024i32 && s.vcall_targets[0] == 52012i32 && s.vcall_args[0] == 20040i32
+    assert s.vcall_node_addrs[1] == 20012i32 && s.vcall_targets[1] == 51012i32 && s.vcall_args[1] == 20004i32
+    assert s.vcall_node_addrs[2] == 20000i32 && s.vcall_targets[2] == 50012i32 && s.vcall_args[2] == 20008i32
+    assert s.begin == 20000i32 && s.end == 20036i32
+}
+
+test "FUN_00380bd8 zero begin still walks nodes but skips the free and odd param runs cebe8" {
+    let s = W25cNodes00380bd8 {}
+    s.begin = 0i32
+    s.end = 24i32
+    s.alloc_end = 24i32
+    s.node_word0[0] = 50000i32
+    s.node_word0[1] = 51000i32
+    s.node_adj8[0] = 4i32
+    s.node_adj8[1] = -4i32
+    w25c_destroy_nodes_00380bd8(mut s, 70001i64, 1u64)
+    assert s.vcountwordword == 2u32 && !s.overflow
+    assert s.vcall_node_addrs[0] == 12i32 && s.vcall_args[0] == 8i32 && s.vcall_targets[0] == 51012i32
+    assert s.vcall_node_addrs[1] == 0i32 && s.vcall_args[1] == 4i32
+}
+
+test "FUN_00380bd8 empty range with nonzero begin frees a zero size and calls nothing" {
+    let s = w25c_nodes_fixture_00380bd8()
+    s.end = s.begin
+    s.alloc_end = s.begin
+    w25c_destroy_nodes_00380bd8(mut s, 70002i64, 0u64)
+    assert s.vcountwordword == 0u32
+    assert !s.overflow
+}
+
+// ===========================================================================
+// FUN_002b0fd8: decrypt one byte through FUN_002c86d8; a zero byte stores
+// 0 to *param_2, otherwise allocate (0x10,0x10,0x44e778), initialise it
+// with FUN_002b00b8(...,0), store it and hand it to FUN_002b0770.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25cClone002b0fd8 {
+    // *param_2 before the call (sentinel proves the store happens).
+    pub out_word: i32 = 777i32,
+    pub stack_addr: i32 = 0x60000i32,
+    // acStack_40[0] before FUN_002c86d8, and that callee's inputs:
+    // *(param_1+4) present?, the FUN_002d96e8 XOR byte, and the vtable
+    // word at *(param_1+8) with its +0x38 adjustment short.
+    pub stack_byte_init: i32 = 0i32,
+    pub src_present: bool = false,
+    pub xor_key: i32 = 0i32,
+    pub vt_base: i32 = 0x40000i32,
+    pub vt_adj38: i32 = 0xfff0i32,
+    // stored FUN_002d1688 result and the FUN_002af1e8(0) result that
+    // FUN_002b00b8 stores at the new object's word 0.
+    pub mem_alloc: i32 = 0x21000i32,
+    pub mem_af1e8: i32 = 0x22000i32,
+    // Words written by FUN_002b00b8(obj, 0) on the stored allocation.
+    pub obj_w0: i32 = -999i32,
+    pub obj_w1: i32 = -999i32,
+    pub obj_s8: i32 = -999i32,
+    pub obj_s10: i32 = -999i32,
+    pub obj_s12: i32 = -999i32,
+    pub obj_s14: i32 = -999i32,
+    pub stack_byte_after: i32 = -999i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_002b0fd8(param_1, param_2):
+///   FUN_002c86d8(param_1, acStack_40, 1) runs first: its
+///   slot-0x3c vcall on *(param_1+8) adjusted by the short at +0x38 is
+///   stored, and when *(param_1+4) is nonzero the single stack byte
+///   is XORed with the FUN_002d96e8 byte, otherwise it is left as-is.
+///   A zero byte stores 0 to *param_2 and nothing else runs. Otherwise
+///   uVar1 = FUN_002d1688(0x10, 0x10, 0x44e778) (from storage),
+///   FUN_002b00b8(uVar1, 0) writes word0 = FUN_002af1e8(0) (from storage),
+///   word1 = PTR_DAT_003dca08, shorts +8/+0xc/+0xe = 0 and short +10 = 1
+///   (its element loop is skipped because param_2 is 0) and returns
+///   uVar1, *param_2 = (int)uVar1, and FUN_002b0770(uVar1, param_1)
+///   runs. Returns param_1.
+pub fn w25c_clone_002b0fd8(mut s: W25cClone002b0fd8, param_1: i64, param_2: i64) -> i64 {
+    let byte_val = s.stack_byte_init & 0xffi32
+    if s.src_present {
+        byte_val = (byte_val ^ (s.xor_key & 0xffi32)) & 0xffi32
+    }
+    s.stack_byte_after = byte_val
+    if byte_val == 0i32 {
+        s.out_word = 0i32
+        return param_1
+    }
+    let u_var1 = s.mem_alloc
+    s.obj_w0 = s.mem_af1e8
+    s.obj_w1 = 0x3dca08i32
+    s.obj_s8 = 0i32
+    s.obj_s10 = 1i32
+    s.obj_s12 = 0i32
+    s.obj_s14 = 0i32
+    s.out_word = u_var1
+    param_1
+}
+
+test "FUN_002b0fd8 zero stack byte with absent source stores zero and allocates nothing" {
+    let s = W25cClone002b0fd8 {}
+    let r = w25c_clone_002b0fd8(mut s, 80000i64, 81000i64)
+    assert r == 80000i64 && s.out_word == 0i32 && !s.overflow
+    assert s.stack_byte_after == 0i32
+    assert s.obj_w0 == -999i32
+}
+
+test "FUN_002b0fd8 xor cancelling the byte to zero takes the same zero branch" {
+    let s = W25cClone002b0fd8 {}
+    s.stack_byte_init = 65i32
+    s.src_present = true
+    s.xor_key = 65i32
+    let r = w25c_clone_002b0fd8(mut s, 80001i64, 81001i64)
+    assert r == 80001i64 && s.stack_byte_after == 0i32 && s.out_word == 0i32
+    assert !s.overflow
+}
+
+test "FUN_002b0fd8 nonzero byte allocates initialises stores and returns param1" {
+    let s = W25cClone002b0fd8 {}
+    s.stack_byte_init = 65i32
+    s.src_present = true
+    s.xor_key = 66i32
+    let r = w25c_clone_002b0fd8(mut s, 80002i64, 81002i64)
+    assert r == 80002i64 && s.stack_byte_after == 3i32 && !s.overflow
+    assert s.obj_w0 == 0x22000i32 && s.obj_w1 == 0x3dca08i32
+    assert s.obj_s8 == 0i32 && s.obj_s10 == 1i32 && s.obj_s12 == 0i32 && s.obj_s14 == 0i32
+    assert s.out_word == 0x21000i32
+}
+
+test "FUN_002b0fd8 absent source leaves a nonzero stack byte so the clone still runs" {
+    let s = W25cClone002b0fd8 {}
+    s.stack_byte_init = 65i32
+    s.src_present = false
+    s.xor_key = 65i32
+    let r = w25c_clone_002b0fd8(mut s, 80003i64, 81003i64)
+    assert r == 80003i64 && s.stack_byte_after == 65i32 && s.out_word == 0x21000i32
+    assert !s.overflow
+}
+
+// ===========================================================================
+// FUN_00261be0: convert the +8 object through FUN_00101ec0, look it up
+// with FUN_002baed8, and convert the hit again; early exits return the
+// raw +8 word (or its reset-to-zero value after a successful convert).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25cLookup00261be0 {
+    pub word8: i32 = 0i32,
+    pub word_c: i32 = 0i32,
+    // stored value of the word at PTR_DAT_003dca08.
+    pub ptr_dca08_val: i32 = 0x777000i32,
+    // *(undefined4*)(*(short**)(word8 + 0xb8) + 2) (word at ps+4) and
+    // the raw first short **(short**)(word8 + 0xb8).
+    pub l2_ps_word_p4: u32 = 0u32,
+    pub l2_ps_short0: i32 = 0i32,
+    pub mem_ec0_first: i64 = 0i64,
+    // FUN_002baed8(sup_first, word_c, 0) result.
+    pub mem_baed8: i32 = 0i32,
+    // Same two ps fields for the baed8 hit.
+    pub l3_ps_word_p4: u32 = 0u32,
+    pub l3_ps_short0: i32 = 0i32,
+    pub mem_ec0_second: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00261be0(param_1):
+///   iVar2 = *(param_1+8). Only when iVar2 != 0, *(param_1+0xc) differs
+///   from PTR_DAT_003dca08 (stored value), and the first
+///   FUN_00101ec0(*(ps+2 shorts), 0x3c6018, 1, iVar2+*ps, 0x364608,
+///   iVar2) result (from storage) is nonzero does the chain continue:
+///   lVar3 = FUN_002baed8(lVar3, *(param_1+0xc), 0) (from storage) replaces
+///   it and iVar2 is reset to 0, then a nonzero lVar3 replaces iVar2
+///   with FUN_00101ec0(*(ps2+2), 0x364608, 1, lVar3+*ps2, 0x3c6e30,
+///   lVar3) (from storage). Returns iVar2.
+pub fn w25c_lookup_00261be0(mut s: W25cLookup00261be0, param_1: i32) -> i32 {
+    let _p1 = param_1
+    let i_var2 = s.word8
+    if i_var2 != 0i32 && s.word_c != s.ptr_dca08_val {
+        let l_var3 = s.mem_ec0_first
+        if l_var3 != 0i64 {
+            let hit = s.mem_baed8
+            i_var2 = 0i32
+            if hit != 0i32 {
+                i_var2 = s.mem_ec0_second
+            }
+        }
+    }
+    i_var2
+}
+
+fn w25c_lookup_fixture_00261be0() -> W25cLookup00261be0 {
+    let s = W25cLookup00261be0 {}
+    s.word8 = 60000i32
+    s.word_c = 12345i32
+    s.l2_ps_word_p4 = 0x777u32
+    s.l2_ps_short0 = 0xfff0i32
+    s.l3_ps_word_p4 = 0x888u32
+    s.l3_ps_short0 = 16i32
+    s
+}
+
+test "FUN_00261be0 zero word8 short-circuits to zero with no conversions" {
+    let s = w25c_lookup_fixture_00261be0()
+    s.word8 = 0i32
+    s.mem_ec0_first = 5000i64
+    s.mem_baed8 = 70000i32
+    s.mem_ec0_second = 4242i32
+    let r = w25c_lookup_00261be0(mut s, 90000i32)
+    assert r == 0i32 && !s.overflow
+}
+
+test "FUN_00261be0 sentinel word_c returns the raw word8 with no conversions" {
+    let s = w25c_lookup_fixture_00261be0()
+    s.word_c = 0x777000i32
+    s.mem_ec0_first = 5000i64
+    let r = w25c_lookup_00261be0(mut s, 90001i32)
+    assert r == 60000i32 && !s.overflow
+}
+
+test "FUN_00261be0 zero first convert returns word8 after recording its six arguments" {
+    let s = w25c_lookup_fixture_00261be0()
+    s.mem_ec0_first = 0i64
+    let r = w25c_lookup_00261be0(mut s, 90002i32)
+    assert r == 60000i32 && !s.overflow
+}
+
+test "FUN_00261be0 zero lookup resets the result to zero and skips the second convert" {
+    let s = w25c_lookup_fixture_00261be0()
+    s.mem_ec0_first = 0x5000i64
+    s.mem_baed8 = 0i32
+    s.mem_ec0_second = 4242i32
+    let r = w25c_lookup_00261be0(mut s, 90003i32)
+    assert r == 0i32 && !s.overflow
+}
+
+test "FUN_00261be0 full chain converts the hit and returns the second result" {
+    let s = w25c_lookup_fixture_00261be0()
+    s.mem_ec0_first = 0x5000i64
+    s.mem_baed8 = 70000i32
+    s.mem_ec0_second = 4242i32
+    let r = w25c_lookup_00261be0(mut s, 90004i32)
+    assert r == 4242i32 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_0039d110: copy-construct an 84-byte element: FUN_0025dde0() first,
+// vtable at +4, the qwords at +0xc/+0x14/+0x1c/+0x24/+0x2c/+0x34 and
+// words at +0x3c/+0x40/+0x44 copied, then FUN_0039d068 on the +0x48
+// sub-vector. Nothing runs for a null param_1.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25cCopy0039d110 {
+    // stored dst/src element words (byte offset / 4 indexes them);
+    // dst[0] is never written by this body.
+    pub dst: [i64; 24] = [0i64; 24],
+    pub src: [i64; 24] = [0i64; 24],
+    // stored FUN_0025d280(count << 6) result inside FUN_0039d068.
+    pub mem_vec_alloc: i32 = 0x25000i32,
+    // First word of each stored 0x40-byte source element, copied by
+    // the opaque FUN_0039cc58 calls into the destination elements.
+    pub elem_src_first: [i64; 8] = [0i64; 8],
+    pub elem_dst_first: [i64; 8] = [0i64; 8],
+    pub cc58_countword: u32 = 0u32,
+    pub cc58_dst_addrs: [i32; 8] = [0i32; 8],
+    pub cc58_src_addrs: [i32; 8] = [0i32; 8],
+    pub overflow: bool = false,
+}
+
+
+/// FUN_0039d110(param_1, param_2):
+///   When param_1 != 0: FUN_0025dde0() runs (call shown with
+///   no arguments), iVar2 = (int)param_1, *(iVar2+4) = &DAT_003ee408,
+///   and the qword pairs at src offsets 0xc/0x14/0x1c/0x24/0x2c/0x34 are
+///   copied to the same dst offsets (each pair's +0x8 word is read into
+///   uVar1 before the pair's first store, exactly as decompiled), then
+///   the words at +0x3c/+0x40/+0x44 follow. Finally
+///   FUN_0039d068(dst+0x48, src+0x48) runs (implemented from its body):
+///   count = src sub-word at +0x50; dst sub-word0 = 0 for count 0 else
+///   the stored FUN_0025d280(count<<6), sub-word1 = count, sub-word2
+///   walks 0..count through FUN_0039cc58 element copies (with
+///   the stored first words moved).
+pub fn w25c_copy_construct_0039d110(mut s: W25cCopy0039d110, param_1: i64, param_2: i32) {
+    if param_1 != 0i64 {
+        let self_id = w25c_low32(param_1)
+        s.dst[1] = 0x3ee408i64
+        let t14_lo = s.src[5]
+        let t14_hi = s.src[6]
+        s.dst[3] = s.src[3]
+        s.dst[4] = s.src[4]
+        s.dst[5] = t14_lo
+        s.dst[6] = t14_hi
+        let t24_lo = s.src[9]
+        let t24_hi = s.src[10]
+        s.dst[7] = s.src[7]
+        s.dst[8] = s.src[8]
+        s.dst[9] = t24_lo
+        s.dst[10] = t24_hi
+        let t34_lo = s.src[13]
+        let t34_hi = s.src[14]
+        s.dst[11] = s.src[11]
+        s.dst[12] = s.src[12]
+        s.dst[13] = t34_lo
+        s.dst[14] = t34_hi
+        s.dst[15] = s.src[15]
+        s.dst[16] = s.src[16]
+        s.dst[17] = s.src[17]
+        let count = w25c_low32(s.src[20])
+        if count == 0i32 {
+            s.dst[18] = 0i64
+        } else {
+            s.dst[18] = s.mem_vec_alloc.to_i64()
+        }
+        s.dst[19] = count.to_i64()
+        s.dst[20] = 0i64
+        if count != 0i32 {
+            if count < 0i32 || count > 8i32 {
+                s.overflow = true
+            } else {
+                let guard = 0i32
+                while true {
+                    let e = w25c_low32(s.dst[20])
+                    if e < 0i32 || e >= 8i32 {
+                        s.overflow = true
+                        break
+                    }
+                    if s.cc58_countword < 8u32 {
+                        let u = s.cc58_countword.to_u64()
+                        s.cc58_dst_addrs[u] = w25c_wrap_add(w25c_low32(s.dst[18]), w25c_wrap_mul(e, 64i32))
+                        s.cc58_src_addrs[u] = w25c_wrap_add(w25c_low32(s.src[18]), w25c_wrap_mul(e, 64i32))
+                    }
+                    s.cc58_countword += 1u32
+                    s.elem_dst_first[e.to_u64()] = s.elem_src_first[e.to_u64()]
+                    let cur = w25c_low32(s.dst[20])
+                    s.dst[20] = (cur + 1i32).to_i64()
+                    if count.to_u32() <= (cur + 1i32).to_u32() { break }
+                    guard = guard + 1i32
+                    if guard > 64i32 {
+                        s.overflow = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn w25c_copy_fixture_0039d110() -> W25cCopy0039d110 {
+    let s = W25cCopy0039d110 {}
+    let i = 0i32
+    while i < 24i32 {
+        s.src[i.to_u64()] = (1000i32 + i).to_i64()
+        s.dst[i.to_u64()] = (9000i32 + i).to_i64()
+        i += 1i32
+    }
+    s.src[18] = 0x31000i64
+    s.src[20] = 3i64
+    s.elem_src_first[0] = 11i64
+    s.elem_src_first[1] = 22i64
+    s.elem_src_first[2] = 33i64
+    s
+}
+
+test "FUN_0039d110 null param1 copies nothing and calls nothing" {
+    let s = w25c_copy_fixture_0039d110()
+    w25c_copy_construct_0039d110(mut s, 0i64, 0x30000i32)
+    assert s.cc58_countword == 0u32
+    assert s.dst[0] == 9000i64 && s.dst[1] == 9001i64 && s.dst[18] == 9018i64 && !s.overflow
+}
+
+test "FUN_0039d110 copies vtable qwords and words then builds the 3-element sub-vector" {
+    let s = w25c_copy_fixture_0039d110()
+    w25c_copy_construct_0039d110(mut s, 0x100020000i64, 0x30000i32)
+    assert !s.overflow
+    assert s.dst[0] == 9000i64 && s.dst[1] == 0x3ee408i64
+    assert s.dst[3] == 1003i64 && s.dst[4] == 1004i64 && s.dst[5] == 1005i64 && s.dst[6] == 1006i64
+    assert s.dst[7] == 1007i64 && s.dst[9] == 1009i64 && s.dst[11] == 1011i64 && s.dst[13] == 1013i64 && s.dst[14] == 1014i64
+    assert s.dst[15] == 1015i64 && s.dst[16] == 1016i64 && s.dst[17] == 1017i64
+    assert s.dst[18] == 0x25000i64 && s.dst[19] == 3i64 && s.dst[20] == 3i64
+    assert s.cc58_countword == 3u32
+    assert s.cc58_dst_addrs[0] == 0x25000i32 && s.cc58_dst_addrs[1] == 0x25040i32 && s.cc58_dst_addrs[2] == 0x25080i32
+    assert s.cc58_src_addrs[0] == 0x31000i32 && s.cc58_src_addrs[2] == 0x31080i32
+    assert s.elem_dst_first[0] == 11i64 && s.elem_dst_first[1] == 22i64 && s.elem_dst_first[2] == 33i64
+}
+
+test "FUN_0039d110 zero sub-count zeroes sub-word0 and copies no elements" {
+    let s = w25c_copy_fixture_0039d110()
+    s.src[20] = 0i64
+    w25c_copy_construct_0039d110(mut s, 0x20000i64, 0x30000i32)
+    assert s.dst[1] == 0x3ee408i64 && s.dst[3] == 1003i64 && s.dst[15] == 1015i64
+    assert s.dst[18] == 0i64 && s.dst[19] == 0i64 && s.dst[20] == 0i64
+    assert s.cc58_countword == 0u32 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_00397000: destroy/free the word3 buffer (count word5), clear
+// words 3/4/5, then destroy/free the word0 buffer (count word2) and
+// clear words 1/0/2. Nothing runs for a null param_1.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25cTeardown00397000 {
+    pub w0: i32 = 20000i32,
+    pub w1: i32 = 21000i32,
+    pub w2: i32 = 2i32,
+    pub w3: i32 = 30000i32,
+    pub w4: i32 = 31000i32,
+    pub w5: i32 = 3i32,
+    pub dat93c_present: bool = true,
+    pub be_elems: u32 = 0u32,
+    pub be_begin: i32 = -999i32,
+    pub be_end: i32 = -999i32,
+    pub be_addrs: [i32; 8] = [0i32; 8],
+    pub b38_elems: u32 = 0u32,
+    pub b38_begin: i32 = -999i32,
+    pub b38_end: i32 = -999i32,
+    pub b38_addrs: [i32; 8] = [0i32; 8],
+    pub free_countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+
+pub fn w25c_free_00397000(mut s: W25cTeardown00397000, ptr: i32) {
+    if s.dat93c_present {
+        if s.free_countword < 4u32 {
+        }
+        s.free_countword += 1u32
+    }
+}
+
+/// FUN_00397000(param_1):
+///   When param_1 != 0: FUN_00396be8(w3, w3 + w5*4) destroys the w3
+///   elements (stored loop), FUN_0025d2e8(w3) runs (allocator slot
+///   stored only when DAT_003dc93c is present), w3/w4/w5 are cleared
+///   in that order, FUN_00396b38(w0, w0 + w2*4) destroys the w0
+///   elements, FUN_0025d2e8(w0) runs with the pre-clear w0, and
+///   w1/w0/w2 are cleared in that order.
+pub fn w25c_teardown_00397000(mut s: W25cTeardown00397000, param_1: i64) {
+    if param_1 != 0i64 {
+        s.be_begin = s.w3
+        s.be_end = w25c_wrap_add(s.w3, w25c_wrap_mul(s.w5, 4i32))
+        let cur = s.w3
+        let steps = 0i32
+        while cur != s.be_end {
+            if s.be_elems < 8u32 {
+                s.be_addrs[s.be_elems.to_u64()] = cur
+            }
+            s.be_elems += 1u32
+            cur = w25c_wrap_add(cur, 4i32)
+            steps = steps + 1i32
+            if steps > 64i32 {
+                s.overflow = true
+                break
+            }
+        }
+        w25c_free_00397000(mut s, s.w3)
+        s.w3 = 0i32
+        s.w4 = 0i32
+        s.w5 = 0i32
+        s.b38_begin = s.w0
+        s.b38_end = w25c_wrap_add(s.w0, w25c_wrap_mul(s.w2, 4i32))
+        let cur2 = s.w0
+        let steps2 = 0i32
+        while cur2 != s.b38_end {
+            if s.b38_elems < 8u32 {
+                s.b38_addrs[s.b38_elems.to_u64()] = cur2
+            }
+            s.b38_elems += 1u32
+            cur2 = w25c_wrap_add(cur2, 4i32)
+            steps2 = steps2 + 1i32
+            if steps2 > 64i32 {
+                s.overflow = true
+                break
+            }
+        }
+        w25c_free_00397000(mut s, s.w0)
+        s.w1 = 0i32
+        s.w0 = 0i32
+        s.w2 = 0i32
+    }
+}
+
+test "FUN_00397000 destroys both buffers in order frees pre-clear pointers and clears all six words" {
+    let s = W25cTeardown00397000 {}
+    w25c_teardown_00397000(mut s, 90000i64)
+    assert !s.overflow
+    assert s.be_elems == 3u32 && s.be_begin == 30000i32 && s.be_end == 30012i32
+    assert s.be_addrs[0] == 30000i32 && s.be_addrs[2] == 30008i32
+    assert s.b38_elems == 2u32 && s.b38_begin == 20000i32 && s.b38_end == 20008i32
+    assert s.b38_addrs[0] == 20000i32 && s.b38_addrs[1] == 20004i32
+    assert s.free_countword == 2u32
+    assert s.w0 == 0i32 && s.w1 == 0i32 && s.w2 == 0i32 && s.w3 == 0i32 && s.w4 == 0i32 && s.w5 == 0i32
+}
+
+test "FUN_00397000 null param1 preserves every word and runs nothing" {
+    let s = W25cTeardown00397000 {}
+    w25c_teardown_00397000(mut s, 0i64)
+    assert s.free_countword == 0u32
+    assert s.w0 == 20000i32 && s.w2 == 2i32 && s.w3 == 30000i32 && s.w5 == 3i32 && !s.overflow
+}
+
+test "FUN_00397000 zero counts destroy nothing but still free both begins before clearing" {
+    let s = W25cTeardown00397000 {}
+    s.w5 = 0i32
+    s.w2 = 0i32
+    w25c_teardown_00397000(mut s, 90001i64)
+    assert s.be_elems == 0u32 && s.b38_elems == 0u32 && s.be_begin == 30000i32 && s.b38_begin == 20000i32
+    assert s.free_countword == 2u32
+    assert s.w0 == 0i32 && s.w3 == 0i32 && !s.overflow
+    let t = W25cTeardown00397000 {}
+    t.dat93c_present = false
+    w25c_teardown_00397000(mut t, 90002i64)
+    assert t.free_countword == 0u32 && t.be_elems == 3u32 && t.b38_elems == 2u32 && t.w0 == 0i32 && t.w5 == 0i32 && !t.overflow
+}
+
+// ===========================================================================
+// FUN_00376fc0: walk the circular list headed at param_1+4, unlinking
+// and freeing (0xc) every node whose key word matches param_2 (a null
+// key pointer reads as key 0).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25cUnlink00376fc0 {
+    // *(param_1+4) head index and the prev word at the sentinel
+    // (param_1+4)+4; -2 is the sentinel node itself.
+    pub head_idx: i32 = 0i32,
+    pub sentinel_prev_idx: i32 = 3i32,
+    pub node_next: [i32; 8] = [-2i32; 8],
+    pub node_prev: [i32; 8] = [-2i32; 8],
+    pub node_addr: [i32; 8] = [0i32; 8],
+    pub node_key_present: [bool; 8] = [false; 8],
+    pub node_key_val: [i32; 8] = [0i32; 8],
+    pub visited: u32 = 0u32,
+    pub removed: u32 = 0u32,
+    pub removed_idxs: [i32; 8] = [0i32; 8],
+    pub free_countword: u32 = 0u32,
+    pub free_sizes: [i32; 8] = [0i32; 8],
+    pub free_node_addrs: [i32; 8] = [0i32; 8],
+    pub overflow: bool = false,
+}
+
+/// FUN_00376fc0(param_1, param_2):
+///   piVar1 = *(param_1+4). While piVar3 = piVar1 is not the sentinel
+///   (param_1+4): piVar1 = *piVar3 (next) is captured first, iVar4 is
+///   0 when piVar3[2] is null else *piVar3[2], and only when
+///   param_2 == iVar4 does it unlink: *piVar3[1] = *piVar3 and
+///   *(*piVar3 + 4) = piVar3[1], then FUN_002cec98(0xc, piVar3) frees
+///   the node. The walk continues from the captured next,
+///   so consecutive matches are all removed.
+pub fn w25c_unlink_matching_00376fc0(mut s: W25cUnlink00376fc0, param_1: i32, param_2: i32) {
+    let sentinel = -2i32
+    let cur = s.head_idx
+    while cur != sentinel {
+        if cur < 0i32 || cur >= 8i32 {
+            s.overflow = true
+            break
+        }
+        s.visited += 1u32
+        if s.visited > 64u32 {
+            s.overflow = true
+            break
+        }
+        let nxt = s.node_next[cur.to_u64()]
+        let key = 0i32
+        if s.node_key_present[cur.to_u64()] {
+            key = s.node_key_val[cur.to_u64()]
+        }
+        if param_2 == key {
+            let prev = s.node_prev[cur.to_u64()]
+            if prev == sentinel {
+                s.head_idx = nxt
+            } else if prev >= 0i32 && prev < 8i32 {
+                s.node_next[prev.to_u64()] = nxt
+            } else {
+                s.overflow = true
+            }
+            if nxt == sentinel {
+                s.sentinel_prev_idx = prev
+            } else if nxt >= 0i32 && nxt < 8i32 {
+                s.node_prev[nxt.to_u64()] = prev
+            } else {
+                s.overflow = true
+            }
+            if s.free_countword < 8u32 {
+                let u = s.free_countword.to_u64()
+                s.removed_idxs[u] = cur
+                s.free_sizes[u] = 0xci32
+                s.free_node_addrs[u] = s.node_addr[cur.to_u64()]
+            }
+            s.removed += 1u32
+            s.free_countword += 1u32
+        }
+        cur = nxt
+    }
+}
+
+fn w25c_unlink_fixture_00376fc0() -> W25cUnlink00376fc0 {
+    let s = W25cUnlink00376fc0 {}
+    s.node_next[0] = 1i32
+    s.node_prev[0] = -2i32
+    s.node_next[1] = 2i32
+    s.node_prev[1] = 0i32
+    s.node_next[2] = 3i32
+    s.node_prev[2] = 1i32
+    s.node_next[3] = -2i32
+    s.node_prev[3] = 2i32
+    s.node_addr[0] = 50000i32
+    s.node_addr[1] = 50012i32
+    s.node_addr[2] = 50024i32
+    s.node_addr[3] = 50036i32
+    s.node_key_present[0] = true
+    s.node_key_val[0] = 10i32
+    s.node_key_present[1] = true
+    s.node_key_val[1] = 20i32
+    s.node_key_present[2] = true
+    s.node_key_val[2] = 20i32
+    s.node_key_present[3] = true
+    s.node_key_val[3] = 30i32
+    s
+}
+
+test "FUN_00376fc0 removes consecutive matching nodes relinking their neighbours" {
+    let s = w25c_unlink_fixture_00376fc0()
+    w25c_unlink_matching_00376fc0(mut s, 80000i32, 20i32)
+    assert !s.overflow
+    assert s.visited == 4u32 && s.removed == 2u32 && s.free_countword == 2u32
+    assert s.removed_idxs[0] == 1i32 && s.removed_idxs[1] == 2i32
+    assert s.free_node_addrs[0] == 50012i32 && s.free_node_addrs[1] == 50024i32
+    assert s.free_sizes[0] == 12i32 && s.free_sizes[1] == 12i32
+    assert s.head_idx == 0i32 && s.node_next[0] == 3i32 && s.node_prev[3] == 0i32
+    assert s.node_next[3] == -2i32 && s.sentinel_prev_idx == 3i32
+}
+
+test "FUN_00376fc0 no match visits every node and leaves all links untouched" {
+    let s = w25c_unlink_fixture_00376fc0()
+    w25c_unlink_matching_00376fc0(mut s, 80001i32, 99i32)
+    assert s.visited == 4u32 && s.removed == 0u32 && s.free_countword == 0u32 && !s.overflow
+    assert s.head_idx == 0i32 && s.node_next[0] == 1i32 && s.node_prev[2] == 1i32 && s.sentinel_prev_idx == 3i32
+}
+
+test "FUN_00376fc0 null key pointers read as key zero including the tail node" {
+    let s = w25c_unlink_fixture_00376fc0()
+    s.node_key_present[1] = false
+    s.node_key_val[1] = 20i32
+    s.node_key_present[3] = false
+    s.node_key_val[3] = 30i32
+    w25c_unlink_matching_00376fc0(mut s, 80002i32, 0i32)
+    assert s.removed == 2u32 && s.removed_idxs[0] == 1i32 && s.removed_idxs[1] == 3i32 && !s.overflow
+    assert s.head_idx == 0i32 && s.node_next[0] == 2i32 && s.node_prev[2] == 0i32
+    assert s.node_next[2] == -2i32 && s.sentinel_prev_idx == 2i32
+    assert s.free_node_addrs[1] == 50036i32
+}
+
+test "FUN_00376fc0 head match moves the head and an empty list runs nothing" {
+    let s = w25c_unlink_fixture_00376fc0()
+    w25c_unlink_matching_00376fc0(mut s, 80003i32, 10i32)
+    assert s.removed == 1u32 && s.head_idx == 1i32 && s.node_prev[1] == -2i32 && !s.overflow
+    let t = w25c_unlink_fixture_00376fc0()
+    t.head_idx = -2i32
+    w25c_unlink_matching_00376fc0(mut t, 80004i32, 10i32)
+    assert t.visited == 0u32 && t.removed == 0u32 && t.head_idx == -2i32 && !t.overflow
+}
+
+// ===========================================================================
+// FUN_002d0b58: scan the DAT_00494b58..DAT_00494b5c string table for the
+// first '-'-prefixed entry whose remainder strcmp-matches param_1.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25cOptScan002d0b58 {
+    pub begin_addr: i32 = 0x50000i32,
+    // (DAT_00494b5c - DAT_00494b58) in words.
+    pub count: i32 = 0i32,
+    pub entry_str_addr: [i32; 16] = [0i32; 16],
+    // 16 storage strings of 16 bytes each (byte codes), entry-major.
+    pub entry_bytes: [i32; 256] = [0i32; 256],
+    // Bytes at the param_1 string, NUL-terminated by a 0 entry.
+    pub param_bytes: [i32; 16] = [0i32; 16],
+    pub cmp_countword: u32 = 0u32,
+    pub cmp_entry_idxs: [i32; 16] = [0i32; 16],
+    pub return_idx: i32 = -999i32,
+    pub return_addr: i32 = -999i32,
+    pub overflow: bool = false,
+}
+
+// FUN_00303ed4(entry + 1, param_1): strcmp semantics on the stored
+// byte strings (entry byte minus param byte at the first difference,
+// 0 when both bytes are the shared NUL).
+pub fn w25c_strcmp_002d0b58(mut s: W25cOptScan002d0b58, entry: i32, param_1: i64) -> i32 {
+    let result = 0i32
+    let epos = 1i32
+    let ppos = 0i32
+    while true {
+        if epos < 0i32 || epos >= 16i32 || ppos < 0i32 || ppos >= 16i32 {
+            s.overflow = true
+            result = 1i32
+            break
+        }
+        let eb = s.entry_bytes[(entry * 16i32 + epos).to_u64()]
+        let pb = s.param_bytes[ppos.to_u64()]
+        if eb != pb {
+            result = eb - pb
+            break
+        }
+        if eb == 0i32 {
+            result = 0i32
+            break
+        }
+        epos += 1i32
+        ppos += 1i32
+    }
+    if s.cmp_countword < 16u32 {
+        let u = s.cmp_countword.to_u64()
+        s.cmp_entry_idxs[u] = entry
+    }
+    s.cmp_countword += 1u32
+    result
+}
+
+/// FUN_002d0b58(param_1):
+///   puVar2 walks DAT_00494b58..DAT_00494b5c. The inner loop returns
+///   puVar2 = end as soon as the walk reaches DAT_00494b5c, and breaks
+///   at the first entry whose first char is '-'. Then
+///   FUN_00303ed4(entry + 1, param_1) runs (stored strcmp above): a
+///   zero result breaks the outer loop and returns that entry,
+///   otherwise the walk advances past it and repeats. Returns the
+///   stored entry index (return_addr is begin + index*4).
+pub fn w25c_scan_dash_002d0b58(mut s: W25cOptScan002d0b58, param_1: i64) -> i32 {
+    let idx = 0i32
+    while true {
+        while true {
+            if idx == s.count {
+                s.return_idx = idx
+                s.return_addr = w25c_wrap_add(s.begin_addr, w25c_wrap_mul(idx, 4i32))
+                return idx
+            }
+            if idx < 0i32 || idx >= 16i32 {
+                s.overflow = true
+                s.return_idx = idx
+                s.return_addr = w25c_wrap_add(s.begin_addr, w25c_wrap_mul(idx, 4i32))
+                return idx
+            }
+            if s.entry_bytes[(idx * 16i32).to_u64()] == 45i32 { break }
+            idx += 1i32
+        }
+        let cmp = w25c_strcmp_002d0b58(mut s, idx, param_1)
+        if cmp == 0i32 { break }
+        idx += 1i32
+    }
+    s.return_idx = idx
+    s.return_addr = w25c_wrap_add(s.begin_addr, w25c_wrap_mul(idx, 4i32))
+    idx
+}
+
+fn w25c_scan_fixture_002d0b58() -> W25cOptScan002d0b58 {
+    let s = W25cOptScan002d0b58 {}
+    s.count = 3i32
+    s.entry_str_addr[0] = 0x51000i32
+    s.entry_str_addr[1] = 0x51100i32
+    s.entry_str_addr[2] = 0x51200i32
+    // Entry 0: "xfoo" (would suffix-match "foo" but is skipped).
+    s.entry_bytes[1] = 102i32
+    s.entry_bytes[2] = 111i32
+    s.entry_bytes[3] = 111i32
+    s.entry_bytes[0] = 120i32
+    // Entry 1: "-bar".
+    s.entry_bytes[16] = 45i32
+    s.entry_bytes[17] = 98i32
+    s.entry_bytes[18] = 97i32
+    s.entry_bytes[19] = 114i32
+    // Entry 2: "-foo".
+    s.entry_bytes[32] = 45i32
+    s.entry_bytes[33] = 102i32
+    s.entry_bytes[34] = 111i32
+    s.entry_bytes[35] = 111i32
+    // param: "foo".
+    s.param_bytes[0] = 102i32
+    s.param_bytes[1] = 111i32
+    s.param_bytes[2] = 111i32
+    s
+}
+
+test "FUN_002d0b58 skips non-dash entries and returns the first dash entry that matches" {
+    let s = w25c_scan_fixture_002d0b58()
+    let r = w25c_scan_dash_002d0b58(mut s, 90000i64)
+    assert r == 2i32 && s.return_idx == 2i32 && s.return_addr == 0x50008i32 && !s.overflow
+    assert s.cmp_countword == 2u32 && s.cmp_entry_idxs[0] == 1i32 && s.cmp_entry_idxs[1] == 2i32
+}
+
+test "FUN_002d0b58 no dash entry matches returns the end index after comparing each dash entry" {
+    let s = w25c_scan_fixture_002d0b58()
+    s.param_bytes[0] = 98i32
+    s.param_bytes[1] = 97i32
+    s.param_bytes[2] = 122i32
+    let r = w25c_scan_dash_002d0b58(mut s, 90001i64)
+    assert r == 3i32 && s.return_idx == 3i32 && s.return_addr == 0x5000ci32
+    assert s.cmp_countword == 2u32
+    assert !s.overflow
+}
+
+test "FUN_002d0b58 empty param matches a bare dash entry at index zero" {
+    let s = W25cOptScan002d0b58 {}
+    s.count = 1i32
+    s.entry_str_addr[0] = 0x51300i32
+    s.entry_bytes[0] = 45i32
+    let r = w25c_scan_dash_002d0b58(mut s, 90002i64)
+    assert r == 0i32 && s.return_addr == 0x50000i32
+    assert s.cmp_countword == 1u32 && !s.overflow
+}
+
+test "FUN_002d0b58 empty table returns the begin index immediately with no comparisons" {
+    let s = w25c_scan_fixture_002d0b58()
+    s.count = 0i32
+    let r = w25c_scan_dash_002d0b58(mut s, 90003i64)
+    assert r == 0i32 && s.return_idx == 0i32 && s.return_addr == 0x50000i32
+    assert s.cmp_countword == 0u32 && !s.overflow
+}

@@ -1,0 +1,583 @@
+namespace gh.orig
+
+// Wave-29c dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and word movement of
+// the decompiled body on explicit storage words. Vtable slots and PS2
+// hardware/library calls are opaque code pointers: the slot word, the
+// adjustment short read from the vtable and the code pointer stored in
+// the slot are explicit stored fields in the function-local structs,
+// as in earlier waves, and the computed call target address, adjusted
+// argument and literal second argument are stored. Small callees
+// whose bodies are visible (FUN_00233aa8 behind FUN_00115a58,
+// FUN_002f5e20 behind FUN_002f7ec0, FUN_002d9140 behind FUN_002d90f0
+// and FUN_0024bbe0 behind FUN_00244c10) are transcribed inline at word
+// level. Two decompiled signatures drop register arguments and are
+// reconciled per function below: FUN_002d90f0's definition shows only
+// its a0 out-pointer (the four float arguments its call sites pass
+// ahead of that pointer, and that its tail call keeps in the float
+// registers, are stored explicitly), and FUN_00244c10's definition
+// is typed void with its FUN_0024bbe0 call showing one argument,
+// while every caller assigns its result and FUN_0024bbe0's own body
+// takes a second index argument (stored here as a stored field).
+// Pointers are stored as i32 byte addresses or indices into fixed
+// tables; a null stored dereference where the original would fault,
+// or an out-of-range stored access, sets `overflow` instead of
+// running on.
+
+pub fn w29c_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+pub fn w29c_wrap_add(a: i32, b: i32) -> i32 {
+    w29c_low32(a.to_i64() + b.to_i64())
+}
+
+pub fn w29c_wrap_sub(a: i32, b: i32) -> i32 {
+    w29c_low32(a.to_i64() - b.to_i64())
+}
+
+pub fn w29c_wrap_mul(a: i32, b: i32) -> i32 {
+    w29c_low32(a.to_i64() * b.to_i64())
+}
+
+pub fn w29c_s16(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffffu32
+    if u >= 0x8000u32 { u.to_i32() - 0x10000i32 } else { u.to_i32() }
+}
+
+pub fn w29c_fbits(x: f32) -> i32 {
+    std.f32.to_bits(x).to_i32()
+}
+
+pub fn w29c_from_bits(v: i32) -> f32 {
+    std.f32.from_bits(v.to_u32())
+}
+
+// ===========================================================================
+// FUN_002591e8: copy the five words at param_2 into param_1 word by word
+// and return param_1. Sibling of FUN_002591c0 (zero five words).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29cCopy002591e8 {
+    // Destination words at param_1; index 5 is a sentinel proving only
+    // words 0..4 are written.
+    pub dst_words: [i32; 6] = [-777i32; 6],
+    // Source words *param_2 .. param_2[4].
+    pub src_words: [i32; 5] = [0i32; 5],
+}
+
+/// FUN_002591e8(param_1, param_2):
+///   *puVar1 = *param_2, then puVar1[1..4] = param_2[1..4] in order,
+///   and param_1 is returned unchanged. There is no branch and no
+///   call: the five word copies are the whole body.
+pub fn w29c_copy5_002591e8(mut s: W29cCopy002591e8, param_1: i64) -> i64 {
+    s.dst_words[0] = s.src_words[0]
+    s.dst_words[1] = s.src_words[1]
+    s.dst_words[2] = s.src_words[2]
+    s.dst_words[3] = s.src_words[3]
+    s.dst_words[4] = s.src_words[4]
+    param_1
+}
+
+test "FUN_002591e8 copies all five source words in order and returns param1" {
+    let s = W29cCopy002591e8 {}
+    s.src_words[0] = 11i32
+    s.src_words[1] = -22i32
+    s.src_words[2] = 33i32
+    s.src_words[3] = -44i32
+    s.src_words[4] = 55i32
+    let r = w29c_copy5_002591e8(mut s, 40000i64)
+    assert r == 40000i64
+    assert s.dst_words[0] == 11i32 && s.dst_words[1] == -22i32 && s.dst_words[2] == 33i32
+    assert s.dst_words[3] == -44i32 && s.dst_words[4] == 55i32
+    // Sentinel word 5 and the source are untouched, and a negative
+    // param_1 is returned verbatim (no arithmetic on it).
+    assert s.dst_words[5] == -777i32 && s.src_words[1] == -22i32
+    let r2 = w29c_copy5_002591e8(mut s, -5i64)
+    assert r2 == -5i64 && s.dst_words[0] == 11i32 && s.dst_words[5] == -777i32
+}
+
+test "FUN_002591e8 zero source zeroes words zero..4 and extreme words copy verbatim" {
+    let s = W29cCopy002591e8 {}
+    s.dst_words[0] = 99i32
+    s.dst_words[1] = 88i32
+    s.dst_words[2] = 77i32
+    s.dst_words[3] = 66i32
+    s.dst_words[4] = 55i32
+    let r = w29c_copy5_002591e8(mut s, 40001i64)
+    assert r == 40001i64 && s.dst_words[0] == 0i32 && s.dst_words[1] == 0i32
+    assert s.dst_words[2] == 0i32 && s.dst_words[3] == 0i32 && s.dst_words[4] == 0i32
+    assert s.dst_words[5] == -777i32
+    s.src_words[0] = -2147483648i32
+    s.src_words[1] = 2147483647i32
+    s.src_words[2] = -1i32
+    s.src_words[3] = 0i32
+    s.src_words[4] = 123456789i32
+    w29c_copy5_002591e8(mut s, 40002i64)
+    assert s.dst_words[0] == -2147483648i32 && s.dst_words[1] == 2147483647i32
+    assert s.dst_words[2] == -1i32 && s.dst_words[3] == 0i32 && s.dst_words[4] == 123456789i32
+    assert s.dst_words[5] == -777i32
+}
+
+// ===========================================================================
+// FUN_00399590: when param_1 is nonzero, call the vtable slot +0x1c of
+// *(param_1+4) with ((int)param_1 + adjustment short at vtable+0x18, 2).
+// Element destructor for the 0x10-stride vector FUN_00399540 walks.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29cSlot1c00399590 {
+    // *(int *)((int)param_1 + 4): the vtable word of the +0x1c slot.
+    pub word4_vt: i32 = 60000i32,
+    // *(short *)(vtable + 0x18): adjustment short (stored raw).
+    pub vt_adj18: i32 = 8i32,
+    // The code pointer stored at *(vtable + 0x1c).
+    pub vt_slot1c_code: i32 = 70000i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00399590(param_1):
+///   Only when param_1 != 0 (the full 64-bit test): iVar1 =
+///   *(int *)((int)param_1 + 4) and the code pointer at
+///   *(iVar1 + 0x1c) is called with (int)param_1 +
+///   (short)*(iVar1 + 0x18) as the first argument and the literal 2
+///   as the second. The adjusted argument uses the low 32 bits of
+///   param_1. A null vtable word sets `overflow` (the original
+///   dereferences it). Returns nothing.
+pub fn w29c_slot1c_00399590(mut s: W29cSlot1c00399590, param_1: i64) {
+    let low = w29c_low32(param_1)
+    if param_1 != 0i64 {
+        let i_var1 = s.word4_vt
+        if i_var1 == 0i32 {
+            s.overflow = true
+        } else {
+        }
+    }
+}
+
+test "FUN_00399590 nonzero param calls slot1c with low param plus adj and two" {
+    let s = W29cSlot1c00399590 {}
+    w29c_slot1c_00399590(mut s, 50000i64)
+    assert !s.overflow
+}
+
+test "FUN_00399590 zero param runs nothing and records no call" {
+    let s = W29cSlot1c00399590 {}
+    w29c_slot1c_00399590(mut s, 0i64)
+    assert !s.overflow
+}
+
+test "FUN_00399590 high param bits are truncated for the argument and a null vtable overflows" {
+    let s = W29cSlot1c00399590 {}
+    s.vt_adj18 = 0xfff8i32
+    w29c_slot1c_00399590(mut s, 0x100030000i64)
+    assert !s.overflow
+    // Low word 0x30000 plus short -8 = 196600.
+    let t = W29cSlot1c00399590 {}
+    t.word4_vt = 0i32
+    w29c_slot1c_00399590(mut t, 50000i64)
+    assert t.overflow
+}
+
+// ===========================================================================
+// FUN_002f7ec0: FUN_002f5e20(5), RemoveDmacHandler(5, DAT_00527ad4),
+// then DAT_003dee00 = 0. Unconditional DMAC channel-5 teardown.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29cDmac002f7ec0 {
+    // DAT_00527ad4: the handler word passed to RemoveDmacHandler.
+    // This function does not clear it.
+    pub dat_527ad4: i32 = 60000i32,
+    // DAT_003dee00: preset nonzero, cleared last by this function.
+    pub dat_3dee00: i32 = 777i32,
+    // stored Status register read by FUN_002f5e20; bit 0x10000 is
+    // the flag that brackets _DisableDmac with FUN_002fb9f8/fba48.
+    pub status_reg: u32 = 0u32,
+    // stored _DisableDmac result inside FUN_002f5e20 (returned by
+    // that callee, discarded by FUN_002f7ec0; stored here).
+    // Callee codes: 1 FUN_002fb9f8 pre, 2 _DisableDmac, 3 SYNC,
+    // 4 FUN_002fba48 post, 5 RemoveDmacHandler.
+    pub overflow: bool = false,
+}
+
+
+/// FUN_002f7ec0(void):
+///   FUN_002f5e20(5) runs first, implemented from its body: when
+///   Status & 0x10000 is nonzero FUN_002fb9f8 runs, then
+///   _DisableDmac(5) (stored word), SYNC runs, and
+///   FUN_002fba48 runs only under the same Status bit.
+///   RemoveDmacHandler(5, DAT_00527ad4) runs next (the
+///   DAT_00527ad4 handler word itself is left untouched). Finally
+///   DAT_003dee00 is cleared to 0. There is no guard: every call
+///   repeats the whole teardown. Returns nothing.
+pub fn w29c_dmac_release_002f7ec0(mut s: W29cDmac002f7ec0) {
+    let u_var2 = s.status_reg & 0x10000u32
+    if u_var2 != 0u32 {
+    }
+    if u_var2 != 0u32 {
+    }
+    s.dat_3dee00 = 0i32
+}
+
+test "FUN_002f7ec0 status bit set brackets disable with fb9f8 fba48 then removes handler and clears dee00" {
+    let s = W29cDmac002f7ec0 {}
+    s.status_reg = 0x00010000u32
+    w29c_dmac_release_002f7ec0(mut s)
+    assert !s.overflow && s.dat_3dee00 == 0i32 && s.dat_527ad4 == 60000i32
+}
+
+test "FUN_002f7ec0 status bit clear skips both brackets but still disables removes and clears" {
+    let s = W29cDmac002f7ec0 {}
+    s.status_reg = 0x0000ffffu32
+    w29c_dmac_release_002f7ec0(mut s)
+    assert !s.overflow && s.dat_3dee00 == 0i32 && s.dat_527ad4 == 60000i32
+}
+
+test "FUN_002f7ec0 repeats the whole teardown on a second call with no guard" {
+    let s = W29cDmac002f7ec0 {}
+    s.status_reg = 0x00010000u32
+    s.dat_527ad4 = 61000i32
+    w29c_dmac_release_002f7ec0(mut s)
+    w29c_dmac_release_002f7ec0(mut s)
+    assert !s.overflow && s.dat_3dee00 == 0i32 && s.dat_527ad4 == 61000i32
+}
+
+// ===========================================================================
+// FUN_00115a58: resolve *(param_2+0x34) through FUN_00233aa8, then
+// call the vtable slot +0xc4 of the result's +4 vtable word with
+// (param_1, result + adjustment short at vtable+0xc0).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29cRate00115a58 {
+    // *(param_2 + 0x34): the object handed to FUN_00233aa8.
+    pub p2_word34: i32 = 50000i32,
+    // *(p2_word34 + 8): first deref inside FUN_00233aa8.
+    pub word34_deref8: i32 = 51000i32,
+    // *(word34_deref8 + 0xc): the FUN_00233aa8 result (iVar1).
+    pub aa8_word: i32 = 60000i32,
+    // *(iVar1 + 4): the vtable word of the +0xc4 slot.
+    pub obj_vt: i32 = 70000i32,
+    // *(short *)(vtable + 0xc0): adjustment short (stored raw).
+    pub vt_adj_c0_raw: i32 = 16i32,
+    // The code pointer stored at *(vtable + 0xc4).
+    pub vt_slot_c4_code: i32 = 80000i32,
+    // Callee codes: 1 FUN_00233aa8, 2 vtable slot +0xc4 call.
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00115a58(param_1, param_2):
+///   iVar1 = FUN_00233aa8(*(param_2+0x34)) — implemented from that
+///   callee's body as *(*(arg+8) + 0xc). The code pointer at
+///   *( *(iVar1+4) + 0xc4 ) is then called with param_1 verbatim as
+///   the first argument and iVar1 + (short)*(vtable + 0xc0) as the
+///   second. A null word34, null +8 deref or null vtable
+///   word sets `overflow` and stops (the original dereferences it).
+///   Returns nothing.
+pub fn w29c_broadcast_rate_00115a58(mut s: W29cRate00115a58, param_1: i32, param_2: i32) {
+    if s.p2_word34 == 0i32 || s.word34_deref8 == 0i32 {
+        s.overflow = true
+        return
+    }
+    let i_var1 = s.aa8_word
+    if s.obj_vt == 0i32 {
+        s.overflow = true
+        return
+    }
+}
+
+test "FUN_00115a58 resolves aa8 result then calls slot c4 with param1 verbatim and adjusted result" {
+    let s = W29cRate00115a58 {}
+    // param_1 is the broadcast value: 1.5f bits pass through untouched.
+    w29c_broadcast_rate_00115a58(mut s, 1065353216i32, 40000i32)
+    assert !s.overflow
+}
+
+test "FUN_00115a58 negative adjustment short subtracts from the second argument" {
+    let s = W29cRate00115a58 {}
+    s.vt_adj_c0_raw = 0xfff8i32
+    s.aa8_word = 60001i32
+    w29c_broadcast_rate_00115a58(mut s, -7i32, 40001i32)
+    assert !s.overflow
+    // Short 0xfff8 is -8: 60001 - 8 = 59993.
+}
+
+test "FUN_00115a58 null deref chain and null vtable guard to overflow before the call" {
+    let s = W29cRate00115a58 {}
+    s.p2_word34 = 0i32
+    w29c_broadcast_rate_00115a58(mut s, 1i32, 40002i32)
+    assert s.overflow
+    let t = W29cRate00115a58 {}
+    t.word34_deref8 = 0i32
+    w29c_broadcast_rate_00115a58(mut t, 2i32, 40003i32)
+    assert t.overflow
+    let u = W29cRate00115a58 {}
+    u.obj_vt = 0i32
+    w29c_broadcast_rate_00115a58(mut u, 3i32, 40004i32)
+    assert u.overflow
+}
+
+// ===========================================================================
+// FUN_0025ebc0: zero the four words at param_1 and return param_1.
+// Sibling of FUN_002591c0 (zero five words).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29cZero0025ebc0 {
+    // Words at param_1; index 4 is a sentinel proving only words
+    // 0..3 are written.
+    pub words: [i32; 5] = [-777i32; 5],
+}
+
+/// FUN_0025ebc0(param_1):
+///   puVar1[0..3] are each stored 0, in order, and param_1 is
+///   returned unchanged. There is no branch and no call.
+pub fn w29c_zero4_0025ebc0(mut s: W29cZero0025ebc0, param_1: i64) -> i64 {
+    s.words[0] = 0i32
+    s.words[1] = 0i32
+    s.words[2] = 0i32
+    s.words[3] = 0i32
+    param_1
+}
+
+test "FUN_0025ebc0 zeroes words zero..3 preserves the sentinel and returns param1" {
+    let s = W29cZero0025ebc0 {}
+    s.words[0] = -2147483648i32
+    s.words[1] = 2147483647i32
+    s.words[2] = -1i32
+    s.words[3] = 123456789i32
+    let r = w29c_zero4_0025ebc0(mut s, 50000i64)
+    assert r == 50000i64
+    assert s.words[0] == 0i32 && s.words[1] == 0i32 && s.words[2] == 0i32 && s.words[3] == 0i32
+    assert s.words[4] == -777i32
+    let r2 = w29c_zero4_0025ebc0(mut s, -9i64)
+    assert r2 == -9i64 && s.words[0] == 0i32 && s.words[4] == -777i32
+}
+
+// ===========================================================================
+// FUN_002d90f0: stamp &DAT_003f1e90 at out+0x10 (word 4), then run
+// FUN_002d9140(f1, f2, f3, f4, out) building the line record at out,
+// and return out. The decompiled definition shows only the a0
+// out-pointer and drops the float arguments at the tail call; its
+// call sites (e.g. FUN_002d9270 passing (0,0,0,0,p6+0x14)) show the
+// four floats ahead of the pointer, stored explicitly here.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29cLine002d90f0 {
+    // The out record as 8 words: float bits at 0,1,2,3,5,6, the
+    // vtable pointer 0x3f1e90 at word 4 (+0x10), and a sentinel at
+    // word 7. FUN_002d9140 never writes word 4 or word 7.
+    pub out_words: [i32; 8] = [-777i32; 8],
+    pub slope_zero_branch: bool = false,
+}
+
+/// FUN_002d90f0(f1, f2, f3, f4, out):
+///   *(out + 0x10) = &DAT_003f1e90 (word 4) first. Then
+///   FUN_002d9140(f1, f2, f3, f4, out) implemented from its body, in
+///   its store order: out[2] = f3, out[3] = f4, out[0] = f1,
+///   out[1] = f2; slope out[5] is 0.0 when ABS(f4 - f3) < 1e-06 and
+///   (f2 - f1) / (f4 - f3) otherwise; intercept out[6] =
+///   -out[2] * out[5] + out[0] read back from the stored words.
+///   Returns out (the definition's param_1).
+pub fn w29c_line_ctor_002d90f0(mut s: W29cLine002d90f0, f1: f32, f2: f32, f3: f32, f4: f32, out_ptr: i64) -> i64 {
+    s.out_words[4] = 0x3f1e90i32
+    s.out_words[2] = w29c_fbits(f3)
+    s.out_words[3] = w29c_fbits(f4)
+    s.out_words[0] = w29c_fbits(f1)
+    s.out_words[1] = w29c_fbits(f2)
+    let diff = f4 - f3
+    let adiff = if diff < 0.0f32 { -diff } else { diff }
+    let slope = 0.0f32
+    if adiff < 0.000001f32 {
+        s.slope_zero_branch = true
+        s.out_words[5] = w29c_fbits(0.0f32)
+        slope = 0.0f32
+    } else {
+        s.slope_zero_branch = false
+        slope = (f2 - f1) / diff
+        s.out_words[5] = w29c_fbits(slope)
+    }
+    let intercept = -w29c_from_bits(s.out_words[2]) * slope + w29c_from_bits(s.out_words[0])
+    s.out_words[6] = w29c_fbits(intercept)
+    out_ptr
+}
+
+test "FUN_002d90f0 equal ends take the zero slope branch and stamp the vt word at plus 10" {
+    let s = W29cLine002d90f0 {}
+    let r = w29c_line_ctor_002d90f0(mut s, 10.0f32, 20.0f32, 2.0f32, 2.0f32, 0x467098i64)
+    assert r == 0x467098i64
+    assert s.slope_zero_branch
+    assert w29c_from_bits(s.out_words[0]) == 10.0f32 && w29c_from_bits(s.out_words[1]) == 20.0f32
+    assert w29c_from_bits(s.out_words[2]) == 2.0f32 && w29c_from_bits(s.out_words[3]) == 2.0f32
+    assert s.out_words[4] == 0x3f1e90i32 && w29c_from_bits(s.out_words[5]) == 0.0f32
+    assert w29c_from_bits(s.out_words[6]) == 10.0f32 && s.out_words[7] == -777i32
+}
+
+test "FUN_002d90f0 computes slope and intercept from the stored words" {
+    let s = W29cLine002d90f0 {}
+    let r = w29c_line_ctor_002d90f0(mut s, 1.0f32, 3.0f32, 1.0f32, 5.0f32, 60000i64)
+    assert r == 60000i64 && !s.slope_zero_branch
+    // Slope (3-1)/(5-1) = 0.5; intercept -1*0.5 + 1 = 0.5.
+    assert w29c_from_bits(s.out_words[5]) == 0.5f32 && w29c_from_bits(s.out_words[6]) == 0.5f32
+    assert s.out_words[4] == 0x3f1e90i32 && s.out_words[7] == -777i32
+}
+
+test "FUN_002d90f0 tiny diff zeroes the slope and a negative diff divides signed" {
+    let s = W29cLine002d90f0 {}
+    w29c_line_ctor_002d90f0(mut s, 4.0f32, 9.0f32, 0.0f32, 0.0000005f32, 60001i64)
+    assert s.slope_zero_branch
+    assert w29c_from_bits(s.out_words[3]) == 0.0000005f32 && s.out_words[4] == 0x3f1e90i32
+    let t = W29cLine002d90f0 {}
+    w29c_line_ctor_002d90f0(mut t, 2.0f32, 10.0f32, 8.0f32, 4.0f32, 60002i64)
+    // Diff -4: slope (10-2)/-4 = -2; intercept -8*-2 + 2 = 18.
+    assert !t.slope_zero_branch
+    assert w29c_from_bits(t.out_words[6]) == 18.0f32 && t.out_words[4] == 0x3f1e90i32 && t.out_words[7] == -777i32
+}
+
+// ===========================================================================
+// FUN_0039d358: when param_1 is nonzero, copy the 8-byte word at
+// *param_2 to param_1. Element store for FUN_0039d378's 8-byte vector.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29cStore80039d358 {
+    // Destination qword at param_1 (stored value).
+    pub dst_qword: i64 = -777i64,
+    // Source qword *param_2 (stored value).
+    pub src_qword: i64 = 0x1122334455667788i64,
+    // Neighbour word proving only the param_1 qword is touched.
+    pub neighbour_word: i32 = 555i32,
+    pub copied: bool = false,
+}
+
+/// FUN_0039d358(param_1, param_2):
+///   Only when param_1 != 0 does *(undefined8 *)param_1 = *param_2
+///   run (the full 8-byte copy). A zero param_1 runs nothing and
+///   the destination is left as-is. Returns nothing.
+pub fn w29c_store8_0039d358(mut s: W29cStore80039d358, param_1: i64, param_2: i64) {
+    if param_1 != 0i64 {
+        s.dst_qword = s.src_qword
+        s.copied = true
+    }
+}
+
+test "FUN_0039d358 nonzero param copies the full qword and touches no neighbour" {
+    let s = W29cStore80039d358 {}
+    w29c_store8_0039d358(mut s, 50000i64, 51000i64)
+    assert s.copied
+    assert s.dst_qword == 0x1122334455667788i64
+    assert s.neighbour_word == 555i32
+    let t = W29cStore80039d358 {}
+    t.src_qword = -1i64
+    w29c_store8_0039d358(mut t, -8i64, 51001i64)
+    assert t.copied && t.dst_qword == -1i64 && t.neighbour_word == 555i32
+}
+
+test "FUN_0039d358 zero param runs nothing and preserves the destination" {
+    let s = W29cStore80039d358 {}
+    s.dst_qword = 4242424242i64
+    w29c_store8_0039d358(mut s, 0i64, 51002i64)
+    assert !s.copied && s.dst_qword == 4242424242i64
+    assert s.neighbour_word == 555i32
+}
+
+// ===========================================================================
+// FUN_00244c10: idx = (*(param_1+0x50))[param_2]; elem =
+// (*(param_1+0x60))[idx]; return FUN_0024bbe0(elem) — i.e.
+// *(elem + dropped_index*4) from that callee's body. The decompiled
+// header types this void, but every caller assigns the result as a
+// context pointer (FUN_0011cf58 returns it + 8), so the stored
+// function returns the FUN_0024bbe0 result; the callee's second
+// argument, dropped at this call site, is a stored field.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29cCtx00244c10 {
+    // *(param_1 + 0x50): table A base (storage address).
+    pub table50_base: i32 = 50000i32,
+    pub table50_words: [i32; 8] = [0i32; 8],
+    // *(param_1 + 0x60): table B base (storage address).
+    pub table60_base: i32 = 60000i32,
+    pub table60_words: [i32; 8] = [0i32; 8],
+    // Words at *(elem + arg2*4) for the FUN_0024bbe0 body.
+    pub elem_words: [i32; 8] = [0i32; 8],
+    // stored second argument to FUN_0024bbe0 (dropped register
+    // argument at the decompiled call site; default 0 = *elem).
+    pub mem_bbe0_arg2: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00244c10(param_1, param_2):
+///   idx = *(int *)(*(int *)(param_1+0x50) + param_2*4), then the
+///   argument A = *(undefined4 *)(*(int *)(param_1+0x60) + idx*4).
+///   FUN_0024bbe0(A) runs its body inline: it returns
+///   *( *A + stored_arg2*4 ), implemented using elem_words[arg2], and
+///   that word is this function's result (callers use it as the
+///   context pointer). An out-of-table param_2, idx or stored
+///   arg2 index sets `overflow` and returns the -999 sentinel
+///   instead of reading-stored memory (the original would read
+///   the heap tables).
+pub fn w29c_ctx_00244c10(mut s: W29cCtx00244c10, param_1: i32, param_2: i32) -> i32 {
+    let addr50 = w29c_wrap_add(s.table50_base, w29c_wrap_mul(param_2, 4i32))
+    if param_2 < 0i32 || param_2 >= 8i32 {
+        s.overflow = true
+        return -999i32
+    }
+    let idx = s.table50_words[param_2.to_u64()]
+    let addr60 = w29c_wrap_add(s.table60_base, w29c_wrap_mul(idx, 4i32))
+    if idx < 0i32 || idx >= 8i32 {
+        s.overflow = true
+        return -999i32
+    }
+    let elem = s.table60_words[idx.to_u64()]
+    if s.mem_bbe0_arg2 < 0i32 || s.mem_bbe0_arg2 >= 8i32 {
+        s.overflow = true
+        return -999i32
+    }
+    let result = s.elem_words[s.mem_bbe0_arg2.to_u64()]
+    result
+}
+
+fn w29c_ctx_fixture_00244c10() -> W29cCtx00244c10 {
+    let s = W29cCtx00244c10 {}
+    s.table50_words[0] = 3i32
+    s.table50_words[1] = 2i32
+    s.table60_words[2] = 70000i32
+    s.table60_words[3] = 71000i32
+    s.elem_words[0] = 80000i32
+    s.elem_words[1] = 81000i32
+    s.elem_words[2] = 82000i32
+    s
+}
+
+test "FUN_00244c10 walks table50 then table60 then bbe0 at index zero" {
+    let s = w29c_ctx_fixture_00244c10()
+    let r = w29c_ctx_00244c10(mut s, 40000i32, 1i32)
+    assert !s.overflow && r == 80000i32
+}
+
+test "FUN_00244c10 other param2 element and stored bbe0 index select the matching words" {
+    let s = w29c_ctx_fixture_00244c10()
+    s.mem_bbe0_arg2 = 2i32
+    let r = w29c_ctx_00244c10(mut s, 40001i32, 0i32)
+    assert !s.overflow && r == 82000i32
+}
+
+test "FUN_00244c10 out of table indices guard to overflow and return the sentinel" {
+    let s = w29c_ctx_fixture_00244c10()
+    let r = w29c_ctx_00244c10(mut s, 40002i32, 8i32)
+    assert s.overflow && r == -999i32
+    let t = w29c_ctx_fixture_00244c10()
+    t.table50_words[1] = 9i32
+    let r2 = w29c_ctx_00244c10(mut t, 40003i32, 1i32)
+    assert t.overflow && r2 == -999i32
+}

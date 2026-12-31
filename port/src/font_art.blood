@@ -1,0 +1,987 @@
+namespace gh.font_art
+
+// Original GH2 font rendering (tools/build_font_art.py; layout and
+// metric conventions in font_art_meta.blood, decoded from the RndFont
+// rev-15 segments per docs/milo_font_format.md).
+//
+// `g.font_art` holds one tightly packed glyph atlas per face (ink crops
+// shelf-packed into 512-wide atlases; alpha-only bytes for the white
+// mask faces, RGBA for helveticablackcondensed/blockletters_fill whose
+// atlases carry baked halo/outline art). Glyph placement/advance/
+// kerning come from the font_art_meta tables in milli font units
+// (1 unit = 1 native effective cell width):
+//   pen += (kern(prev,cur) + base_kern [+ glyph advance]) * S / 1000
+//   ink x = pen + dx * S / 1000,  ink bottom = baseline - up * S / 1000
+//   ink w/h = native px * S / cell_w
+// where S is the engine text size in px (see the `*_px` API). Fixed-
+// width faces (receipt) skip kerning and use advance 1.0, as in the
+// engine. Glyphs are sampled bilinearly (the PS2 filtered its font
+// textures); at 1:1 the sample lands exactly on the texel.
+//
+// Sizes/scales: the `size_idx` API mirrors gh.draw's six proxy sizes
+// (font_meta.SIZES/ASCENT) so existing call sites can switch face with
+// no layout changes: nominal text size S = SIZES[size_idx] (scale 1000)
+// and the baseline sits at y + ASCENT[size_idx], exactly where the
+// proxy atlas put it. `*_scaled` variants multiply S by scale_milli;
+// gh.draw's compatibility layer uses helveticablack at scale 850 (see
+// draw.blood: the original black face is ~25% wider than the narrow
+// proxy it replaced, so 850 keeps the tuned layouts fitting while the
+// cap height stays close). The `*_px` API takes an explicit text size
+// and baseline for free-form sizing.
+//
+// Character handling: strings are decoded as UTF-8; codepoints <= 255
+// address glyphs by their latin-1 byte value (so (c)/(r) style glyphs
+// and accented letters render where the charset has them), a few
+// common punctuation codepoints fold to ASCII, missing lowercase falls
+// back to uppercase (the caps-only display faces relied on label
+// all-caps in the original), and anything else falls back to the
+// space advance. Tab is advance-only whitespace.
+//
+// Load fallback: when `g.font_art_loaded == 0` (old ui.bin without the
+// font_art section) every Game-level entry point delegates to the
+// gh.draw proxy text path, so old assets keep working. The pure width
+// functions need no art bytes and always report original metrics.
+// Slice-based `*_in` cores (like gh.miloart) let tests exercise the
+// exact draw code with synthetic art/framebuffers.
+//
+// Face roles (docs/ui_visual_parity_plan.md §3): impactor/blockletters
+// for splash/title blocks, helveticablackcondensed for headers/buttons,
+// helveticablack/helveticathin for body, receipt for stats numbers,
+// rokk/gunsho for flavour caps. Note rokk's charset is only capitals
+// plus digits 0-2, so it cannot set HUD scores (the original used
+// hud_score_* digit textures there); receipt is the stats face.
+
+pub const FACE_HELVETICA_BLACK: u32 = 0u32
+pub const FACE_HELVETICA_BLACK_CONDENSED: u32 = 1u32
+pub const FACE_HELVETICA_THIN: u32 = 2u32
+pub const FACE_IMPACTOR: u32 = 3u32
+pub const FACE_IMPACTOR2: u32 = 4u32
+pub const FACE_BLOCKLETTERS: u32 = 5u32
+pub const FACE_BLOCKLETTERS_FILL: u32 = 6u32
+pub const FACE_RECEIPT: u32 = 7u32
+pub const FACE_ROKK: u32 = 8u32
+pub const FACE_GUNSHO: u32 = 9u32
+pub const FACE_CLARENDON: u32 = 10u32
+pub const FACE_SERIF: u32 = 11u32
+pub const FACE_ROCKLETTERS: u32 = 12u32
+// Faces appended after the original 13 (indices stable): the faces
+// the original UI scenes' Text/BandLabel/BandButton records use.
+pub const FACE_CUTOUT: u32 = 13u32
+pub const FACE_TAPEWORM: u32 = 14u32
+pub const FACE_DYINGMARKER: u32 = 15u32
+pub const FACE_IMPACT: u32 = 16u32
+pub const FACE_HAND: u32 = 17u32
+pub const FACE_STARS: u32 = 18u32
+
+/// Scale (milli) gh.draw's compatibility layer applies to
+/// helveticablack so its widths track the old narrow proxy atlas.
+pub const DEFAULT_SCALE_MILLI: i32 = 850
+pub const NOMINAL_SCALE_MILLI: i32 = 1000
+
+pub fn face_count() -> u64 {
+    font_art_meta.FACE_COUNT
+}
+
+/// Index of face `id` ("helveticablack", also accepts the ".font"
+/// object-name form), or -1 when unknown.
+pub fn face_index(id: str) -> i32 {
+    for i in 0..font_art_meta.FACE_COUNT {
+        if font_art_meta.FACE_IDS[i] == id { return i.to_i32() }
+    }
+    for i in 0..font_art_meta.FACE_COUNT {
+        if "${font_art_meta.FACE_IDS[i]}.font" == id { return i.to_i32() }
+    }
+    -1i32
+}
+
+/// Canonical face ID for index `face`, or "" when out of range.
+pub fn face_id(face: u32) -> str {
+    if face.to_u64() >= font_art_meta.FACE_COUNT { return "" }
+    font_art_meta.FACE_IDS[face.to_u64()]
+}
+
+fn face_valid(face: u32) -> bool {
+    face.to_u64() < font_art_meta.FACE_COUNT
+}
+
+/// Nominal text size in milli-px for a gh.draw size index at
+/// `scale_milli` (0 when the size index or scale is invalid).
+fn nominal_milli(size_idx: u32, scale_milli: i32) -> i32 {
+    if size_idx.to_u64() >= font_meta.FONT_COUNT || scale_milli <= 0 { return 0 }
+    font_meta.SIZES[size_idx.to_u64()].to_i32() * scale_milli
+}
+
+fn glyph_find(face: u32, code: i32) -> i32 {
+    let lo = font_art_meta.FACE_GLYPH_START[face.to_u64()].to_u64()
+    let hi = lo + font_art_meta.FACE_GLYPH_COUNT[face.to_u64()].to_u64()
+    let a = lo
+    let b = hi
+    while a < b {
+        let mid = (a + b) / 2u64
+        let c = font_art_meta.GLYPH_CODE[mid].to_i32()
+        if c < code {
+            a = mid + 1u64
+        } else if c > code {
+            b = mid
+        } else {
+            return mid.to_i32()
+        }
+    }
+    -1i32
+}
+
+/// Glyph index + resolved code for `code` in `face`: exact match, then
+/// uppercase for lowercase (caps-only faces), then the space glyph
+/// (advance-only fallback). Returns (-1, code) only if the face has
+/// no space glyph either.
+fn resolve_glyph(face: u32, code: i32) -> (i32, i32) {
+    let idx = glyph_find(face, code)
+    if idx >= 0i32 { return (idx, code) }
+    if code >= 97i32 && code <= 122i32 {
+        let up_idx = glyph_find(face, code - 32i32)
+        if up_idx >= 0i32 { return (up_idx, code - 32i32) }
+    }
+    let sp = glyph_find(face, 32i32)
+    if sp >= 0i32 { return (sp, 32i32) }
+    (-1i32, code)
+}
+
+fn kern_milli(face: u32, prev: i32, cur: i32) -> i32 {
+    if prev < 0i32 || cur < 0i32 { return 0 }
+    if font_art_meta.FACE_FIXED[face.to_u64()] != 0u32 { return 0 }
+    let base = font_art_meta.FACE_BASE_KERN_MILLI[face.to_u64()]
+    let pair = (prev * 256i32 + cur).to_u32()
+    let lo = font_art_meta.FACE_KERN_START[face.to_u64()].to_u64()
+    let hi = lo + font_art_meta.FACE_KERN_COUNT[face.to_u64()].to_u64()
+    let a = lo
+    let b = hi
+    while a < b {
+        let mid = (a + b) / 2u64
+        let p = font_art_meta.KERN_PAIR[mid]
+        if p < pair {
+            a = mid + 1u64
+        } else if p > pair {
+            b = mid
+        } else {
+            return font_art_meta.KERN_MILLI[mid] + base
+        }
+    }
+    base
+}
+
+/// (advance + kern) milli and resolved glyph for one character code.
+fn char_step(face: u32, prev: i32, code: i32) -> (i32, i32, i32) {
+    let (idx, used) = resolve_glyph(face, code)
+    let k = kern_milli(face, prev, used)
+    let adv = if font_art_meta.FACE_FIXED[face.to_u64()] != 0u32 {
+        1000i32
+    } else if idx >= 0i32 {
+        font_art_meta.GLYPH_ADV_MILLI[idx.to_u64()]
+    } else {
+        250i32
+    }
+    (adv + k, used, idx)
+}
+
+/// Decode one UTF-8 codepoint at byte offset `i`: (codepoint, next).
+fn decode_at(s: str, i: u64) -> (u32, u64) {
+    let b0 = s.byte(i).to_u32()
+    if b0 < 128u32 { return (b0, i + 1u64) }
+    let len = s.len()
+    if b0 >= 194u32 && b0 < 224u32 && i + 1u64 < len {
+        let b1 = s.byte(i + 1u64).to_u32()
+        if b1 & 192u32 == 128u32 {
+            return (((b0 & 31u32) << 6u32) | (b1 & 63u32), i + 2u64)
+        }
+    }
+    if b0 >= 224u32 && b0 < 240u32 && i + 2u64 < len {
+        let b1 = s.byte(i + 1u64).to_u32()
+        let b2 = s.byte(i + 2u64).to_u32()
+        if b1 & 192u32 == 128u32 && b2 & 192u32 == 128u32 {
+            return (((b0 & 15u32) << 12u32) | ((b1 & 63u32) << 6u32) | (b2 & 63u32), i + 3u64)
+        }
+    }
+    if b0 >= 240u32 && b0 < 248u32 && i + 3u64 < len {
+        let b1 = s.byte(i + 1u64).to_u32()
+        let b2 = s.byte(i + 2u64).to_u32()
+        let b3 = s.byte(i + 3u64).to_u32()
+        if b1 & 192u32 == 128u32 && b2 & 192u32 == 128u32 && b3 & 192u32 == 128u32 {
+            return (((b0 & 7u32) << 18u32) | ((b1 & 63u32) << 12u32) | ((b2 & 63u32) << 6u32) | (b3 & 63u32), i + 4u64)
+        }
+    }
+    // Stray continuation byte / raw latin-1 byte: address it directly.
+    (b0, i + 1u64)
+}
+
+/// Map a codepoint to a glyph code (latin-1 byte value) or -1.
+fn map_codepoint(cp: u32) -> i32 {
+    if cp < 128u32 { return cp.to_i32() }
+    if cp <= 255u32 { return cp.to_i32() }
+    if cp == 0x2013u32 || cp == 0x2014u32 || cp == 0x2010u32 || cp == 0x2011u32 { return 45 }
+    if cp == 0x2018u32 || cp == 0x2019u32 || cp == 0x02bcu32 { return 39 }
+    if cp == 0x201cu32 || cp == 0x201du32 { return 34 }
+    if cp == 0x2026u32 { return 46 }
+    if cp == 0x2022u32 { return 42 }
+    if cp == 0x20acu32 { return 69 }
+    if cp == 0x2122u32 { return 84 }
+    -1i32
+}
+
+fn width_milli(face: u32, s: str) -> i32 {
+    let pen = 0i32
+    let prev = -1i32
+    let i = 0u64
+    while i < s.len() {
+        let (cp, next) = decode_at(s, i)
+        let code = map_codepoint(cp)
+        let (step, used, _idx) = char_step(face, prev, code)
+        pen += step
+        prev = used
+        i = next
+    }
+    pen
+}
+
+fn milli_to_px(milli: i32, text_size_milli: i32) -> i32 {
+    ((milli.to_i64() * text_size_milli.to_i64()) / 1000000i64).to_i32()
+}
+
+/// Advance width of `s` in `face` at engine text size `text_size_px`.
+pub fn text_width_px(face: u32, s: str, text_size_px: i32) -> i32 {
+    if !face_valid(face) || text_size_px <= 0 { return 0 }
+    milli_to_px(width_milli(face, s), text_size_px * 1000)
+}
+
+/// Advance width of `s` in `face` at gh.draw `size_idx` scaled by
+/// `scale_milli` (1000 = nominal SIZES[size_idx]).
+pub fn text_width_scaled(face: u32, s: str, size_idx: u32, scale_milli: i32) -> i32 {
+    let ts = nominal_milli(size_idx, scale_milli)
+    if !face_valid(face) || ts <= 0 { return 0 }
+    milli_to_px(width_milli(face, s), ts)
+}
+
+/// Advance width of `s` in `face` at gh.draw `size_idx` (nominal scale).
+pub fn text_width_face(face: u32, s: str, size_idx: u32) -> i32 {
+    text_width_scaled(face, s, size_idx, NOMINAL_SCALE_MILLI)
+}
+
+fn texel_at(art: [u8], base: u64, bpp: u64, x: i32, y: i32) -> (i32, i32, i32, i32) {
+    let p = base + (y.to_u64() * font_art_meta.ATLAS_W + x.to_u64()) * bpp
+    if bpp == 1u64 {
+        (255, 255, 255, art[p].to_i32())
+    } else {
+        (art[p].to_i32(), art[p + 1u64].to_i32(), art[p + 2u64].to_i32(), art[p + 3u64].to_i32())
+    }
+}
+
+fn bilinear4(a: i32, b: i32, c: i32, d: i32, fx: i32, fy: i32) -> i32 {
+    let top = a * (256 - fx) + b * fx
+    let bot = c * (256 - fx) + d * fx
+    (top * (256 - fy) + bot * fy) / 65536
+}
+
+/// Bilinear sample of glyph crop (ax,ay,gw,gh) at dest pixel (dx,dy)
+/// of a dw×dh destination rect. Returns (r,g,b,a) channels 0..255;
+/// alpha-only faces report white RGB.
+fn sample_glyph(art: [u8], base: u64, bpp: u64, ax: i32, ay: i32, gw: i32, gh: i32, dx: i32, dy: i32, dw: i32, dh: i32) -> (i32, i32, i32, i32) {
+    let px = ((2 * dx + 1) * gw * 128) / dw - 128
+    let py = ((2 * dy + 1) * gh * 128) / dh - 128
+    let max_x = (gw - 1) * 256
+    let max_y = (gh - 1) * 256
+    if px < 0 { px = 0 }
+    if px > max_x { px = max_x }
+    if py < 0 { py = 0 }
+    if py > max_y { py = max_y }
+    let x0 = px / 256
+    let y0 = py / 256
+    let fx = px - x0 * 256
+    let fy = py - y0 * 256
+    let x1 = if x0 + 1 > gw - 1 { gw - 1 } else { x0 + 1 }
+    let y1 = if y0 + 1 > gh - 1 { gh - 1 } else { y0 + 1 }
+    let (r00, g00, b00, a00) = texel_at(art, base, bpp, ax + x0, ay + y0)
+    let (r10, g10, b10, a10) = texel_at(art, base, bpp, ax + x1, ay + y0)
+    let (r01, g01, b01, a01) = texel_at(art, base, bpp, ax + x0, ay + y1)
+    let (r11, g11, b11, a11) = texel_at(art, base, bpp, ax + x1, ay + y1)
+    (bilinear4(r00, r10, r01, r11, fx, fy), bilinear4(g00, g10, g01, g11, fx, fy), bilinear4(b00, b10, b01, b11, fx, fy), bilinear4(a00, a10, a01, a11, fx, fy))
+}
+
+/// Cell height in px at text size `size_y_px`: the engine quad
+/// height `S * cell_h / cell_w` (see draw_face_ts_xy_in).
+pub fn cell_height_px(face: u32, size_y_px: i32) -> i32 {
+    if !face_valid(face) || size_y_px <= 0 { return 0 }
+    ((font_art_meta.FACE_CELL_H[face.to_u64()].to_i64() * size_y_px.to_i64())
+        / font_art_meta.FACE_CELL_W[face.to_u64()].to_i64()).to_i32()
+}
+
+/// Non-uniform + optional rotated slice core: advances/ink widths use
+/// `size_x_milli`, ink heights/`up` offsets use `size_y_milli` (the
+/// port's 960x540 frame stretches the 640x480 UI space 1.5x in X and
+/// 1.125x in Y, so original glyph quads are non-uniformly scaled).
+/// When (cos_r, sin_r) != (1, 0) every plotted pixel is rotated
+/// about (ox, oy) — the original labels/buttons sit at small angles
+/// (difficulty buttons +5..8deg, endgame labels -2deg, ...).
+fn draw_face_ts_xy_in(art: [u8], mut fb: [u32], face: u32, s: str, x: i32, baseline_y: i32, size_x_milli: i32, size_y_milli: i32, c: u32, cos_r: f32, sin_r: f32, ox: i32, oy: i32) {
+    if !face_valid(face) || size_x_milli <= 0 || size_y_milli <= 0 { return }
+    if fb.len() < 518400u64 { return }
+    let fi = face.to_u64()
+    let has_rgb = font_art_meta.FACE_HAS_RGB[fi] != 0u32
+    let bpp = if has_rgb { 4u64 } else { 1u64 }
+    let base = font_art_meta.FACE_ATLAS_OFFSET[fi]
+    let atlas_bytes = font_art_meta.FACE_ATLAS_W[fi].to_u64()
+        * font_art_meta.FACE_ATLAS_H[fi].to_u64() * bpp
+    if base + atlas_bytes > art.len() { return }
+    let cell_w = font_art_meta.FACE_CELL_W[fi]
+    let tint_r = (c & 255u32).to_i32()
+    let tint_g = ((c >> 8u32) & 255u32).to_i32()
+    let tint_b = ((c >> 16u32) & 255u32).to_i32()
+    let pen = 0i32
+    let prev = -1i32
+    let i = 0u64
+    while i < s.len() {
+        let (cp, next) = decode_at(s, i)
+        let code = map_codepoint(cp)
+        let (step, used, idx) = char_step(face, prev, code)
+        let kern = kern_milli(face, prev, used)
+        if idx >= 0i32 {
+            let gi = idx.to_u64()
+            let gw = font_art_meta.GLYPH_W[gi].to_i32()
+            let gh_ = font_art_meta.GLYPH_H[gi].to_i32()
+            if gw > 0 && gh_ > 0 {
+                let dw = ((gw.to_i64() * size_x_milli.to_i64())
+                    / (cell_w.to_i64() * 1000i64)).to_i32()
+                let dh = ((gh_.to_i64() * size_y_milli.to_i64())
+                    / (cell_w.to_i64() * 1000i64)).to_i32()
+                let dw = if dw < 1 { 1 } else { dw }
+                let dh = if dh < 1 { 1 } else { dh }
+                let dx0 = x + milli_to_px(pen + kern + font_art_meta.GLYPH_DX_MILLI[gi], size_x_milli)
+                let dy0 = baseline_y - milli_to_px(font_art_meta.GLYPH_UP_MILLI[gi], size_y_milli) - dh
+                let ax = font_art_meta.GLYPH_AX[gi].to_i32()
+                let ay = font_art_meta.GLYPH_AY[gi].to_i32()
+                let rotated = !(cos_r == 1.0 && sin_r == 0.0)
+                for dy in 0..dh {
+                    for dx in 0..dw {
+                        let px = dx0 + dx
+                        let py = dy0 + dy
+                        if rotated {
+                            let relx = px.to_f32() - ox.to_f32()
+                            let rely = py.to_f32() - oy.to_f32()
+                            px = (ox.to_f32() + cos_r * relx - sin_r * rely + 0.5).to_i32()
+                            py = (oy.to_f32() + sin_r * relx + cos_r * rely + 0.5).to_i32()
+                        }
+                        if px < 0 || px >= 960 || py < 0 || py >= 540 { continue }
+                        let (r, g, b, a) = sample_glyph(art, base, bpp, ax, ay, gw, gh_, dx, dy, dw, dh)
+                        if a <= 0 { continue }
+                        let src = if has_rgb {
+                            gh.draw.rgb(((r * tint_r) / 255).to_u32(), ((g * tint_g) / 255).to_u32(), ((b * tint_b) / 255).to_u32())
+                        } else {
+                            c
+                        }
+                        let pi = (py * 960 + px).to_u64()
+                        fb[pi] = gh.draw.blend_px(fb[pi], src, a.to_u32())
+                    }
+                }
+            }
+        }
+        pen += step
+        prev = used
+        i = next
+    }
+}
+
+/// Uniform-size slice core (the original entry point).
+fn draw_face_ts_in(art: [u8], mut fb: [u32], face: u32, s: str, x: i32, baseline_y: i32, text_size_milli: i32, c: u32) {
+    draw_face_ts_xy_in(art, mut fb, face, s, x, baseline_y, text_size_milli, text_size_milli, c, 1.0, 0.0, 0, 0)
+}
+
+/// Slice-core draw at explicit text size (px) and baseline into a raw
+/// font_art buffer + framebuffer (see draw_face_ts_in).
+pub fn draw_face_px_in(art: [u8], mut fb: [u32], face: u32, s: str, x: i32, baseline_y: i32, text_size_px: i32, c: u32) {
+    if text_size_px <= 0 { return }
+    draw_face_ts_in(art, mut fb, face, s, x, baseline_y, text_size_px * 1000, c)
+}
+
+/// Slice-core non-uniform draw: `size_x_px` drives advances/widths,
+/// `size_y_px` drives glyph heights (see draw_face_ts_xy_in).
+pub fn draw_face_px_xy_in(art: [u8], mut fb: [u32], face: u32, s: str, x: i32, baseline_y: i32, size_x_px: i32, size_y_px: i32, c: u32) {
+    if size_x_px <= 0 || size_y_px <= 0 { return }
+    draw_face_ts_xy_in(art, mut fb, face, s, x, baseline_y, size_x_px * 1000, size_y_px * 1000, c, 1.0, 0.0, 0, 0)
+}
+
+/// Slice-core rotated draw: glyphs at non-uniform sizes rotated by
+/// `rot_deg` (screen degrees, clockwise positive in y-down space)
+/// about anchor (ox, oy).
+pub fn draw_face_px_rot_in(art: [u8], mut fb: [u32], face: u32, s: str, x: i32, baseline_y: i32, size_x_px: i32, size_y_px: i32, rot_deg: f32, ox: i32, oy: i32, c: u32) {
+    if size_x_px <= 0 || size_y_px <= 0 { return }
+    let rad = rot_deg * 0.01745329252
+    draw_face_ts_xy_in(art, mut fb, face, s, x, baseline_y, size_x_px * 1000, size_y_px * 1000, c, std.f32.cos(rad), std.f32.sin(rad), ox, oy)
+}
+
+fn baseline_for(size_idx: u32, y: i32) -> i32 {
+    y + font_meta.ASCENT[size_idx.to_u64()]
+}
+
+fn nearest_size_idx(text_size_px: i32) -> u32 {
+    let best = 0u32
+    let best_diff = 0i32
+    for i in 0..font_meta.FONT_COUNT {
+        let d = font_meta.SIZES[i].to_i32() - text_size_px
+        let ad = if d < 0 { -d } else { d }
+        if i == 0u64 || ad < best_diff {
+            best = i.to_u32()
+            best_diff = ad
+        }
+    }
+    best
+}
+
+/// Draw `s` in `face` at explicit text size/baseline into `g.fb`.
+/// Falls back to the gh.draw proxy atlas when font_art is not loaded.
+pub fn draw_face_px(mut g: gh.Game, face: u32, s: str, x: i32, baseline_y: i32, text_size_px: i32, c: u32) {
+    if !face_valid(face) || text_size_px <= 0 { return }
+    if g.font_art_loaded == 1u8 {
+        draw_face_ts_in(g.font_art, mut g.fb, face, s, x, baseline_y, text_size_px * 1000, c)
+        return
+    }
+    let idx = nearest_size_idx(text_size_px)
+    gh.draw.draw_text(mut g, s, x, baseline_y - font_meta.ASCENT[idx.to_u64()], idx, c)
+}
+
+/// Non-uniform draw at explicit X/Y text sizes and baseline into
+/// `g.fb` (the original UI label geometry: 1.5x X / 1.125x Y stretch).
+/// Falls back to the proxy atlas (uniform, by `size_y_px`) when
+/// font_art is not loaded.
+pub fn draw_face_px_xy(mut g: gh.Game, face: u32, s: str, x: i32, baseline_y: i32, size_x_px: i32, size_y_px: i32, c: u32) {
+    if !face_valid(face) || size_x_px <= 0 || size_y_px <= 0 { return }
+    if g.font_art_loaded == 1u8 {
+        draw_face_ts_xy_in(g.font_art, mut g.fb, face, s, x, baseline_y, size_x_px * 1000, size_y_px * 1000, c, 1.0, 0.0, 0, 0)
+        return
+    }
+    let idx = nearest_size_idx(size_y_px)
+    gh.draw.draw_text(mut g, s, x, baseline_y - font_meta.ASCENT[idx.to_u64()], idx, c)
+}
+
+/// Rotated non-uniform draw about anchor (ox, oy) (screen degrees,
+/// clockwise positive in y-down space — the sign of the original
+/// labels' X-axis screen angle). Falls back to the axis-aligned
+/// proxy path when font_art is not loaded.
+pub fn draw_face_px_rot(mut g: gh.Game, face: u32, s: str, x: i32, baseline_y: i32, size_x_px: i32, size_y_px: i32, rot_deg: f32, ox: i32, oy: i32, c: u32) {
+    if !face_valid(face) || size_x_px <= 0 || size_y_px <= 0 { return }
+    if g.font_art_loaded == 1u8 {
+        let rad = rot_deg * 0.01745329252
+        draw_face_ts_xy_in(g.font_art, mut g.fb, face, s, x, baseline_y, size_x_px * 1000, size_y_px * 1000, c, std.f32.cos(rad), std.f32.sin(rad), ox, oy)
+        return
+    }
+    draw_face_px_xy(mut g, face, s, x, baseline_y, size_x_px, size_y_px, c)
+}
+
+/// Draw `s` in `face` at gh.draw `size_idx` scaled by `scale_milli`;
+/// `y` is the line top, exactly as in gh.draw.draw_text. Falls back
+/// to the proxy atlas when font_art is not loaded.
+pub fn draw_face_scaled(mut g: gh.Game, face: u32, s: str, x: i32, y: i32, size_idx: u32, scale_milli: i32, c: u32) {
+    let ts = nominal_milli(size_idx, scale_milli)
+    if !face_valid(face) || ts <= 0 { return }
+    if g.font_art_loaded == 1u8 {
+        draw_face_ts_in(g.font_art, mut g.fb, face, s, x, baseline_for(size_idx, y), ts, c)
+        return
+    }
+    gh.draw.draw_text(mut g, s, x, y, size_idx, c)
+}
+
+/// Draw `s` in `face` at gh.draw `size_idx` (nominal scale, y = line top).
+pub fn draw_face(mut g: gh.Game, face: u32, s: str, x: i32, y: i32, size_idx: u32, c: u32) {
+    draw_face_scaled(mut g, face, s, x, y, size_idx, NOMINAL_SCALE_MILLI, c)
+}
+
+pub fn draw_face_center_scaled(mut g: gh.Game, face: u32, s: str, cx: i32, y: i32, size_idx: u32, scale_milli: i32, c: u32) {
+    if g.font_art_loaded == 0u8 {
+        gh.draw.draw_text_center(mut g, s, cx, y, size_idx, c)
+        return
+    }
+    let w = text_width_scaled(face, s, size_idx, scale_milli)
+    draw_face_scaled(mut g, face, s, cx - w / 2, y, size_idx, scale_milli, c)
+}
+
+pub fn draw_face_center(mut g: gh.Game, face: u32, s: str, cx: i32, y: i32, size_idx: u32, c: u32) {
+    draw_face_center_scaled(mut g, face, s, cx, y, size_idx, NOMINAL_SCALE_MILLI, c)
+}
+
+pub fn draw_face_right_scaled(mut g: gh.Game, face: u32, s: str, rx: i32, y: i32, size_idx: u32, scale_milli: i32, c: u32) {
+    if g.font_art_loaded == 0u8 {
+        gh.draw.draw_text_right(mut g, s, rx, y, size_idx, c)
+        return
+    }
+    let w = text_width_scaled(face, s, size_idx, scale_milli)
+    draw_face_scaled(mut g, face, s, rx - w, y, size_idx, scale_milli, c)
+}
+
+pub fn draw_face_right(mut g: gh.Game, face: u32, s: str, rx: i32, y: i32, size_idx: u32, c: u32) {
+    draw_face_right_scaled(mut g, face, s, rx, y, size_idx, NOMINAL_SCALE_MILLI, c)
+}
+
+pub fn draw_face_shadow_scaled(mut g: gh.Game, face: u32, s: str, x: i32, y: i32, size_idx: u32, scale_milli: i32, c: u32, shadow: u32) {
+    draw_face_scaled(mut g, face, s, x + 2, y + 2, size_idx, scale_milli, shadow)
+    draw_face_scaled(mut g, face, s, x, y, size_idx, scale_milli, c)
+}
+
+pub fn draw_face_shadow(mut g: gh.Game, face: u32, s: str, x: i32, y: i32, size_idx: u32, c: u32, shadow: u32) {
+    draw_face_shadow_scaled(mut g, face, s, x, y, size_idx, NOMINAL_SCALE_MILLI, c, shadow)
+}
+
+pub fn draw_face_center_shadow_scaled(mut g: gh.Game, face: u32, s: str, cx: i32, y: i32, size_idx: u32, scale_milli: i32, c: u32, shadow: u32) {
+    draw_face_center_scaled(mut g, face, s, cx + 3, y + 3, size_idx, scale_milli, shadow)
+    draw_face_center_scaled(mut g, face, s, cx, y, size_idx, scale_milli, c)
+}
+
+pub fn draw_face_center_shadow(mut g: gh.Game, face: u32, s: str, cx: i32, y: i32, size_idx: u32, c: u32, shadow: u32) {
+    draw_face_center_shadow_scaled(mut g, face, s, cx, y, size_idx, NOMINAL_SCALE_MILLI, c, shadow)
+}
+
+/// Draw `s` in `face` truncated to `maxw` px with a ".." ellipsis
+/// (gh.draw.draw_text_max semantics). Returns nothing drawn when the
+/// face/size is invalid; falls back to the proxy path when unloaded.
+pub fn draw_face_max_scaled(mut g: gh.Game, face: u32, s: str, x: i32, y: i32, maxw: i32, size_idx: u32, scale_milli: i32, c: u32) {
+    if g.font_art_loaded == 0u8 {
+        gh.draw.draw_text_max(mut g, s, x, y, maxw, size_idx, c)
+        return
+    }
+    let ts = nominal_milli(size_idx, scale_milli)
+    if !face_valid(face) || ts <= 0 || maxw <= 0 { return }
+    let limit_milli = ((maxw.to_i64() * 1000000i64) / ts.to_i64()).to_i32()
+    let baseline = baseline_for(size_idx, y)
+    let pen = 0i32
+    let prev = -1i32
+    let i = 0u64
+    while i < s.len() {
+        let (cp, next) = decode_at(s, i)
+        let code = map_codepoint(cp)
+        let (step, used, _idx) = char_step(face, prev, code)
+        if pen + step > limit_milli {
+            let dots = width_milli(face, "..")
+            if pen + dots <= limit_milli {
+                draw_face_ts_in(g.font_art, mut g.fb, face, "..", x + milli_to_px(pen, ts), baseline, ts, c)
+            }
+            return
+        }
+        let ch = s[i..next]
+        draw_face_ts_in(g.font_art, mut g.fb, face, ch, x + milli_to_px(pen + kern_milli(face, prev, used), ts), baseline, ts, c)
+        pen += step
+        prev = used
+        i = next
+    }
+}
+
+pub fn draw_face_max(mut g: gh.Game, face: u32, s: str, x: i32, y: i32, maxw: i32, size_idx: u32, c: u32) {
+    draw_face_max_scaled(mut g, face, s, x, y, maxw, size_idx, NOMINAL_SCALE_MILLI, c)
+}
+
+/// Word-wrapped draw in `face` (gh.draw.draw_text_wrap semantics);
+/// returns the consumed height in px (lines × line height).
+pub fn draw_face_wrap_scaled(mut g: gh.Game, face: u32, s: str, x: i32, y: i32, maxw: i32, size_idx: u32, scale_milli: i32, c: u32) -> i32 {
+    if g.font_art_loaded == 0u8 {
+        return gh.draw.draw_text_wrap(mut g, s, x, y, maxw, size_idx, c)
+    }
+    let ts = nominal_milli(size_idx, scale_milli)
+    if !face_valid(face) || ts <= 0 || maxw <= 0 { return 0 }
+    let cell_w = font_art_meta.FACE_CELL_W[face.to_u64()]
+    let cell_h = font_art_meta.FACE_CELL_H[face.to_u64()]
+    let quad_h = ((ts.to_i64() * cell_h.to_i64()) / (cell_w.to_i64() * 1000i64)).to_i32()
+    let line_h = quad_h + 4
+    let ascent = font_meta.ASCENT[size_idx.to_u64()]
+    let limit_milli = ((maxw.to_i64() * 1000000i64) / ts.to_i64()).to_i32()
+    let line = 0i32
+    let start = 0u64
+    let pen = 0i32
+    let i = 0u64
+    while i <= s.len() {
+        let at_end = i == s.len()
+        let is_space = !at_end && s.byte(i) == ' '
+        if at_end || is_space {
+            if i > start {
+                let word = s[start..i]
+                let ww = width_milli(face, word)
+                if pen > 0 && pen + ww > limit_milli {
+                    line += 1
+                    pen = 0i32
+                }
+                if pen > 0 {
+                    pen += width_milli(face, " ")
+                }
+                draw_face_ts_in(g.font_art, mut g.fb, face, word, x + milli_to_px(pen, ts), y + line * line_h + ascent, ts, c)
+                pen += ww
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    (line + 1) * line_h
+}
+
+pub fn draw_face_wrap(mut g: gh.Game, face: u32, s: str, x: i32, y: i32, maxw: i32, size_idx: u32, c: u32) -> i32 {
+    draw_face_wrap_scaled(mut g, face, s, x, y, maxw, size_idx, NOMINAL_SCALE_MILLI, c)
+}
+
+/// `draw_u32` in `face` (digits via the face's own advance/kerning).
+pub fn draw_u32_face_scaled(mut g: gh.Game, face: u32, value: u32, x: i32, y: i32, size_idx: u32, scale_milli: i32, c: u32) {
+    if g.font_art_loaded == 0u8 {
+        gh.draw.draw_u32(mut g, value, x, y, size_idx, c)
+        return
+    }
+    let s = "${value}"
+    draw_face_scaled(mut g, face, s, x, y, size_idx, scale_milli, c)
+}
+
+pub fn draw_u32_face(mut g: gh.Game, face: u32, value: u32, x: i32, y: i32, size_idx: u32, c: u32) {
+    draw_u32_face_scaled(mut g, face, value, x, y, size_idx, NOMINAL_SCALE_MILLI, c)
+}
+
+pub fn draw_u32_right_face_scaled(mut g: gh.Game, face: u32, value: u32, rx: i32, y: i32, size_idx: u32, scale_milli: i32, c: u32) {
+    if g.font_art_loaded == 0u8 {
+        gh.draw.draw_u32_right(mut g, value, rx, y, size_idx, c)
+        return
+    }
+    let s = "${value}"
+    let w = text_width_scaled(face, s, size_idx, scale_milli)
+    draw_face_scaled(mut g, face, s, rx - w, y, size_idx, scale_milli, c)
+}
+
+pub fn draw_u32_right_face(mut g: gh.Game, face: u32, value: u32, rx: i32, y: i32, size_idx: u32, c: u32) {
+    draw_u32_right_face_scaled(mut g, face, value, rx, y, size_idx, NOMINAL_SCALE_MILLI, c)
+}
+
+fn fb_at(fb: [u32], x: i32, y: i32) -> u32 {
+    fb[(y * 960 + x).to_u64()]
+}
+
+fn fill_fb(mut fb: [u32], c: u32) {
+    for i in 0..518400u64 {
+        fb[i] = c
+    }
+}
+
+test "font_art_meta counts offsets and face tables match build_font_art.py" {
+    assert font_art_meta.FONT_ART_BYTES == 1884672u64
+    assert font_art_meta.FONT_ART_FILE_OFFSET == 38680724u64
+    assert font_art_meta.ATLAS_W == 512u64
+    assert font_art_meta.FACE_COUNT == 19u64
+    assert font_art_meta.GLYPH_COUNT == 2103u64
+    assert font_art_meta.KERN_COUNT == 3738u64
+    // gh_size() grew by FONT_ART_BYTES + 1 (the loaded flag, minus
+    // trailing padding absorbed) when font_art was appended at the
+    // end of Game: 13748592 -> 14993776, then the curated world/venue
+
+
+
+    // milo_art textures (+1623040 -> 16616816; see milo_art.blood),
+    // then mesh_art (+250374) and audio-engine fields (+144 ->
+
+
+    // 16867336; see mesh_art.blood / audio_events.blood).
+    assert std.mem.size_of<gh.Game>() == 60849816u64
+    assert std.mem.size_of<gh.Game>() < 67108864u64
+
+    assert std.mem.size_of<gh.Game>() < 67108864u64
+    assert font_art_meta.FACE_IDS[0u64] == "helveticablack"
+    assert font_art_meta.FACE_IDS[1u64] == "helveticablackcondensed"
+    assert font_art_meta.FACE_IDS[3u64] == "impactor"
+    assert font_art_meta.FACE_IDS[6u64] == "blockletters_fill"
+    assert font_art_meta.FACE_IDS[7u64] == "receipt"
+    assert font_art_meta.FACE_IDS[12u64] == "rockletters"
+    // Atlas records are contiguous; total equals the section size.
+    let total = 0u64
+    for f in 0..font_art_meta.FACE_COUNT {
+        assert font_art_meta.FACE_ATLAS_OFFSET[f] == total
+        let bpp = if font_art_meta.FACE_HAS_RGB[f] != 0u32 { 4u64 } else { 1u64 }
+        let bytes = font_art_meta.FACE_ATLAS_W[f].to_u64()
+            * font_art_meta.FACE_ATLAS_H[f].to_u64() * bpp
+        assert font_art_meta.FACE_CELL_W[f] > 0i32
+        assert font_art_meta.FACE_CELL_H[f] > 0i32
+        total += bytes
+    }
+    assert total == font_art_meta.FONT_ART_BYTES
+    // Only the baked-art faces store RGBA, and only receipt is fixed.
+    assert font_art_meta.FACE_HAS_RGB[0u64] == 0u32
+    assert font_art_meta.FACE_HAS_RGB[1u32.to_u64()] == 1u32
+    assert font_art_meta.FACE_HAS_RGB[6u64] == 1u32
+    assert font_art_meta.FACE_HAS_RGB[13u64] == 1u32
+    assert font_art_meta.FACE_IDS[13u64] == "cutout"
+    assert font_art_meta.FACE_IDS[14u64] == "tapeworm"
+    assert font_art_meta.FACE_IDS[15u64] == "dyingmarker"
+    assert font_art_meta.FACE_IDS[16u64] == "impact"
+    assert font_art_meta.FACE_IDS[17u64] == "hand"
+    assert font_art_meta.FACE_IDS[18u64] == "stars"
+    assert font_art_meta.FACE_FIXED[7u64] == 1u32
+    assert font_art_meta.FACE_FIXED[0u64] == 0u32
+    // Glyph and kern ranges are contiguous and sorted within each face.
+    let gtotal = 0u64
+    let ktotal = 0u64
+    for f in 0..font_art_meta.FACE_COUNT {
+        assert font_art_meta.FACE_GLYPH_START[f].to_u64() == gtotal
+        assert font_art_meta.FACE_KERN_START[f].to_u64() == ktotal
+        let gs = font_art_meta.FACE_GLYPH_START[f].to_u64()
+        let gc = font_art_meta.FACE_GLYPH_COUNT[f].to_u64()
+        let prev_code = -1i32
+        for j in 0..gc {
+            let code = font_art_meta.GLYPH_CODE[gs + j].to_i32()
+            assert code > prev_code
+            prev_code = code
+            let w = font_art_meta.GLYPH_W[gs + j]
+            let h = font_art_meta.GLYPH_H[gs + j]
+            assert (w == 0u32) == (h == 0u32)
+            if w > 0u32 {
+                assert font_art_meta.GLYPH_AX[gs + j] + w <= font_art_meta.ATLAS_W.to_u32()
+                assert font_art_meta.GLYPH_AY[gs + j] + h <= font_art_meta.FACE_ATLAS_H[f]
+            }
+        }
+        gtotal += gc
+        let ks = font_art_meta.FACE_KERN_START[f].to_u64()
+        let kc = font_art_meta.FACE_KERN_COUNT[f].to_u64()
+        let prev_pair = 0u32
+        for j in 0..kc {
+            let p = font_art_meta.KERN_PAIR[ks + j]
+            assert j == 0u64 || p > prev_pair
+            prev_pair = p
+        }
+        ktotal += kc
+    }
+    assert gtotal == font_art_meta.GLYPH_COUNT
+    assert ktotal == font_art_meta.KERN_COUNT
+}
+
+test "font_art face index lookups and constants" {
+    assert face_count() == 19u64
+    assert face_index("cutout") == FACE_CUTOUT.to_i32()
+    assert face_index("impact.font") == FACE_IMPACT.to_i32()
+    assert face_index("tapeworm") == FACE_TAPEWORM.to_i32()
+    assert face_index("dyingmarker.font") == FACE_DYINGMARKER.to_i32()
+    assert face_index("hand") == FACE_HAND.to_i32()
+    assert face_index("stars") == FACE_STARS.to_i32()
+    assert face_id(FACE_CUTOUT) == "cutout"
+    assert face_id(FACE_STARS) == "stars"
+    assert face_id(19u32) == ""
+    // Stars face: only '*' and '_' glyphs; lowercase falls back through
+    // the space advance for the dingbat codes it does not carry.
+    assert glyph_find(FACE_STARS, 42i32) >= 0i32
+    assert glyph_find(FACE_STARS, 95i32) >= 0i32
+    assert glyph_find(FACE_STARS, 65i32) == -1i32
+    assert text_width_px(FACE_CUTOUT, "easy", 42i32) == text_width_px(FACE_CUTOUT, "EASY", 42i32)
+    assert cell_height_px(FACE_ROKK, 28i32) == 51i32
+    assert cell_height_px(FACE_IMPACT, 34i32) == 50i32
+    assert cell_height_px(99u32, 28i32) == 0i32
+    assert face_index("helveticablack") == 0i32
+    assert face_index("helveticablack.font") == 0i32
+    assert face_index("helveticablackcondensed") == FACE_HELVETICA_BLACK_CONDENSED.to_i32()
+    assert face_index("impactor") == FACE_IMPACTOR.to_i32()
+    assert face_index("blockletters_fill") == FACE_BLOCKLETTERS_FILL.to_i32()
+    assert face_index("receipt") == FACE_RECEIPT.to_i32()
+    assert face_index("rokk") == FACE_ROKK.to_i32()
+    assert face_index("gunsho") == FACE_GUNSHO.to_i32()
+    assert face_index("rockletters") == FACE_ROCKLETTERS.to_i32()
+    assert face_index("no_such_face") == -1i32
+    assert face_id(FACE_IMPACTOR) == "impactor"
+    assert face_id(12u32) == "rockletters"
+    assert face_id(999u32) == ""
+    // Glyph lookup: exact, uppercase fallback, space fallback.
+    assert glyph_find(FACE_HELVETICA_BLACK, 65i32) >= 0i32
+    assert glyph_find(FACE_HELVETICA_BLACK, 9i32) == -1i32
+    let (lower_idx, lower_used) = resolve_glyph(FACE_BLOCKLETTERS, 97i32)
+    assert lower_used == 65i32
+    assert lower_idx == glyph_find(FACE_BLOCKLETTERS, 65i32)
+    let (_sp_idx, sp_used) = resolve_glyph(FACE_ROKK, 51i32)
+    assert sp_used == 32i32
+}
+
+test "font_art text width advance kern and base_kern math" {
+    // helveticablack 'A' advance is 707 milli: 707*14/1000 = 9.
+    assert text_width_face(FACE_HELVETICA_BLACK, "A", 0u32) == 9i32
+    assert text_width_face(FACE_HELVETICA_BLACK, "A", 3u32) == 22i32
+    // Kern pairs AT/AV are -69 milli: AV = (707+707-69)*32/1000 = 43,
+    // one px narrower than A+V measured separately (22+22).
+    assert text_width_face(FACE_HELVETICA_BLACK, "AV", 3u32) == 43i32
+    assert text_width_face(FACE_HELVETICA_BLACK, "AT", 3u32) == 41i32
+    assert text_width_face(FACE_HELVETICA_BLACK, "V", 3u32) == 22i32
+    assert text_width_face(FACE_HELVETICA_BLACK, "T", 3u32) == 20i32
+    // impactor base_kern +40 milli applies to every pair:
+    // AB = (640 + B-adv + 40) * 60/1000 = 74 vs A+B = 38+33.
+    assert text_width_face(FACE_IMPACTOR, "A", 5u32) == 38i32
+    assert text_width_face(FACE_IMPACTOR, "B", 5u32) == 33i32
+    assert text_width_face(FACE_IMPACTOR, "AB", 5u32) == 74i32
+    // Receipt is fixed width: every char advances exactly S.
+    assert text_width_face(FACE_RECEIPT, "AAAA", 0u32) == 56i32
+    assert text_width_face(FACE_RECEIPT, "A0", 2u32) == 48i32
+    assert text_width_face(FACE_RECEIPT, " ", 0u32) == 14i32
+    // gh.draw compatibility scale (helveticablack at 850 milli).
+    assert text_width_scaled(FACE_HELVETICA_BLACK, "GUITAR HERO II", 5u32, DEFAULT_SCALE_MILLI) == 413i32
+    assert text_width_face(FACE_HELVETICA_BLACK, "GUITAR HERO II", 5u32) == 486i32
+    assert text_width_face(FACE_IMPACTOR, "GUITAR HERO II", 5u32) == 409i32
+    assert text_width_scaled(FACE_HELVETICA_BLACK, "CONTINUE", 1u32, DEFAULT_SCALE_MILLI) == 82i32
+    // Caps-only fallback: lowercase measures as uppercase.
+    assert text_width_face(FACE_BLOCKLETTERS, "a", 1u32) == 12i32
+    assert text_width_face(FACE_BLOCKLETTERS, "a", 1u32) == text_width_face(FACE_BLOCKLETTERS, "A", 1u32)
+    // Rokk has no '3' glyph: falls back to the space advance (250 milli).
+    assert text_width_face(FACE_ROKK, "3", 0u32) == 3i32
+    assert text_width_face(FACE_ROKK, "3", 0u32) == text_width_face(FACE_ROKK, " ", 0u32)
+    assert text_width_face(FACE_ROKK, "1", 0u32) == 9i32
+    // Latin-1 codepoints address glyphs directly; em-dash folds to '-'.
+    assert text_width_face(FACE_HELVETICA_BLACK, "\u{a9}", 0u32) == 10i32
+    assert text_width_face(FACE_HELVETICA_BLACK, "a\u{2014}b", 1u32) == 27i32
+    assert text_width_face(FACE_HELVETICA_BLACK, "a\u{2014}b", 1u32) == text_width_face(FACE_HELVETICA_BLACK, "a-b", 1u32)
+    // Guards: bad face, bad size index, non-positive text size, empty.
+    assert text_width_face(99u32, "A", 0u32) == 0i32
+    assert text_width_face(FACE_HELVETICA_BLACK, "A", 99u32) == 0i32
+    assert text_width_px(FACE_HELVETICA_BLACK, "A", 0i32) == 0i32
+    assert text_width_px(FACE_HELVETICA_BLACK, "A", -5i32) == 0i32
+    assert text_width_px(FACE_HELVETICA_BLACK, "", 32i32) == 0i32
+    assert text_width_px(99u32, "A", 32i32) == 0i32
+}
+
+test "font_art synthetic alpha glyph sampling and guards" {
+    let art = Vec.filled<u8>(font_art_meta.FONT_ART_BYTES, 0u8)
+    let fb = Vec.filled<u32>(518400u64, 0u32)
+    let sentinel = gh.draw.rgb(255u32, 0u32, 255u32)
+    let ink = gh.draw.rgb(200u32, 30u32, 40u32)
+    // helveticablack 'A' crop at 1:1 (text size = cell width 29):
+    // dest x = pen + dx*29/1000, dest bottom = baseline - up*29/1000.
+    let face = FACE_HELVETICA_BLACK
+    let gi = glyph_find(face, 65i32).to_u64()
+    let base = font_art_meta.FACE_ATLAS_OFFSET[face.to_u64()]
+    let ax = font_art_meta.GLYPH_AX[gi].to_u64()
+    let ay = font_art_meta.GLYPH_AY[gi].to_u64()
+    let gw = font_art_meta.GLYPH_W[gi].to_i32()
+    let gh_ = font_art_meta.GLYPH_H[gi].to_i32()
+    let dx0 = 10 + (font_art_meta.GLYPH_DX_MILLI[gi] * 29) / 1000
+    let dy0 = 100 - (font_art_meta.GLYPH_UP_MILLI[gi] * 29) / 1000 - gh_
+    art[base + ay * 512u64 + ax] = 255u8
+    art[base + ay * 512u64 + ax + 1u64] = 128u8
+    art[base + (ay + 1u64) * 512u64 + ax] = 0u8
+    fill_fb(mut fb, sentinel)
+    draw_face_px_in(art, mut fb, face, "A", 10, 100, 29i32, ink)
+    assert fb_at(fb, dx0, dy0) == ink
+    assert fb_at(fb, dx0 + 1, dy0) == gh.draw.blend_px(sentinel, ink, 128u32)
+    assert fb_at(fb, dx0, dy0 + 1) == sentinel
+    assert fb_at(fb, dx0 + gw, dy0) == sentinel
+    // Clipped draw at negative x keeps texel alignment (dest pixel 0
+    // samples texel column dx0, the first on-screen column), no crash.
+    art[base + ay * 512u64 + ax + dx0.to_u64()] = 255u8
+    art[base + ay * 512u64 + ax + dx0.to_u64() + 1u64] = 128u8
+    fill_fb(mut fb, sentinel)
+    draw_face_px_in(art, mut fb, face, "A", -dx0, 100, 29i32, ink)
+    assert fb_at(fb, 0, dy0) == ink
+    assert fb_at(fb, 1, dy0) == gh.draw.blend_px(sentinel, ink, 128u32)
+    // Guards: bad face, zero size, short art buffer, empty string.
+    fill_fb(mut fb, sentinel)
+    draw_face_px_in(art, mut fb, 99u32, "A", 10, 100, 29i32, ink)
+    draw_face_px_in(art, mut fb, face, "A", 10, 100, 0i32, ink)
+    draw_face_px_in(art, mut fb, face, "", 10, 100, 29i32, ink)
+    let short_art = Vec.filled<u8>(64u64, 255u8)
+    draw_face_px_in(short_art, mut fb, face, "A", 10, 100, 29i32, ink)
+    assert fb_at(fb, dx0, dy0) == sentinel
+    assert fb_at(fb, 0, dy0) == sentinel
+}
+
+test "font_art synthetic RGB glyph sampling tint and multiply" {
+    let art = Vec.filled<u8>(font_art_meta.FONT_ART_BYTES, 0u8)
+    let fb = Vec.filled<u32>(518400u64, 0u32)
+    let sentinel = gh.draw.rgb(10u32, 20u32, 30u32)
+    // helveticablackcondensed 'A' (RGBA face) at 1:1 (cell width 27).
+    let face = FACE_HELVETICA_BLACK_CONDENSED
+    let gi = glyph_find(face, 65i32).to_u64()
+    let base = font_art_meta.FACE_ATLAS_OFFSET[face.to_u64()]
+    let ax = font_art_meta.GLYPH_AX[gi].to_u64()
+    let ay = font_art_meta.GLYPH_AY[gi].to_u64()
+    let gh_ = font_art_meta.GLYPH_H[gi].to_i32()
+    let dx0 = 20 + (font_art_meta.GLYPH_DX_MILLI[gi] * 27) / 1000
+    let dy0 = 120 - (font_art_meta.GLYPH_UP_MILLI[gi] * 27) / 1000 - gh_
+    let p = base + (ay * 512u64 + ax) * 4u64
+    art[p] = 255u8
+    art[p + 1u64] = 0u8
+    art[p + 2u64] = 0u8
+    art[p + 3u64] = 255u8
+    // White tint keeps the texel colour verbatim.
+    fill_fb(mut fb, sentinel)
+    draw_face_px_in(art, mut fb, face, "A", 20, 120, 27i32, 0xffffffffu32)
+    assert fb_at(fb, dx0, dy0) == gh.draw.rgb(255u32, 0u32, 0u32)
+    // Label colour multiplies: green tint drops the red channel to 0.
+    fill_fb(mut fb, sentinel)
+    draw_face_px_in(art, mut fb, face, "A", 20, 120, 27i32, gh.draw.rgb(0u32, 255u32, 0u32))
+    assert fb_at(fb, dx0, dy0) == gh.draw.rgb(0u32, 0u32, 0u32)
+    // An all-zero art buffer (font_art_loaded == 0 stand-in) draws
+    // nothing: every texel alpha is 0, so the sentinel survives. The
+    // Game-level wrappers additionally fall back to the proxy atlas
+    // in this situation instead of calling the slice core at all.
+    let zero_art = Vec.filled<u8>(font_art_meta.FONT_ART_BYTES, 0u8)
+    fill_fb(mut fb, sentinel)
+    draw_face_px_in(zero_art, mut fb, face, "A", 20, 120, 27i32, 0xffffffffu32)
+    draw_face_px_in(zero_art, mut fb, FACE_HELVETICA_BLACK, "A", 20, 120, 27i32, 0xffffffffu32)
+    assert fb_at(fb, dx0, dy0) == sentinel
+}
+
+test "font_art non-uniform XY sizes stretch glyph height only" {
+    let art = Vec.filled<u8>(font_art_meta.FONT_ART_BYTES, 0u8)
+    let fb = Vec.filled<u32>(518400u64, 0u32)
+    let sentinel = gh.draw.rgb(255u32, 0u32, 255u32)
+    let ink = gh.draw.rgb(200u32, 30u32, 40u32)
+    let face = FACE_HELVETICA_BLACK
+    let gi = glyph_find(face, 65i32).to_u64()
+    let base = font_art_meta.FACE_ATLAS_OFFSET[face.to_u64()]
+    let ax = font_art_meta.GLYPH_AX[gi].to_u64()
+    let ay = font_art_meta.GLYPH_AY[gi].to_u64()
+    let gw = font_art_meta.GLYPH_W[gi].to_i32()
+    let gh_ = font_art_meta.GLYPH_H[gi].to_i32()
+    art[base + ay * 512u64 + ax] = 255u8
+    // XY core at size_x=29 (native width), size_y=58 (2x height):
+    // dest is gw x 2*gh, top-left texel still lands at (dx0, dy0')
+    // with dy0' from the Y size, and the second dest row samples the
+    // same source row 0 bilinearly (still full alpha at the corner
+    // via the +0.5-centre rule only for row 0; row 1 blends rows 0/1
+    // of the crop (255 and the zero row below) -> 128-ish). Widths
+    // are unchanged: the pixel right of the glyph stays sentinel.
+    let dx0 = 10 + (font_art_meta.GLYPH_DX_MILLI[gi] * 29) / 1000
+    let dy0 = 100 - (font_art_meta.GLYPH_UP_MILLI[gi] * 58) / 1000 - gh_ * 2
+    fill_fb(mut fb, sentinel)
+    draw_face_px_xy_in(art, mut fb, face, "A", 10, 100, 29i32, 58i32, ink)
+    assert fb_at(fb, dx0, dy0) == ink
+    assert fb_at(fb, dx0 + gw, dy0) == sentinel
+    // Uniform draw of the same string is half as tall: its top row
+    // sits gh_ pixels below the XY top row.
+    let dy0u = 100 - (font_art_meta.GLYPH_UP_MILLI[gi] * 29) / 1000 - gh_
+    assert dy0u == dy0 + gh_
+    fill_fb(mut fb, sentinel)
+    draw_face_px_in(art, mut fb, face, "A", 10, 100, 29i32, ink)
+    assert fb_at(fb, dx0, dy0u) == ink
+    assert fb_at(fb, dx0, dy0) == sentinel
+    // Guards stay safe on the XY/rotated cores.
+    fill_fb(mut fb, sentinel)
+    draw_face_px_xy_in(art, mut fb, face, "A", 10, 100, 0i32, 58i32, ink)
+    draw_face_px_rot_in(art, mut fb, 99u32, "A", 10, 100, 29i32, 29i32, 30.0, 10, 100, ink)
+    assert fb_at(fb, dx0, dy0) == sentinel
+}
+
+test "font_art rotated draw rotates glyph pixels about the anchor" {
+    let art = Vec.filled<u8>(font_art_meta.FONT_ART_BYTES, 0u8)
+    let fb = Vec.filled<u32>(518400u64, 0u32)
+    let sentinel = gh.draw.rgb(255u32, 0u32, 255u32)
+    let ink = gh.draw.rgb(200u32, 30u32, 40u32)
+    let face = FACE_HELVETICA_BLACK
+    let gi = glyph_find(face, 65i32).to_u64()
+    let base = font_art_meta.FACE_ATLAS_OFFSET[face.to_u64()]
+    let ax = font_art_meta.GLYPH_AX[gi].to_u64()
+    let ay = font_art_meta.GLYPH_AY[gi].to_u64()
+    let gh_ = font_art_meta.GLYPH_H[gi].to_i32()
+    art[base + ay * 512u64 + ax] = 255u8
+    let dx0 = 10 + (font_art_meta.GLYPH_DX_MILLI[gi] * 29) / 1000
+    let dy0 = 100 - (font_art_meta.GLYPH_UP_MILLI[gi] * 29) / 1000 - gh_
+    // 180 degrees about (dx0, dy0): the corner texel maps to itself.
+    fill_fb(mut fb, sentinel)
+    draw_face_px_rot_in(art, mut fb, face, "A", 10, 100, 29i32, 29i32, 180.0, dx0, dy0, ink)
+    assert fb_at(fb, dx0, dy0) == ink
+    // 90 degrees (clockwise in y-down space: (x,y)->(ox-(y-oy), oy+(x-ox)))
+    // about (dx0, dy0): corner maps to itself as well; a texel one
+    // dest pixel right (dx0+1, dy0) would map to (dx0, dy0+1) — set
+    // that source texel and check both rotated sites.
+    art[base + ay * 512u64 + ax + 1u64] = 255u8
+    fill_fb(mut fb, sentinel)
+    draw_face_px_rot_in(art, mut fb, face, "A", 10, 100, 29i32, 29i32, 90.0, dx0, dy0, ink)
+    assert fb_at(fb, dx0, dy0) == ink
+    assert fb_at(fb, dx0, dy0 + 1) == ink
+    assert fb_at(fb, dx0 + 1, dy0) == sentinel
+}

@@ -1,0 +1,322 @@
+namespace songs
+
+pub const COUNT: u64 = 64u64
+pub const CAREER_COUNT: u64 = 40u64
+pub const MAX_NOTES: u64 = 2304u64
+pub const IDS: [str; 64] = [
+    "shoutatthedevil"
+    "mother"
+    "surrender"
+    "woman"
+    "tonightimgonna"
+    "strutter"
+    "heartshapedbox"
+    "messageinabottle"
+    "youreallygotme"
+    "carryonwayward"
+    "monkeywrench"
+    "thembones"
+    "searchanddestroy"
+    "tattooedloveboys"
+    "warpigs"
+    "cherrypie"
+    "whowasinmyroom"
+    "girlfriend"
+    "cantyouhearme"
+    "sweetchild"
+    "killinginthenameof"
+    "johnthefisherman"
+    "freya"
+    "badreputation"
+    "lastchild"
+    "crazyonyou"
+    "trippinonahole"
+    "rockthistown"
+    "jessica"
+    "stop"
+    "madhouse"
+    "carrymehome"
+    "laidtorest"
+    "psychobilly"
+    "yyz"
+    "beastandtheharlot"
+    "institutionalized"
+    "misirlou"
+    "hangar18"
+    "freebird"
+    "arterialblack"
+    "collide"
+    "elephantbones"
+    "fallofpangea"
+    "ftk"
+    "gemini"
+    "jordan"
+    "ladylightning"
+    "laughtrack"
+    "lesstalkmorerokk"
+    "mrfixit"
+    "newblack"
+    "onefortheroad"
+    "parasite"
+    "radiumeyes"
+    "redlottery"
+    "rawdog"
+    "six"
+    "soybomb"
+    "thelightthatblinds"
+    "thunderhorse"
+    "trogdor"
+    "xstream"
+    "yeswecan"
+]
+pub const TITLES: [str; 64] = [
+    "Shout At The Devil"
+    "Mother"
+    "Surrender"
+    "Woman"
+    "Tonight I'm Gonna Rock You Tonight"
+    "Strutter"
+    "Heart-Shaped Box"
+    "Message In A Bottle"
+    "You Really Got Me"
+    "Carry On Wayward Son"
+    "Monkey Wrench"
+    "Them Bones"
+    "Search and Destroy"
+    "Tattooed Love Boys"
+    "War Pigs"
+    "Cherry Pie"
+    "Who Was In My Room Last Night?"
+    "Girlfriend"
+    "Can't You Hear Me Knockin'"
+    "Sweet Child O' Mine"
+    "Killing In The Name"
+    "John the Fisherman"
+    "Freya"
+    "Bad Reputation"
+    "Last Child"
+    "Crazy on You"
+    "Trippin' on a Hole in a Paper Heart"
+    "Rock This Town"
+    "Jessica"
+    "Stop"
+    "Madhouse"
+    "Carry Me Home"
+    "Laid To Rest"
+    "Psychobilly Freakout"
+    "YYZ"
+    "Beast And the Harlot"
+    "Institutionalized"
+    "Misirlou"
+    "Hangar 18"
+    "Free Bird"
+    "Arterial Black"
+    "Collide"
+    "Elephant Bones"
+    "Fall Of Pangea"
+    "FTK"
+    "Gemini"
+    "Jordan"
+    "Push Push (Lady Lightning)"
+    "Laughtrack"
+    "Less Talk More Rokk"
+    "Mr. Fix It"
+    "The New Black"
+    "One For the Road"
+    "Parasite"
+    "Radium Eyes"
+    "Red Lottery"
+    "Raw Dog"
+    "Six"
+    "Soy Bomb"
+    "The Light That Blinds"
+    "Thunderhorse"
+    "Trogdor"
+    "X-Stream"
+    "Yes We Can"
+]
+pub const ARTISTS: [str; 64] = [
+    "Motley Crue"
+    "Danzig"
+    "Cheap Trick"
+    "Wolfmother"
+    "Spinal Tap"
+    "Kiss"
+    "Nirvana"
+    "The Police"
+    "Van Halen"
+    "Kansas"
+    "Foo Fighters"
+    "Alice in Chains"
+    "Iggy Pop and the Stooges"
+    "The Pretenders"
+    "Black Sabbath"
+    "Warrant"
+    "The Butthole Surfers"
+    "Matthew Sweet"
+    "The Rolling Stones"
+    "Guns n' Roses"
+    "Rage Against The Machine"
+    "Primus"
+    "The Sword"
+    "Thin Lizzy"
+    "Aerosmith"
+    "Heart"
+    "Stone Temple Pilots"
+    "Stray Cats"
+    "The Allman Brothers Band"
+    "Jane's Addiction"
+    "Anthrax"
+    "The Living End"
+    "Lamb of God"
+    "Reverend Horton Heat"
+    "Rush"
+    "Avenged Sevenfold"
+    "Suicidal Tendencies"
+    "Dick Dale"
+    "Megadeth"
+    "Lynyrd Skynyrd"
+    "Drist"
+    "Anarchy Club"
+    "That Handsome Devil"
+    "Valient Thorr"
+    "Vagiant"
+    "Brian Kahanek"
+    "Buckethead"
+    "Bang Camaro"
+    "The Acro-brats"
+    "Freezepop"
+    "The Amazing Crowns"
+    "Every Time I Die"
+    "Breaking Wheel"
+    "The Neighborhoods"
+    "Count Zero"
+    "Megasus"
+    "The Last Vegas"
+    "All That Remains"
+    "Honest Bob and the Factory-to-Dealer Incentives"
+    "Shadows Fall"
+    "Dethklok"
+    "Strong Bad"
+    "Voivod"
+    "Made in Mexico"
+]
+/// 1 = the original recording ("as performed by"), 0 = a cover.
+pub const PERFORMED: [u8; 64] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8]
+/// Who is on stage besides the guitarist: 1 singer, 2 bassist, 4 drummer.
+pub const BAND: [u8; 64] = [7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 6u8, 7u8, 7u8, 7u8, 7u8, 7u8, 6u8, 7u8, 7u8, 6u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 6u8, 4u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 6u8, 7u8, 7u8, 7u8, 7u8, 7u8]
+pub const VENUES: [str; 8] = [
+    "battle"
+    "small1"
+    "small2"
+    "big"
+    "theatre"
+    "fest"
+    "arena"
+    "stone"
+]
+pub const LOGO_IDS: [str; 22] = [
+    "arterialblack"
+    "collide"
+    "elephantbones"
+    "fallofpangea"
+    "ftk"
+    "gemini"
+    "jordan"
+    "ladylightning"
+    "laughtrack"
+    "lesstalkmorerokk"
+    "mrfixit"
+    "newblack"
+    "onefortheroad"
+    "parasite"
+    "radiumeyes"
+    "rawdog"
+    "redlottery"
+    "six"
+    "soybomb"
+    "thelightthatblinds"
+    "xstream"
+    "yeswecan"
+]
+pub const LOGO_OF: [u16; 64] = [
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    65535,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    16,
+    15,
+    17,
+    18,
+    19,
+    65535,
+    65535,
+    20,
+    21,
+]
+pub const PREVIEW_START: [u32; 64] = [
+    65500u32, 61100u32, 46000u32, 15700u32, 28900u32, 48950u32, 44000u32, 28600u32, 16700u32, 93200u32, 36700u32, 35950u32, 21150u32, 20000u32, 83150u32, 13000u32, 94700u32, 54000u32, 49000u32, 14550u32, 21300u32, 90700u32, 256500u32, 11400u32, 38500u32, 82300u32, 16000u32, 59000u32, 15000u32, 35000u32, 87000u32, 32400u32, 44600u32, 48200u32, 84000u32, 90000u32, 83000u32, 64800u32, 80850u32, 37500u32, 9760u32, 30700u32, 29700u32, 114000u32, 63000u32, 68400u32, 20500u32, 64000u32, 24795u32, 101000u32, 29000u32, 53000u32, 24000u32, 32000u32, 104500u32, 24000u32, 53500u32, 82600u32, 23000u32, 29000u32, 28000u32, 3100u32, 3100u32, 83950u32
+]
+pub const PREVIEW_END: [u32; 64] = [
+    85500u32, 81500u32, 66000u32, 38400u32, 47000u32, 69300u32, 63300u32, 52900u32, 36700u32, 115000u32, 56200u32, 51700u32, 40000u32, 46000u32, 103150u32, 29700u32, 115400u32, 73800u32, 69700u32, 34500u32, 46000u32, 109900u32, 277400u32, 32000u32, 60000u32, 102800u32, 46000u32, 79000u32, 35000u32, 49500u32, 110500u32, 53000u32, 72500u32, 68200u32, 110000u32, 116000u32, 103000u32, 84400u32, 99000u32, 55700u32, 29370u32, 50000u32, 54000u32, 134000u32, 83000u32, 89500u32, 40000u32, 84500u32, 44795u32, 121000u32, 49000u32, 73000u32, 39700u32, 54000u32, 124500u32, 39700u32, 63600u32, 102600u32, 43000u32, 49000u32, 48000u32, 19100u32, 19100u32, 97900u32
+]
+pub const CAREER: [u16; 40] = [
+    0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16, 12u16, 13u16, 14u16, 15u16, 16u16, 17u16, 18u16, 19u16, 20u16, 21u16, 22u16, 23u16, 24u16, 25u16, 26u16, 27u16, 28u16, 29u16, 30u16, 31u16, 32u16, 33u16, 34u16, 35u16, 36u16, 37u16, 38u16, 39u16
+]
+pub const BONUS: [u16; 24] = [
+    40u16, 41u16, 42u16, 43u16, 44u16, 45u16, 46u16, 47u16, 48u16, 49u16, 50u16, 51u16, 52u16, 53u16, 54u16, 55u16, 56u16, 57u16, 58u16, 59u16, 60u16, 61u16, 62u16, 63u16
+]
+pub const VENUE_OF: [u8; 64] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8, 2u8, 3u8, 3u8, 3u8, 3u8, 3u8, 4u8, 4u8, 4u8, 4u8, 4u8, 5u8, 5u8, 5u8, 5u8, 5u8, 6u8, 6u8, 6u8, 6u8, 6u8, 7u8, 7u8, 7u8, 7u8, 7u8, 3u8, 1u8, 3u8, 4u8, 0u8, 5u8, 1u8, 3u8, 0u8, 2u8, 3u8, 3u8, 0u8, 6u8, 5u8, 1u8, 4u8, 5u8, 0u8, 5u8, 5u8, 2u8, 3u8, 1u8
+]

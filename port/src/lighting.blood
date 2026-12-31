@@ -1,0 +1,296 @@
+namespace gh.lighting
+
+// Stage lighting: the venues' LightPresets (light_meta, built by
+// tools/stage_lights.py). A preset holds keyframes with the colour of every
+// Environ (ambient) and Light; worldbase.dtb picks presets by song section,
+// lighting event and excitement, and MIDI notes step the manual ones.
+//
+// A Cue is what is playing; its `now` values light venue meshes, the band
+// and the crowd through `env`.
+
+pub const NONE: u32 = 0xffffffffu32
+pub const VALUES: u64 = 192u64
+/// Environ users besides the meshes: light_meta.ROLE_ENV.
+pub const CROWD: u32 = 4u32
+const PRESET_STRIDE: u64 = 10u64
+
+/// Section bits of light_meta.PRESET.
+pub const VERSE: u32 = 1u32
+pub const CHORUS: u32 = 2u32
+pub const SOLO: u32 = 4u32
+pub const INTRO: u32 = 8u32
+pub const WIN: u32 = 16u32
+pub const LOSE: u32 = 32u32
+/// Lighting event without an adjective; 51..57 name one.
+pub const PLAIN: u32 = 50u32
+/// Keyframe notes: next, previous, first.
+pub const STEP_NEXT: u8 = 70u8
+pub const STEP_PREV: u8 = 71u8
+pub const STEP_FIRST: u8 = 72u8
+
+@repr(C) @derive(Copy)
+pub struct Cue {
+    pub preset: u32 = 0xffffffffu32,
+    pub frame: u32 = 0u32,
+    pub start_ms: u32 = 0u32,
+    pub fade_ms: u32 = 0u32,
+    pub step: u8 = 0u8,      // keyframe note since the last frame, 0 = none
+    pub ignored: u8 = 0u8,   // the last keyframe note was skipped
+    pub kf: u32 = 0u32,      // light_meta keyframe fading in
+    pub from_kf: u32 = 0u32, // and the one fading out
+    pub mix: f32 = 1.0f32,   // how far the fade has got
+    pub from: [f32; 192] = [1.0f32; 192],
+    pub now: [f32; 192] = [1.0f32; 192],
+}
+
+fn field(preset: u32, k: u64) -> u32 { light_meta.PRESET[preset.to_u64() * PRESET_STRIDE + k] }
+
+/// The venue's preset for a section, lighting event and excitement
+/// (0..4), or NONE.
+fn find(venue: u32, section: u32, adjective: u32, excitement: u32) -> u32 {
+    for p in light_meta.PRESET_START[venue.to_u64()]..light_meta.PRESET_START[venue.to_u64() + 1u64] {
+        if field(p, 0u64) & section != 0u32 && field(p, 1u64) == adjective && field(p, 2u64) <= excitement && excitement <= field(p, 3u64) { return p }
+    }
+    NONE
+}
+
+pub fn pick(venue: u32, section: u32, adjective: u32, excitement: u32) -> u32 {
+    let p = find(venue, section, adjective, excitement)
+    if p == NONE { find(venue, section, PLAIN, excitement) } else { p }
+}
+
+/// A preset time in ms: 30 fps frames, or 480ths of a beat.
+fn preset_ms(preset: u32, units: u32, beat_ms: u32) -> u32 {
+    if field(preset, 6u64) == 0u32 { units * 1000u32 / 30u32 } else { units * beat_ms / 480u32 }
+}
+
+fn begin(mut c: Cue, frame: u32, fade_ms: u32, ms: u32) {
+    c.from = c.now
+    c.from_kf = c.kf
+    c.frame = frame
+    c.start_ms = ms
+    c.fade_ms = fade_ms
+}
+
+/// One frame of lighting at `ms`.
+pub fn step(mut c: Cue, venue: u32, section: u32, adjective: u32, excitement: u32, ms: u32, beat_ms: u32) {
+    if venue >= 8u32 { return }
+    let note = c.step
+    c.step = 0u8
+    let want = pick(venue, section, adjective, excitement)
+    if want != NONE && want != c.preset {
+        let fade = if c.preset == NONE { 0u32 } else { preset_ms(want, field(want, 7u64), beat_ms) }
+        c.preset = want
+        begin(mut c, 0u32, fade, ms)
+    } else if c.preset != NONE {
+        let p = c.preset
+        let first = field(p, 8u64)
+        let count = field(p, 9u64)
+        let fade = preset_ms(p, light_meta.KF_TIME[((first + c.frame) * 2u32 + 1u32).to_u64()], beat_ms)
+        if field(p, 4u64) == 1u32 {
+            // Below great, only every second note counts.
+            if note != 0u8 {
+                if excitement >= 3u32 || c.ignored == 1u8 {
+                    c.ignored = 0u8
+                    let to = if note == STEP_NEXT { (c.frame + 1u32) % count } else if note == STEP_PREV { (c.frame + count - 1u32) % count } else { 0u32 }
+                    if to != c.frame { begin(mut c, to, fade, ms) }
+                } else {
+                    c.ignored = 1u8
+                }
+            }
+        } else if count > 1u32 && (c.frame + 1u32 < count || field(p, 5u64) == 1u32) {
+            let hold = preset_ms(p, light_meta.KF_TIME[((first + c.frame) * 2u32).to_u64()], beat_ms)
+            if ms >= c.start_ms + c.fade_ms + hold { begin(mut c, (c.frame + 1u32) % count, fade, ms) }
+        }
+    }
+    if c.preset == NONE { return }
+    let kf = field(c.preset, 8u64) + c.frame
+    let at = light_meta.KF_DATA[kf.to_u64()].to_u64()
+    let t = if ms >= c.start_ms + c.fade_ms { 1.0f32 } else { (ms - c.start_ms).to_f32() / c.fade_ms.to_f32() }
+    c.kf = kf
+    c.mix = t
+    if c.fade_ms == 0u32 { c.from_kf = kf }
+    for i in 0..state_size(venue) { c.now[i] = c.from[i] + (light_meta.STATE[at + i] - c.from[i]) * t }
+}
+
+fn env_count(venue: u32) -> u64 { (light_meta.ENV_START[venue.to_u64() + 1u64] - light_meta.ENV_START[venue.to_u64()]).to_u64() }
+
+fn state_size(venue: u32) -> u64 {
+    env_count(venue) * 3u64 + (light_meta.LIGHT_START[venue.to_u64() + 1u64] - light_meta.LIGHT_START[venue.to_u64()]).to_u64() * 6u64
+}
+
+/// The verse lighting, for a venue that is not playing a song.
+pub fn still(venue: u32) -> Cue {
+    let c = Cue {}
+    step(mut c, venue, VERSE, PLAIN, 2u32, 0u32, 500u32)
+    c
+}
+
+/// The light on one Environ's objects, in r3d axes.
+@derive(Copy)
+pub struct Env {
+    pub lit: bool,
+    pub ambient: gh.r3d.Vec3,
+    pub count: u64,
+    pub point: [bool; 4],
+    pub color: [gh.r3d.Vec3; 4],
+    pub at: [gh.r3d.Vec3; 4],   // position, or unit direction towards the light
+    pub reach: [f32; 4],
+}
+
+/// Full white: colours stay as authored.
+pub fn unlit() -> Env {
+    let zero = gh.r3d.vec3(0.0, 0.0, 0.0)
+    Env { lit: false, ambient: gh.r3d.vec3(1.0, 1.0, 1.0), count: 0u64, point: [false; 4], color: [zero; 4], at: [zero; 4], reach: [1.0f32; 4] }
+}
+
+/// Environ `slot` of `venue` under the values of a Cue.
+pub fn env(now: [f32], venue: u32, slot: u32) -> Env {
+    let e = unlit()
+    let envs = env_count(venue)
+    if slot.to_u64() >= envs || now.len() < state_size(venue) { return e }
+    e.lit = true
+    let k = slot.to_u64() * 3u64
+    e.ambient = gh.r3d.vec3(now[k], now[k + 1u64], now[k + 2u64])
+    let first = light_meta.LIGHT_START[venue.to_u64()].to_u64()
+    for i in 0..4u64 {
+        let l = light_meta.ENV_LIGHTS[(light_meta.ENV_START[venue.to_u64()].to_u64() + slot.to_u64()) * 4u64 + i]
+        if l < 0i32 { continue }
+        let v = envs * 3u64 + l.to_u64() * 6u64
+        let color = gh.r3d.vec3(now[v], now[v + 1u64], now[v + 2u64])
+        if color.x + color.y + color.z <= 0.01 { continue }
+        let n = e.count
+        let at = gh.scene_render.milo_pos(now[v + 3u64], now[v + 4u64], now[v + 5u64])
+        e.point[n] = light_meta.LIGHT_KIND[first + l.to_u64()] == 0u32
+        e.color[n] = color
+        e.at[n] = if e.point[n] { at } else { gh.r3d.vec3_normalized(at) }
+        e.reach[n] = std.f32.max(light_meta.LIGHT_RANGE[first + l.to_u64()], 1.0)
+        e.count = n + 1u64
+    }
+    e
+}
+
+/// Environ of a stage role: guitarist, singer, bassist, drummer, CROWD.
+pub fn role_env(now: [f32], venue: u32, role: u32) -> Env {
+    env(now, venue, light_meta.ROLE_ENV[(venue * 5u32 + role).to_u64()])
+}
+
+/// Light of the Lights alone at world point `p` with unit normal `n`.
+fn direct(e: Env, p: gh.r3d.Vec3, n: gh.r3d.Vec3) -> gh.r3d.Vec3 {
+    let sum = gh.r3d.vec3(0.0, 0.0, 0.0)
+    for i in 0..e.count {
+        let dir = e.at[i]
+        let fall = 1.0f32
+        if e.point[i] {
+            let to = gh.r3d.vec3_sub(e.at[i], p)
+            let dist = gh.r3d.vec3_len(to)
+            // Half at its range, as measured from footage of the original.
+            fall = e.reach[i] / (e.reach[i] + dist)
+            dir = gh.r3d.vec3_scale(to, 1.0 / std.f32.max(dist, 0.001))
+        }
+        let k = gh.r3d.vec3_dot(n, dir) * fall
+        if k > 0.0 { sum = gh.r3d.vec3_add(sum, gh.r3d.vec3_scale(e.color[i], k)) }
+    }
+    sum
+}
+
+/// Light arriving at world point `p` with unit normal `n`.
+pub fn at(e: Env, p: gh.r3d.Vec3, n: gh.r3d.Vec3) -> gh.r3d.Vec3 { gh.r3d.vec3_add(e.ambient, direct(e, p, n)) }
+
+/// A prelit vertex: its packed colour answers the ambient only, and the
+/// Lights add to that.
+pub fn prelit(c: u32, e: Env, p: gh.r3d.Vec3, n: gh.r3d.Vec3) -> u32 {
+    let l = direct(e, p, n)
+    channel(c, 0u32, e.ambient.x, l.x) | channel(c, 8u32, e.ambient.y, l.y) | channel(c, 16u32, e.ambient.z, l.z) | (c & 0xff000000u32)
+}
+
+fn channel(c: u32, shift: u32, k: f32, add: f32) -> u32 {
+    let v = ((c >> shift) & 255u32).to_f32() * k + add * 255.0
+    (if v >= 255.0 { 255u32 } else if v > 0.0 { v.to_u32() } else { 0u32 }) << shift
+}
+
+/// Packed colour `c` under light `l`.
+pub fn shade(c: u32, l: gh.r3d.Vec3) -> u32 {
+    channel(c, 0u32, l.x, 0.0) | channel(c, 8u32, l.y, 0.0) | channel(c, 16u32, l.z, 0.0) | (c & 0xff000000u32)
+}
+
+test "lighting tables fit a cue" {
+    for venue in 0..8u32 {
+        assert state_size(venue) <= VALUES && state_size(venue) <= light_meta.STATE_MAX
+        for role in 0..5u32 { assert light_meta.ROLE_ENV[(venue * 5u32 + role).to_u64()].to_u64() < env_count(venue) }
+    }
+}
+
+// The arena has none for the lowest excitement: it keeps the last one.
+test "every venue has a preset for every section and excitement" {
+    for venue in 0..8u32 {
+        for section in [VERSE, CHORUS, SOLO] {
+            for excitement in (if venue == 6u32 { 1u32 } else { 0u32 })..5u32 {
+                assert pick(venue, section, PLAIN, excitement) != NONE
+                for adjective in 51..58u32 { assert pick(venue, section, adjective, excitement) != NONE }
+            }
+        }
+        assert pick(venue, INTRO, PLAIN, 2u32) != NONE
+        assert pick(venue, WIN, PLAIN, 4u32) != NONE
+        assert pick(venue, LOSE, PLAIN, 0u32) != NONE
+    }
+}
+
+test "battle's color1 is purple and color2 amber on the stage" {
+    let c = Cue {}
+    step(mut c, 0u32, VERSE, 54u32, 2u32, 0u32, 500u32)
+    let slot = (light_meta.ENV_START[1] - 2u32)
+    let purple = env(c.now, 0u32, slot).ambient
+    assert purple.x > purple.y * 2.0 && purple.z > purple.y * 2.0
+    step(mut c, 0u32, VERSE, 55u32, 2u32, 10u32, 500u32)
+    step(mut c, 0u32, VERSE, 55u32, 2u32, 1000u32, 500u32)
+    let amber = env(c.now, 0u32, slot).ambient
+    assert amber.x > amber.y && amber.y > amber.z * 2.0
+}
+
+test "keyframe notes step manual presets, every second one below great" {
+    let c = Cue {}
+    step(mut c, 0u32, VERSE, PLAIN, 2u32, 0u32, 500u32)
+    c.step = STEP_NEXT
+    step(mut c, 0u32, VERSE, PLAIN, 2u32, 100u32, 500u32)
+    assert c.frame == 0u32
+    c.step = STEP_NEXT
+    step(mut c, 0u32, VERSE, PLAIN, 2u32, 200u32, 500u32)
+    assert c.frame == 1u32
+    step(mut c, 0u32, VERSE, PLAIN, 3u32, 300u32, 500u32)
+    assert c.frame == 0u32
+    c.step = STEP_PREV
+    step(mut c, 0u32, VERSE, PLAIN, 3u32, 400u32, 500u32)
+    assert c.frame == 2u32
+    c.step = STEP_FIRST
+    step(mut c, 0u32, VERSE, PLAIN, 3u32, 500u32, 500u32)
+    assert c.frame == 0u32
+}
+
+test "a strobe alternates by itself" {
+    let c = Cue {}
+    let changes = 0u32
+    let last = 0u32
+    for i in 0..60u32 {
+        step(mut c, 0u32, VERSE, 53u32, 2u32, i * 16u32, 500u32)
+        if c.frame != last { changes += 1u32 }
+        last = c.frame
+    }
+    assert changes >= 8u32
+}
+
+test "light falls off with angle and distance" {
+    let e = unlit()
+    e.ambient = gh.r3d.vec3(0.1, 0.1, 0.1)
+    e.count = 1u64
+    e.point[0] = true
+    e.color[0] = gh.r3d.vec3(1.0, 0.0, 0.0)
+    e.at[0] = gh.r3d.vec3(0.0, 50.0, 0.0)
+    e.reach[0] = 100.0
+    let up = gh.r3d.vec3_y()
+    assert std.f32.abs(at(e, gh.r3d.vec3(0.0, 0.0, 0.0), up).x - 0.7667) < 0.001
+    assert std.f32.abs(at(e, gh.r3d.vec3(0.0, 0.0, 0.0), gh.r3d.vec3_neg(up)).x - 0.1) < 0.001
+    assert at(e, gh.r3d.vec3(0.0, -60.0, 0.0), up).x < 0.6
+    assert shade(0xff804020u32, gh.r3d.vec3(0.5, 0.0, 9.0)) == 0xffff0010u32
+    assert prelit(0xff000000u32, e, gh.r3d.vec3(0.0, 0.0, 0.0), up) == 0xff0000aau32
+}

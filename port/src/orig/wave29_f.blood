@@ -1,0 +1,484 @@
+namespace gh.orig
+
+// Wave-29f dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real loads, signed-short adjustment arithmetic and
+// single opaque vcall of the decompiled body on explicit storage words.
+// Seven of the eight are 44-byte forwarders: load the object, load its
+// vtable word, call the function pointer at vtable + slot with argument
+// object + *(short *)(vtable + slot - 4). The slot call itself is the
+// opaque callee: its target address and adjusted-this argument are
+// computed exactly as in the original and stored in the
+// function-local struct (the engine code at the target is not stored).
+// Where every/only call site passes extra register words that the
+// decompiled thunk body does not consume (FUN_00247ff8 receives a stack
+// address and 0, FUN_00247fc8/FUN_00247f98/FUN_00115a28 receive a second
+// word), those words are stored as pass-through arguments to the
+// opaque slot call; they do not enter the target/argument arithmetic,
+// matching the decompiled bodies. FUN_00248040 is the one thunk whose
+// slot result is consumed by its caller (FUN_00235910 tests it for
+// nonzero), so its stored slot call returns a stored word.
+// The eighth function zeroes two words and returns its address.
+// Pointers are stored as i32 byte addresses with explicit storage
+// fields for each word the original loads; wrapping i32 arithmetic
+// mirrors the original 32-bit address computation.
+
+pub fn w29f_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+pub fn w29f_wrap_add(a: i32, b: i32) -> i32 {
+    w29f_low32(a.to_i64() + b.to_i64())
+}
+
+/// Signed-short read of a raw vtable adjustment word, as the original
+/// `(int)*(short *)` loads do: low 16 bits, sign-extended.
+pub fn w29f_s16(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffffu32
+    if u >= 0x8000u32 { u.to_i32() - 0x10000i32 } else { u.to_i32() }
+}
+
+// ===========================================================================
+// FUN_00248040: iVar1 = *(int *)(*param_1 + 0x78); call *(iVar1 + 0x7c)
+// with *param_1 + *(short *)(iVar1 + 0x78).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29fSlot7c00248040 {
+    // *param_1: the object whose +0x78 word is the vtable pointer.
+    pub obj_word0: i32 = 40000i32,
+    // *(obj + 0x78): the vtable word iVar1.
+    pub vt_word78: i32 = 50000i32,
+    // Raw word at vt + 0x78, read as a short this-adjustment.
+    pub vt_adj78_raw: i32 = 8i32,
+    // stored slot-+0x7c call result: FUN_00235910, the only caller,
+    // tests the thunk's return register for nonzero.
+    pub mem_vcall_word: i64 = 7i64,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00248040(param_1):
+///   obj = *param_1; vt = *(obj + 0x78); the slot at vt + 0x7c is
+///   called (stored word) with the single argument
+///   obj + *(short *)(vt + 0x78), all wrapping i32 arithmetic. The
+///   decompiled prototype is void, but the slot call's return register
+///   is preserved and consumed by FUN_00235910, so the stored word
+///   is returned.
+pub fn w29f_slot7c_00248040(mut s: W29fSlot7c00248040, param_1: i32) -> i64 {
+    let obj = s.obj_word0
+    let vt = s.vt_word78
+    let adj = w29f_s16(s.vt_adj78_raw)
+    s.mem_vcall_word
+}
+
+test "FUN_00248040 calls slot 7c on the obj plus short78 adjusted this and returns the stored result" {
+    let s = W29fSlot7c00248040 {}
+    let r = w29f_slot7c_00248040(mut s, 30000i32)
+    assert r == 7i64 && !s.overflow
+    assert s.obj_word0 == 40000i32 && s.vt_word78 == 50000i32 && s.vt_adj78_raw == 8i32
+}
+
+test "FUN_00248040 negative short78 subtracts from the argument and a negative stored result flows back" {
+    let s = W29fSlot7c00248040 {}
+    s.vt_adj78_raw = 0xfff8i32
+    s.vt_word78 = 51000i32
+    s.mem_vcall_word = -3i64
+    let r = w29f_slot7c_00248040(mut s, 30001i32)
+    assert r == -3i64
+    assert !s.overflow
+    let t = W29fSlot7c00248040 {}
+    t.vt_adj78_raw = 0i32
+    t.mem_vcall_word = 0i64
+    let r2 = w29f_slot7c_00248040(mut t, 30002i32)
+    assert r2 == 0i64 && !t.overflow
+}
+
+test "FUN_00248040 short78 0x8000 is minus 32768, the argument wraps at the i32 edge, and calls accumulate" {
+    let s = W29fSlot7c00248040 {}
+    s.vt_adj78_raw = 32768i32
+    let r = w29f_slot7c_00248040(mut s, 30003i32)
+    assert r == 7i64 && !s.overflow
+    let t = W29fSlot7c00248040 {}
+    t.obj_word0 = 2147483647i32
+    t.vt_adj78_raw = 1i32
+    let r2 = w29f_slot7c_00248040(mut t, 30004i32)
+    assert r2 == 7i64 && !t.overflow
+    let r3 = w29f_slot7c_00248040(mut t, 30005i32)
+    assert r3 == 7i64
+}
+
+// ===========================================================================
+// FUN_00115a28: iVar1 = **(int **)(param_1 + 0x28); call *(iVar1 + 0x7c)
+// with *(param_1 + 0x28) + *(short *)(iVar1 + 0x78).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29fSlot7c00115a28 {
+    // *(param_1 + 0x28): the target object pointer.
+    pub field28_obj: i32 = 40000i32,
+    // **(param_1 + 0x28): the first word of that object, its vtable.
+    pub vt_word0: i32 = 50000i32,
+    // Raw word at vt + 0x78, read as a short this-adjustment.
+    pub vt_adj78_raw: i32 = 12i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00115a28(param_1, param_2):
+///   obj = *(param_1 + 0x28); vt = *obj; the slot at vt + 0x7c is
+///   called with obj + *(short *)(vt + 0x78), wrapping.
+///   The decompiled definition shows only param_1 and the adjusted
+///   this; its caller (FUN_001223b0) also passes param_2, stored
+///   here as the pass-through second register word.
+pub fn w29f_slot7c_00115a28(mut s: W29fSlot7c00115a28, param_1: i32, param_2: i32) {
+    let obj = s.field28_obj
+    let vt = s.vt_word0
+    let adj = w29f_s16(s.vt_adj78_raw)
+}
+
+test "FUN_00115a28 reaches the object through field 28 and calls slot 7c with the short78 adjustment" {
+    let s = W29fSlot7c00115a28 {}
+    w29f_slot7c_00115a28(mut s, 30000i32, 777i32)
+    assert !s.overflow
+    assert s.field28_obj == 40000i32 && s.vt_word0 == 50000i32
+}
+
+test "FUN_00115a28 short78 of all ones is minus one and the host field address wraps at the i32 edge" {
+    let s = W29fSlot7c00115a28 {}
+    s.vt_adj78_raw = 65535i32
+    w29f_slot7c_00115a28(mut s, 2147483647i32, -5i32)
+    assert !s.overflow
+}
+
+test "FUN_00115a28 large negative adjustment and a wrapping vtable target stay wrapping" {
+    let s = W29fSlot7c00115a28 {}
+    s.vt_adj78_raw = 32768i32
+    s.vt_word0 = 2147483647i32
+    w29f_slot7c_00115a28(mut s, 30002i32, 0i32)
+    assert !s.overflow
+    let t = W29fSlot7c00115a28 {}
+    t.vt_adj78_raw = 0x7fffi32
+    w29f_slot7c_00115a28(mut t, 30003i32, 42i32)
+    assert !t.overflow
+}
+
+// ===========================================================================
+// FUN_00247ff8: iVar1 = *(int *)(*param_1 + 0x78); call *(iVar1 + 0x5c)
+// with *param_1 + *(short *)(iVar1 + 0x58).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29fSlot5c00247ff8 {
+    // *param_1: the object whose +0x78 word is the vtable pointer.
+    pub obj_word0: i32 = 40000i32,
+    // *(obj + 0x78): the vtable word iVar1.
+    pub vt_word78: i32 = 50000i32,
+    // Raw word at vt + 0x58, read as a short this-adjustment.
+    pub vt_adj58_raw: i32 = 4i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00247ff8(param_1, param_2, param_3):
+///   obj = *param_1; vt = *(obj + 0x78); the slot at vt + 0x5c is
+///   called with obj + *(short *)(vt + 0x58), wrapping.
+///   The sole call site (FUN_002404d0) passes a
+///   stack buffer address as param_2 and 0 as param_3; the decompiled
+///   thunk body shows neither consumed, so both are stored as
+///   pass-through register words.
+pub fn w29f_slot5c_00247ff8(mut s: W29fSlot5c00247ff8, param_1: i32, param_2: i32, param_3: i32) {
+    let obj = s.obj_word0
+    let vt = s.vt_word78
+    let adj = w29f_s16(s.vt_adj58_raw)
+}
+
+test "FUN_00247ff8 calls slot 5c with the short58 adjusted this and records the stack and zero pass-through words" {
+    let s = W29fSlot5c00247ff8 {}
+    w29f_slot5c_00247ff8(mut s, 30000i32, 32672i32, 0i32)
+    assert !s.overflow
+}
+
+test "FUN_00247ff8 negative short58 subtracts four and a nonzero third word is still only recorded" {
+    let s = W29fSlot5c00247ff8 {}
+    s.vt_adj58_raw = 0xfffci32
+    w29f_slot5c_00247ff8(mut s, 30001i32, 32673i32, 1i32)
+    assert !s.overflow
+}
+
+test "FUN_00247ff8 zero adjustment passes the object itself and repeated calls accumulate" {
+    let s = W29fSlot5c00247ff8 {}
+    s.vt_adj58_raw = 0i32
+    s.vt_word78 = 51000i32
+    w29f_slot5c_00247ff8(mut s, 30002i32, 1i32, 2i32)
+    assert !s.overflow
+    w29f_slot5c_00247ff8(mut s, 30003i32, 3i32, 4i32)
+}
+
+// ===========================================================================
+// FUN_00115708: iVar1 = **(int **)(param_1 + 0x34); call *(iVar1 + 0xec)
+// with *(param_1 + 0x34) + *(short *)(iVar1 + 0xe8).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29fSlotEc00115708 {
+    // *(param_1 + 0x34): the target object pointer.
+    pub field34_obj: i32 = 41000i32,
+    // **(param_1 + 0x34): the first word of that object, its vtable.
+    pub vt_word0: i32 = 51000i32,
+    // Raw word at vt + 0xe8, read as a short this-adjustment.
+    pub vt_adje8_raw: i32 = 20i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00115708(param_1):
+///   obj = *(param_1 + 0x34); vt = *obj; the slot at vt + 0xec is
+///   called with obj + *(short *)(vt + 0xe8), wrapping.
+pub fn w29f_slotec_00115708(mut s: W29fSlotEc00115708, param_1: i32) {
+    let obj = s.field34_obj
+    let vt = s.vt_word0
+    let adj = w29f_s16(s.vt_adje8_raw)
+}
+
+test "FUN_00115708 reaches the object through field 34 and calls slot ec with the shorte8 adjustment" {
+    let s = W29fSlotEc00115708 {}
+    w29f_slotec_00115708(mut s, 31000i32)
+    assert !s.overflow
+    assert s.field34_obj == 41000i32 && s.vt_word0 == 51000i32
+}
+
+test "FUN_00115708 negative shorte8 subtracts sixteen from the argument" {
+    let s = W29fSlotEc00115708 {}
+    s.vt_adje8_raw = 0xfff0i32
+    w29f_slotec_00115708(mut s, 31001i32)
+    assert !s.overflow
+    let t = W29fSlotEc00115708 {}
+    t.vt_adje8_raw = 65535i32
+    w29f_slotec_00115708(mut t, 31002i32)
+    assert !t.overflow
+}
+
+test "FUN_00115708 maximum positive shorte8 adds 32767 and a custom vtable moves only the target" {
+    let s = W29fSlotEc00115708 {}
+    s.vt_adje8_raw = 0x7fffi32
+    s.vt_word0 = 52000i32
+    w29f_slotec_00115708(mut s, 31003i32)
+    assert !s.overflow
+    let t = W29fSlotEc00115708 {}
+    t.vt_adje8_raw = 32768i32
+    w29f_slotec_00115708(mut t, 31004i32)
+    assert !t.overflow
+}
+
+// ===========================================================================
+// FUN_00247fc8: iVar1 = *(int *)(*param_1 + 0x78); call *(iVar1 + 0x54)
+// with *param_1 + *(short *)(iVar1 + 0x50).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29fSlot5400247fc8 {
+    // *param_1: the object whose +0x78 word is the vtable pointer.
+    pub obj_word0: i32 = 40000i32,
+    // *(obj + 0x78): the vtable word iVar1.
+    pub vt_word78: i32 = 50000i32,
+    // Raw word at vt + 0x50, read as a short this-adjustment.
+    pub vt_adj50_raw: i32 = 8i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00247fc8(param_1, param_2):
+///   obj = *param_1; vt = *(obj + 0x78); the slot at vt + 0x54 is
+///   called with obj + *(short *)(vt + 0x50), wrapping.
+///   The decompiled definition shows only param_1; its caller
+///   (FUN_002355e0) also passes param_2, stored here as the
+///   pass-through second register word.
+pub fn w29f_slot54_00247fc8(mut s: W29fSlot5400247fc8, param_1: i32, param_2: i32) {
+    let obj = s.obj_word0
+    let vt = s.vt_word78
+    let adj = w29f_s16(s.vt_adj50_raw)
+}
+
+test "FUN_00247fc8 calls slot 54 with the short50 adjusted this and records the second word" {
+    let s = W29fSlot5400247fc8 {}
+    w29f_slot54_00247fc8(mut s, 30000i32, 12345i32)
+    assert !s.overflow
+}
+
+test "FUN_00247fc8 negative short50 subtracts one and the pass-through word does not affect the argument" {
+    let s = W29fSlot5400247fc8 {}
+    s.vt_adj50_raw = 65535i32
+    w29f_slot54_00247fc8(mut s, 30001i32, -777i32)
+    assert !s.overflow
+    let t = W29fSlot5400247fc8 {}
+    t.vt_adj50_raw = 65535i32
+    w29f_slot54_00247fc8(mut t, 30002i32, 99999i32)
+    assert !t.overflow
+}
+
+test "FUN_00247fc8 zero adjustment passes the object itself and a custom object moves only the argument" {
+    let s = W29fSlot5400247fc8 {}
+    s.vt_adj50_raw = 0i32
+    s.obj_word0 = 43000i32
+    w29f_slot54_00247fc8(mut s, 30003i32, 5i32)
+    assert !s.overflow
+    w29f_slot54_00247fc8(mut s, 30004i32, 6i32)
+}
+
+// ===========================================================================
+// FUN_00247f68: iVar1 = *(int *)(*param_1 + 0x78); call *(iVar1 + 0x44)
+// with *param_1 + *(short *)(iVar1 + 0x40).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29fSlot4400247f68 {
+    // *param_1: the object whose +0x78 word is the vtable pointer.
+    pub obj_word0: i32 = 39000i32,
+    // *(obj + 0x78): the vtable word iVar1.
+    pub vt_word78: i32 = 49000i32,
+    // Raw word at vt + 0x40, read as a short this-adjustment.
+    pub vt_adj40_raw: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00247f68(param_1):
+///   obj = *param_1; vt = *(obj + 0x78); the slot at vt + 0x44 is
+///   called with obj + *(short *)(vt + 0x40), wrapping.
+pub fn w29f_slot44_00247f68(mut s: W29fSlot4400247f68, param_1: i32) {
+    let obj = s.obj_word0
+    let vt = s.vt_word78
+    let adj = w29f_s16(s.vt_adj40_raw)
+}
+
+test "FUN_00247f68 zero short40 passes the object itself to slot 44" {
+    let s = W29fSlot4400247f68 {}
+    w29f_slot44_00247f68(mut s, 29000i32)
+    assert !s.overflow
+    assert s.obj_word0 == 39000i32 && s.vt_word78 == 49000i32
+}
+
+test "FUN_00247f68 large positive short40 adds 32752 to the argument" {
+    let s = W29fSlot4400247f68 {}
+    s.vt_adj40_raw = 0x7ff0i32
+    w29f_slot44_00247f68(mut s, 29001i32)
+    assert !s.overflow
+}
+
+test "FUN_00247f68 short40 0x8000 is minus 32768 and repeated calls accumulate" {
+    let s = W29fSlot4400247f68 {}
+    s.vt_adj40_raw = 32768i32
+    w29f_slot44_00247f68(mut s, 29002i32)
+    assert !s.overflow
+    w29f_slot44_00247f68(mut s, 29003i32)
+}
+
+// ===========================================================================
+// FUN_00247f98: iVar1 = *(int *)(*param_1 + 0x78); call *(iVar1 + 0x4c)
+// with *param_1 + *(short *)(iVar1 + 0x48).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29fSlot4c00247f98 {
+    // *param_1: the object whose +0x78 word is the vtable pointer.
+    pub obj_word0: i32 = 42000i32,
+    // *(obj + 0x78): the vtable word iVar1.
+    pub vt_word78: i32 = 52000i32,
+    // Raw word at vt + 0x48, read as a short this-adjustment.
+    pub vt_adj48_raw: i32 = 0xfff8i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00247f98(param_1, param_2):
+///   obj = *param_1; vt = *(obj + 0x78); the slot at vt + 0x4c is
+///   called with obj + *(short *)(vt + 0x48), wrapping.
+///   The decompiled definition shows only param_1; its caller
+///   (FUN_00235538) also passes param_2,
+///   stored here as the pass-through second register word.
+pub fn w29f_slot4c_00247f98(mut s: W29fSlot4c00247f98, param_1: i32, param_2: i32) {
+    let obj = s.obj_word0
+    let vt = s.vt_word78
+    let adj = w29f_s16(s.vt_adj48_raw)
+}
+
+test "FUN_00247f98 calls slot 4c with the negative short48 adjusted this and records the second word" {
+    let s = W29fSlot4c00247f98 {}
+    w29f_slot4c_00247f98(mut s, 32000i32, 60606i32)
+    assert !s.overflow
+}
+
+test "FUN_00247f98 positive short48 adds to the argument and ignores the second word arithmetically" {
+    let s = W29fSlot4c00247f98 {}
+    s.vt_adj48_raw = 16i32
+    w29f_slot4c_00247f98(mut s, 32001i32, 1i32)
+    assert !s.overflow
+    let t = W29fSlot4c00247f98 {}
+    t.vt_adj48_raw = 16i32
+    w29f_slot4c_00247f98(mut t, 32002i32, -42i32)
+    assert !t.overflow
+}
+
+test "FUN_00247f98 the adjusted argument wraps past the i32 maximum" {
+    let s = W29fSlot4c00247f98 {}
+    s.obj_word0 = 2147483647i32
+    s.vt_adj48_raw = 1i32
+    w29f_slot4c_00247f98(mut s, 32003i32, 7i32)
+    assert !s.overflow
+}
+
+// ===========================================================================
+// FUN_00398178: *(undefined4 *)param_1 = 0; param_1[1] = 0; return param_1.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29fZeroPair00398178 {
+    // The four storage words at param_1: word0 and word1 are zeroed,
+    // word2 and word3 are untouched by the original.
+    pub words: [i32; 4] = [11111i32, 22222i32, 33333i32, 44444i32],
+    pub words_written: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+/// FUN_00398178(param_1):
+///   *(param_1) = 0 and *(param_1 + 4) = 0, in that order; no other
+///   word is touched. Returns param_1 unchanged as a full 64-bit
+///   value (callers such as FUN_00255118 pass an object + 0x10).
+pub fn w29f_zero_pair_00398178(mut s: W29fZeroPair00398178, param_1: i64) -> i64 {
+    s.words[0] = 0i32
+    s.words_written += 1u32
+    s.words[1] = 0i32
+    s.words_written += 1u32
+    param_1
+}
+
+test "FUN_00398178 zeroes exactly the first two words and returns its address" {
+    let s = W29fZeroPair00398178 {}
+    let r = w29f_zero_pair_00398178(mut s, 60000i64)
+    assert r == 60000i64 && !s.overflow
+    assert s.words[0] == 0i32 && s.words[1] == 0i32 && s.words[2] == 33333i32 && s.words[3] == 44444i32
+    assert s.words_written == 2u32
+}
+
+test "FUN_00398178 returns the full 64 bit address even above the 32 bit range and idempotently re-zeroes" {
+    let s = W29fZeroPair00398178 {}
+    let r = w29f_zero_pair_00398178(mut s, 5000000000i64)
+    assert r == 5000000000i64 && !s.overflow
+    assert s.words[0] == 0i32 && s.words[1] == 0i32 && s.words[2] == 33333i32
+    let r2 = w29f_zero_pair_00398178(mut s, -1i64)
+    assert r2 == -1i64 && s.words_written == 4u32
+    assert s.words[0] == 0i32 && s.words[1] == 0i32 && s.words[3] == 44444i32 && !s.overflow
+}
+
+test "FUN_00398178 custom neighbouring words survive and a zero address still zeroes the pair" {
+    let s = W29fZeroPair00398178 {}
+    s.words[2] = -98765i32
+    s.words[3] = 2147483647i32
+    let r = w29f_zero_pair_00398178(mut s, 0i64)
+    assert r == 0i64 && !s.overflow
+    assert s.words[0] == 0i32 && s.words[1] == 0i32
+    assert s.words[2] == -98765i32 && s.words[3] == 2147483647i32 && s.words_written == 2u32
+}

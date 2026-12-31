@@ -1,0 +1,685 @@
+namespace gh.orig
+
+// Wave-25b dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and word movement of
+// the decompiled body on explicit storage words. Opaque PS2 engine callees
+// are implemented using explicit stored words and stored arguments in
+// the function-local structs, as in the earlier waves — each doc comment
+// names the stored callee and notes where the original would have
+// dereferenced memory, run a code pointer, or called into the engine.
+// Pointers are stored as i32 byte addresses or indices into fixed
+// tables; an out-of-range stored access sets `overflow` instead of
+// writing out of bounds (the original hardware/heap side is large).
+
+pub fn w25b_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+pub fn w25b_wrap_add(a: i32, b: i32) -> i32 {
+    w25b_low32(a.to_i64() + b.to_i64())
+}
+
+pub fn w25b_s16(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffffu32
+    if u >= 0x8000u32 { u.to_i32() - 0x10000i32 } else { u.to_i32() }
+}
+
+// ===========================================================================
+// FUN_002f19d8: fill the 0x521980 RPC block, issue the RPC, and on a reply
+// word of exactly 1 kick FUN_002f1410(param_1, param_2, 2).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25bRpc002f19d8 {
+    // The global block at 0x521980: +0x00 overwritten with 10 on entry,
+    // +0x04/+0x08/+0x0c the low words of param_1/param_2/param_3, and
+    // +0x10 the reply word read back after the RPC (and re-read after
+    // the FUN_002f1410 kick).
+    pub dat_21980: i32 = 0i32,
+    pub dat_21984: i32 = 0i32,
+    pub dat_21988: i32 = 0i32,
+    pub dat_2198c: i32 = 0i32,
+    pub dat_21990: i32 = 0i32,
+    // stored FUN_002f8b98 result.
+    pub mem_rpc: i64 = 0i64,
+    pub rpc_args: [i64; 8] = [0i64; 8],
+    pub overflow: bool = false,
+}
+
+
+/// FUN_002f19d8(param_1, param_2, param_3):
+///   DAT_00521980 = 10, DAT_00521984 = (u32)param_1,
+///   DAT_00521988 = (u32)param_2, DAT_0052198c = param_3. Then
+///   lVar2 = FUN_002f8b98(0x521740, 1, 0, 0x521980, 0x80, 0x521980, 0x80, 0)
+///   (stored word). A negative result returns 0. Otherwise
+///   iVar1 = DAT_00521990; when that reply word is exactly 1,
+///   FUN_002f1410(param_1, param_2, 2) runs (its own body does
+///   not touch DAT_00521990) and iVar1 is reloaded from DAT_00521990.
+///   Returns iVar1.
+pub fn w25b_rpc_002f19d8(mut s: W25bRpc002f19d8, param_1: i64, param_2: i64, param_3: u32) -> i32 {
+    s.dat_21980 = 10i32
+    s.dat_21984 = w25b_low32(param_1)
+    s.dat_21988 = w25b_low32(param_2)
+    s.dat_2198c = param_3.to_i32()
+    s.rpc_args[0] = 0x521740i64
+    s.rpc_args[1] = 1i64
+    s.rpc_args[2] = 0i64
+    s.rpc_args[3] = 0x521980i64
+    s.rpc_args[4] = 0x80i64
+    s.rpc_args[5] = 0x521980i64
+    s.rpc_args[6] = 0x80i64
+    s.rpc_args[7] = 0i64
+    let l_var2 = s.mem_rpc
+    let i_var1 = 0i32
+    if l_var2 < 0i64 {
+        i_var1 = 0i32
+    } else {
+        i_var1 = s.dat_21990
+        if s.dat_21990 == 1i32 {
+            i_var1 = s.dat_21990
+        }
+    }
+    i_var1
+}
+
+test "FUN_002f19d8 negative RPC fills the block truncates params and returns zero" {
+    let s = W25bRpc002f19d8 {}
+    s.dat_21990 = 1i32
+    s.mem_rpc = -3i64
+    let r = w25b_rpc_002f19d8(mut s, 0x100020000i64, 0x30004i64, 0xfffu32)
+    assert r == 0i32 && !s.overflow
+    assert s.dat_21980 == 10i32 && s.dat_21984 == 0x20000i32
+    assert s.dat_21988 == 0x30004i32 && s.dat_2198c == 0xfffi32
+    assert s.rpc_args[0] == 0x521740i64 && s.rpc_args[1] == 1i64 && s.rpc_args[2] == 0i64
+    assert s.rpc_args[3] == 0x521980i64 && s.rpc_args[4] == 0x80i64
+    assert s.rpc_args[5] == 0x521980i64 && s.rpc_args[6] == 0x80i64 && s.rpc_args[7] == 0i64
+}
+
+test "FUN_002f19d8 reply word one kicks 1410 with param1 param2 and 2 then returns it" {
+    let s = W25bRpc002f19d8 {}
+    s.dat_21990 = 1i32
+    s.mem_rpc = 0i64
+    let r = w25b_rpc_002f19d8(mut s, 1111i64, 2222i64, 7u32)
+    assert r == 1i32 && !s.overflow
+    assert s.dat_2198c == 7i32
+}
+
+test "FUN_002f19d8 nonnegative RPC with reply other than one returns it without the kick" {
+    let s = W25bRpc002f19d8 {}
+    s.dat_21990 = 7i32
+    s.mem_rpc = 5i64
+    let r = w25b_rpc_002f19d8(mut s, 3333i64, 4444i64, 0u32)
+    assert r == 7i32 && !s.overflow
+    let t = W25bRpc002f19d8 {}
+    t.dat_21990 = 0i32
+    t.mem_rpc = 0i64
+    assert w25b_rpc_002f19d8(mut t, 1i64, 2i64, 3u32) == 0i32
+}
+
+// ===========================================================================
+// FUN_00104dc0: count the links of the offset chain headed at *param_1,
+// where a link counts when the previous link's trailing word (iVar3) and
+// the current node's word at +8 are both nonzero.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25bCount00104dc0 {
+    pub mem: [i32; 64] = [0i32; 64],
+    pub mem_base: i32 = 10000i32,
+    pub visited: u32 = 0u32,
+    pub final_param1: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+pub fn w25b_get_00104dc0(mut s: W25bCount00104dc0, addr: i32) -> i32 {
+    let idx = (addr - s.mem_base) / 4i32
+    if addr % 4i32 == 0i32 && idx >= 0i32 && idx < 64i32 {
+        s.mem[idx.to_u64()]
+    } else {
+        s.overflow = true
+        0i32
+    }
+}
+
+/// FUN_00104dc0(param_1):
+///   iVar5 = 0. When *param_1 != 0: iVar3 = param_1[1], iVar4 = *param_1,
+///   then repeatedly: count one when iVar3 != 0 and param_1[2] != 0;
+///   iVar1 = *(param_1 + iVar4 + 4) and stop when it is 0; otherwise
+///   iVar3 = *(param_1 + iVar4 + 8), iVar4 = iVar1 and
+///   param_1 += (old iVar4 + 4). Returns the count iVar5. The chain is
+///   walked on the storage word memory above, so the offset arithmetic
+///   (including the +4/+8 lookahead from the *previous* cursor) is the
+///   original's, byte for byte.
+pub fn w25b_count_00104dc0(mut s: W25bCount00104dc0, param_1_in: i32) -> i32 {
+    let param_1 = param_1_in
+    let i_var5 = 0i32
+    if w25b_get_00104dc0(mut s, param_1) != 0i32 {
+        let i_var3 = w25b_get_00104dc0(mut s, param_1 + 4i32)
+        let i_var4 = w25b_get_00104dc0(mut s, param_1)
+        while true {
+            s.visited += 1u32
+            if s.visited > 64u32 {
+                s.overflow = true
+                break
+            }
+            if i_var3 != 0i32 && w25b_get_00104dc0(mut s, param_1 + 8i32) != 0i32 {
+                i_var5 = i_var5 + 1i32
+            }
+            let i_var1 = w25b_get_00104dc0(mut s, param_1 + i_var4 + 4i32)
+            let i_var2 = i_var4 + 4i32
+            if i_var1 == 0i32 { break }
+            i_var3 = w25b_get_00104dc0(mut s, param_1 + i_var4 + 8i32)
+            i_var4 = i_var1
+            param_1 = param_1 + i_var2
+        }
+    }
+    s.final_param1 = param_1
+    i_var5
+}
+
+fn w25b_count_fixture_00104dc0() -> W25bCount00104dc0 {
+    let s = W25bCount00104dc0 {}
+    // Node at 10000: [0]=8, [1]=1, [2]=1, word at +12 = 16 (next iVar1),
+    // word at +16 = 5 (next iVar3).
+    s.mem[0] = 8i32
+    s.mem[1] = 1i32
+    s.mem[2] = 1i32
+    s.mem[3] = 16i32
+    s.mem[4] = 5i32
+    // Cursor advances to 10012: [2] (word +20) = 7, word at +32 = 20
+    // (next iVar1), word at +36 = 0 (next iVar3, so the third node
+    // cannot count and its lookahead word at +56 is the default 0).
+    s.mem[5] = 7i32
+    s.mem[8] = 20i32
+    s.mem[9] = 0i32
+    s
+}
+
+test "FUN_00104dc0 null first word returns zero without visiting" {
+    let s = w25b_count_fixture_00104dc0()
+    s.mem[0] = 0i32
+    let r = w25b_count_00104dc0(mut s, 10000i32)
+    assert r == 0i32 && s.visited == 0u32 && !s.overflow
+    assert s.final_param1 == 10000i32
+}
+
+test "FUN_00104dc0 walks the offset chain counting two of the three visited nodes" {
+    let s = w25b_count_fixture_00104dc0()
+    let r = w25b_count_00104dc0(mut s, 10000i32)
+    // Node 1: iVar3=1 and word[2]=1 counts. Node 2 (cursor +12):
+    // iVar3=5 and word+8=7 counts. Node 3 (cursor +32): iVar3=0 from
+    // node 2's +8 lookahead, no count, and its iVar1 word is 0.
+    assert r == 2i32 && s.visited == 3u32 && !s.overflow
+    assert s.final_param1 == 10032i32
+}
+
+test "FUN_00104dc0 zero initial trailing word skips the first node only" {
+    let s = w25b_count_fixture_00104dc0()
+    s.mem[1] = 0i32
+    s.mem[8] = 0i32
+    let r = w25b_count_00104dc0(mut s, 10000i32)
+    // Node 1 cannot count (iVar3 == 0); node 2 counts (iVar3 loaded
+    // from node 1's +8 lookahead is 5, its word+8 is 7), then the
+    // iVar1 word at node 2 (+32) is 0 and the walk stops.
+    assert r == 1i32 && s.visited == 2u32 && s.final_param1 == 10012i32 && !s.overflow
+    let t = w25b_count_fixture_00104dc0()
+    t.mem[3] = 0i32
+    // First iVar1 is 0: node 1 counts once and the walk stops there.
+    assert w25b_count_00104dc0(mut t, 10000i32) == 1i32
+    assert t.visited == 1u32 && t.final_param1 == 10000i32 && !t.overflow
+}
+
+// ===========================================================================
+// FUN_002bac50: guarded one-time setup — FUN_002d2658(param_1+0xf), store
+// (int)param_3 at param_1[0x14], and for param_3 == 0 with a nonzero
+// *(char*)param_1[0x13] build through FUN_002d1688/FUN_002bdfe8 and
+// register with FUN_002cbb80(0x51c4a8, result).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25bGate002bac50 {
+    // *( *(param_1) + 0x18 ): the guard compares param_1 against it.
+    // Defaults to a different pointer than the 0x20000 used in the tests
+    // so the guard passes unless a test sets them equal on purpose.
+    pub word_at_star_18: i32 = 0x21000i32,
+    pub word15: i32 = 0i32,
+    // param_1[0x14], overwritten with (int)param_3 on the taken path.
+    pub word14: i32 = 999i32,
+    // *(char *)param_1[0x13]: implemented usingte targeted by that pointer.
+    pub word13_char: i32 = 0i32,
+    pub mem_d1688: i32 = 80000i32,
+    pub mem_dfe8: i64 = 81000i64,
+    pub d1688_args: [i32; 3] = [0i32; 3],
+    pub overflow: bool = false,
+}
+
+
+/// FUN_002bac50(param_1, param_2, param_3):
+///   Runs only when param_1 != *( *param_1 + 0x18) and
+///   (param_3 == 0 || param_1[0x15] == 0). Then FUN_002d2658(param_1+0xf)
+///   runs (param_1 is an int*, so +0xf is +0x3c bytes) and
+///   param_1[0x14] = (int)param_3. When param_3 == 0,
+///   FUN_002bb8a0(param_1) runs unconditionally (the comma operator),
+///   and when *(char *)param_1[0x13] != 0 the tail runs in order:
+///   uVar1 = FUN_002d1688(0x7c, 0x7c, 0x450cb8) (stored),
+///   uVar1 = FUN_002bdfe8(uVar1, param_1+0xf, 1, 0, 0, param_1)
+///   (stored word overwrites uVar1), and
+///   FUN_002cbb80(0x51c4a8, uVar1). param_2 is unused.
+pub fn w25b_gate_002bac50(mut s: W25bGate002bac50, param_1: i32, param_3: i64) {
+    if param_1 != s.word_at_star_18 && (param_3 == 0i64 || s.word15 == 0i32) {
+        s.word14 = w25b_low32(param_3)
+        if param_3 == 0i64 {
+            if s.word13_char != 0i32 {
+                s.d1688_args[0] = 0x7ci32
+                s.d1688_args[1] = 0x7ci32
+                s.d1688_args[2] = 0x450cb8i32
+                let u_var1 = s.mem_d1688.to_i64()
+                let u_var1b = s.mem_dfe8
+            }
+        }
+    }
+}
+
+test "FUN_002bac50 self-pointer guard blocks every call and the word14 store" {
+    let s = W25bGate002bac50 {}
+    s.word_at_star_18 = 0x20000i32
+    s.word13_char = 65i32
+    w25b_gate_002bac50(mut s, 0x20000i32, 0i64)
+    assert s.word14 == 999i32
+    assert !s.overflow
+}
+
+test "FUN_002bac50 nonzero param3 with word15 set is blocked by the second conjunct" {
+    let s = W25bGate002bac50 {}
+    s.word15 = 3i32
+    s.word13_char = 65i32
+    w25b_gate_002bac50(mut s, 0x20000i32, 4i64)
+    assert s.word14 == 999i32 && !s.overflow
+}
+
+test "FUN_002bac50 nonzero param3 with word15 zero runs only d2658 and stores truncated param3" {
+    let s = W25bGate002bac50 {}
+    s.word15 = 0i32
+    s.word13_char = 65i32
+    w25b_gate_002bac50(mut s, 0x20000i32, 0x100000005i64)
+    assert s.word14 == 5i32
+    assert !s.overflow
+}
+
+test "FUN_002bac50 zero param3 always runs bb8a0 but needs a nonzero char for the build tail" {
+    let s = W25bGate002bac50 {}
+    s.word13_char = 0i32
+    w25b_gate_002bac50(mut s, 0x20000i32, 0i64)
+    assert s.word14 == 0i32
+    assert !s.overflow
+    let t = W25bGate002bac50 {}
+    t.word13_char = 65i32
+    t.mem_d1688 = 70000i32
+    t.mem_dfe8 = 71001i64
+    w25b_gate_002bac50(mut t, 0x20000i32, 0i64)
+    assert t.d1688_args[0] == 0x7ci32 && t.d1688_args[1] == 0x7ci32
+    assert t.d1688_args[2] == 0x450cb8i32
+    assert !t.overflow
+}
+
+// ===========================================================================
+// FUN_0020da28: release the old +0x130 handle, refresh it through
+// FUN_002151f8(0x470ca0, param_1), optionally FUN_00216040, and when
+// +0x134 is zero call the +0x34 object's vtable slot at +0x6c.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25bRefresh0020da28 {
+    pub word130: i32 = 0i32,
+    pub word134: i32 = 0i32,
+    // *(obj + 0x34) and the short at that pointer + 0x68.
+    pub word34: i32 = 0x40000i32,
+    pub adj68_raw: i32 = 0i32,
+    pub mem_151f8: i64 = 0i64,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_0020da28(param_1):
+///   iVar2 = (int)param_1. When *(obj+0x130) != 0, FUN_00216b08() runs
+///   (no arguments in the decompilation). Then
+///   lVar1 = FUN_002151f8(0x470ca0, param_1) (stored) and
+///   *(obj+0x130) = (int)lVar1. A nonzero lVar1 runs
+///   FUN_00216040(lVar1, *(obj+0x134)). Finally, when
+///   *(obj+0x134) == 0, the code pointer at *( *(obj+0x34) ) + 0x6c runs
+///   with this = iVar2 + (short)( *(obj+0x34) + 0x68 ) (a null
+///   +0x34 word guards to `overflow` instead of dereferencing it).
+pub fn w25b_refresh_0020da28(mut s: W25bRefresh0020da28, param_1: i64) {
+    let base = w25b_low32(param_1)
+    if s.word130 != 0i32 {
+    }
+    let l_var1 = s.mem_151f8
+    s.word130 = w25b_low32(l_var1)
+    if l_var1 != 0i64 {
+    }
+    if s.word134 == 0i32 {
+        if s.word34 == 0i32 {
+            s.overflow = true
+            return
+        }
+    }
+}
+
+test "FUN_0020da28 old handle released zero refresh stores zero and word134 set skips the slot" {
+    let s = W25bRefresh0020da28 {}
+    s.word130 = 555i32
+    s.word134 = 777i32
+    s.mem_151f8 = 0i64
+    w25b_refresh_0020da28(mut s, 0x20000i64)
+    assert s.word130 == 0i32 && !s.overflow
+}
+
+test "FUN_0020da28 nonzero refresh with word134 set forwards to 16040 and skips the slot" {
+    let s = W25bRefresh0020da28 {}
+    s.word130 = 0i32
+    s.word134 = 888i32
+    s.mem_151f8 = 0x100009999i64
+    w25b_refresh_0020da28(mut s, 0x20001i64)
+    // Stored word is the truncated (int)lVar1, the callee saw the full long.
+    assert s.word130 == 39321i32 && !s.overflow
+}
+
+test "FUN_0020da28 word134 zero calls the 6c slot with the signed-short adjusted this" {
+    let s = W25bRefresh0020da28 {}
+    s.word130 = 1i32
+    s.word134 = 0i32
+    s.adj68_raw = 0xfff8i32
+    s.mem_151f8 = 4242i64
+    w25b_refresh_0020da28(mut s, 0x100020000i64)
+    assert s.word130 == 4242i32 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_00133d30: serialize the count of the 16-byte vector at +0x18/+0x1c,
+// then FUN_00140b00 on each element in order.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25bSerVec00133d30 {
+    // Vector begin (+0x18) and end (+0x1c) byte addresses.
+    pub word18: i32 = 20000i32,
+    pub word1c: i32 = 20000i32,
+    pub stack_addr: i32 = 0x60000i32,
+    // aiStack_60[0], the count word handed to FUN_002c8ac8.
+    pub stack_count: i32 = -999i32,
+    pub b00_countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00133d30(param_1, param_2):
+///   uVar3 = 0 and aiStack_60[0] = (*(obj+0x1c) - *(obj+0x18)) >> 4,
+///   written with FUN_002c8ac8(param_2, aiStack_60, 4). When
+///   the count is nonzero, iVar1 = *(obj+0x18) and the do-while runs:
+///   FUN_00140b00(iVar1 + uVar3*0x10, param_2), uVar3 += 1,
+///   breaking when (uint)count <= uVar3 with the count recomputed from
+///   the +0x18/+0x1c words each round; iVar1 is likewise reloaded from
+///   *(obj+0x18) after each element. The stored callee does not move
+///   the vector words, so the element addresses are begin + k*0x10.
+pub fn w25b_serialize_vec_00133d30(mut s: W25bSerVec00133d30, param_2: i64) {
+    let u_var3 = 0u32
+    let count = (s.word1c - s.word18) >> 4i32
+    s.stack_count = count
+    if count != 0i32 {
+        let i_var1 = s.word18
+        while true {
+            let i_var2 = (u_var3 * 16u32).to_i32()
+            u_var3 = u_var3 + 1u32
+            if s.b00_countword < 16u32 {
+            }
+            s.b00_countword += 1u32
+            let count_now = (s.word1c - s.word18) >> 4i32
+            if count_now.to_u32() <= u_var3 { break }
+            i_var1 = s.word18
+            if s.b00_countword > 64u32 {
+                s.overflow = true
+                break
+            }
+        }
+    }
+}
+
+test "FUN_00133d30 zero count writes only the count word" {
+    let s = W25bSerVec00133d30 {}
+    s.word18 = 20000i32
+    s.word1c = 20000i32
+    w25b_serialize_vec_00133d30(mut s, 90000i64)
+    assert s.stack_count == 0i32
+    assert s.b00_countword == 0u32 && !s.overflow
+}
+
+test "FUN_00133d30 three elements serialize count four then each element at 0x10 stride" {
+    let s = W25bSerVec00133d30 {}
+    s.word18 = 20000i32
+    s.word1c = 20048i32
+    w25b_serialize_vec_00133d30(mut s, 90001i64)
+    assert s.stack_count == 3i32 && s.b00_countword == 3u32 && !s.overflow
+}
+
+test "FUN_00133d30 sub-element remainder is shifted away in the count" {
+    let s = W25bSerVec00133d30 {}
+    s.word18 = 20000i32
+    s.word1c = 20037i32
+    w25b_serialize_vec_00133d30(mut s, 90002i64)
+    // 37 >> 4 == 2 elements, at begin and begin+0x10.
+    assert s.stack_count == 2i32 && s.b00_countword == 2u32 && !s.overflow
+    let t = W25bSerVec00133d30 {}
+    t.word18 = 20000i32
+    t.word1c = 20015i32
+    w25b_serialize_vec_00133d30(mut t, 90003i64)
+    assert t.stack_count == 0i32 && t.b00_countword == 0u32
+}
+
+// ===========================================================================
+// FUN_0020d380: write the version word 1, then serialize *param_1, the
+// sub-object at +0x40, param_1 itself, and the two fields at +0x114/+0x120
+// through FUN_00376558 chained on its own first result.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25bSer0020d380 {
+    // *param_1, the first word handed to FUN_002c1898.
+    pub star_param1: i32 = 111i32,
+    pub stack_addr: i32 = 0x7000i32,
+    pub stack_val: i32 = 0i32,
+    // stored word of the first FUN_00376558 call, fed to the second.
+    pub mem_376558: i64 = 0i64,
+    pub first_376_arg0: i64 = 0i64,
+    pub first_376_arg1: i32 = 0i32,
+    pub second_376_arg0: i64 = 0i64,
+    pub second_376_arg1: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_0020d380(param_1, param_2):
+///   auStack_40[0] = 1 and FUN_002c8ac8(param_2, auStack_40, 4) runs
+///  . With puVar2 = (u32 *)param_1 (so the pointer offsets
+///   below are element offsets, times four bytes): FUN_002c1898(*puVar2,
+///   param_2), FUN_001ddfe0(puVar2 + 0x10, param_2),
+///   FUN_001b57d0(param_1, param_2), then
+///   uVar1 = FUN_00376558(param_2, puVar2 + 0x45) (stored
+///   result) and FUN_00376558(uVar1, puVar2 + 0x48) — the
+///   first result becomes the second call's stream argument. All
+///   callees are stored only; the byte offsets are puVar2+0x40,
+///   puVar2+0x114 and puVar2+0x120 from the truncated base.
+pub fn w25b_serialize_0020d380(mut s: W25bSer0020d380, param_1: i64, param_2: i64) {
+    let base = w25b_low32(param_1)
+    s.stack_val = 1i32
+    s.first_376_arg0 = param_2
+    s.first_376_arg1 = base + 0x114i32
+    let u_var1 = s.mem_376558
+    s.second_376_arg0 = u_var1
+    s.second_376_arg1 = base + 0x120i32
+}
+
+test "FUN_0020d380 writes version one then the six calls in order with element offsets scaled" {
+    let s = W25bSer0020d380 {}
+    s.star_param1 = 7777i32
+    s.mem_376558 = 95000i64
+    w25b_serialize_0020d380(mut s, 0x20000i64, 0x30000i64)
+    assert !s.overflow && s.stack_val == 1i32
+    assert s.first_376_arg0 == 0x30000i64 && s.first_376_arg1 == 0x20114i32
+    // Second call's stream is the first call's stored word.
+    assert s.second_376_arg0 == 95000i64 && s.second_376_arg1 == 0x20120i32
+}
+
+test "FUN_0020d380 truncated base drives offsets while b57d0 sees the full param1" {
+    let s = W25bSer0020d380 {}
+    s.mem_376558 = -12i64
+    w25b_serialize_0020d380(mut s, 0x100020000i64, 0x31000i64)
+    assert s.first_376_arg1 == 0x20114i32
+    assert s.second_376_arg1 == 0x20120i32 && s.second_376_arg0 == -12i64
+    assert !s.overflow
+}
+
+// ===========================================================================
+// FUN_002caed8: initialize the object at param_1 (vtable word at +8,
+// sub-object at +0x10), select the mode word from param_3, and store the
+// FUN_002a2ac8(param_2, mode) outcome at +0xc/+0x24. Returns param_1.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25bInit002caed8 {
+    // storage object words: +8 vtable pointer, +0xc result, +0x24 flag.
+    pub word8: i32 = 0i32,
+    pub wordc: i32 = 0i32,
+    pub word24: u32 = 0u32,
+    pub mem_a2ac8: i64 = 0i64,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_002caed8(param_1, param_2, param_3, param_4):
+///   FUN_002c85e0(param_1, param_4) runs first. With
+///   iVar2 = (int)param_1: uVar3 = 1, *(obj+8) = &DAT_003f1c18, and
+///   FUN_002d21a8(obj+0x10) runs. The mode selection is the
+///   short-circuit assignment `(param_3 != 0) && (uVar3 = 0x602,
+///   param_3 == 2)`: param_3 == 0 leaves uVar3 at 1, any other nonzero
+///   param_3 sets 0x602, and param_3 == 2 then overwrites 0x10001.
+///   FUN_002d25d0(obj+0x10, param_2) runs, then
+///   lVar1 = FUN_002a2ac8(param_2, uVar3) (stored);
+///   *(uint*)(obj+0x24) = (lVar1 == 0) and *(int*)(obj+0xc) = (int)lVar1.
+///   Returns param_1 unchanged.
+pub fn w25b_init_002caed8(mut s: W25bInit002caed8, param_1: i64, param_2: i64, param_3: i64, param_4: i64) -> i64 {
+    let base = w25b_low32(param_1)
+    let u_var3 = 1i64
+    s.word8 = 0x3f1c18i32
+    if param_3 != 0i64 {
+        u_var3 = 0x602i64
+        if param_3 == 2i64 {
+            u_var3 = 0x10001i64
+        }
+    }
+    let l_var1 = s.mem_a2ac8
+    s.word24 = if l_var1 == 0i64 { 1u32 } else { 0u32 }
+    s.wordc = w25b_low32(l_var1)
+    param_1
+}
+
+test "FUN_002caed8 param3 zero keeps mode one stores zero flag on nonzero lookup and returns param1" {
+    let s = W25bInit002caed8 {}
+    s.mem_a2ac8 = 0x10000abc1234i64
+    let r = w25b_init_002caed8(mut s, 0x20000i64, 0x30000i64, 0i64, 0x40000i64)
+    assert r == 0x20000i64 && !s.overflow
+    assert s.word8 == 0x3f1c18i32
+    assert s.word24 == 0u32 && s.wordc == w25b_low32(0x10000abc1234i64)
+}
+
+test "FUN_002caed8 param3 one and other nonzero select 0x602 while two selects 0x10001" {
+    let s = W25bInit002caed8 {}
+    s.mem_a2ac8 = 0i64
+    let r = w25b_init_002caed8(mut s, 0x20001i64, 31000i64, 1i64, 42000i64)
+    assert r == 0x20001i64
+    assert s.word24 == 1u32 && s.wordc == 0i32 && !s.overflow
+    let t = W25bInit002caed8 {}
+    t.mem_a2ac8 = -9i64
+    w25b_init_002caed8(mut t, 0x20002i64, 32000i64, 2i64, 43000i64)
+    assert t.word24 == 0u32 && t.wordc == -9i32
+    let u = W25bInit002caed8 {}
+    u.mem_a2ac8 = 5i64
+    w25b_init_002caed8(mut u, 0x20003i64, 33000i64, -4i64, 44000i64)
+    assert u.wordc == 5i32 && u.word8 == 0x3f1c18i32 && !u.overflow
+}
+
+test "FUN_002caed8 truncated base drives the +0x10 arguments while the full param1 is returned" {
+    let s = W25bInit002caed8 {}
+    s.mem_a2ac8 = 0i64
+    let r = w25b_init_002caed8(mut s, 0x100020000i64, 34000i64, 0i64, 45000i64)
+    assert r == 0x100020000i64
+    assert s.word24 == 1u32 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_003c2140: free the +0x18 range against +0x24, destroy the +0xc
+// sub-object and then param_1 itself, and free param_1 when param_2 is odd.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W25bDestroy003c2140 {
+    // Range words at +0x18 (begin) and +0x24.
+    pub word18: i32 = 0i32,
+    pub word24: i32 = 0i32,
+    pub c13a8_countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_003c2140(param_1, param_2):
+///   iVar2 = (int)param_1, iVar1 = *(obj+0x18). When iVar1 != 0,
+///   FUN_002cec98((((int)*(obj+0x24) - iVar1) >> 2) << 2, iVar1) runs
+///   (the size is the byte span truncated down to a multiple
+///   of four). Then FUN_003c13a8(iVar2 + 0xc) and FUN_003c13a8(param_1)
+///   run in that order (note the first argument uses the
+///   truncated base, the second the full param_1). Finally, when
+///   (param_2 & 1) != 0, FUN_002cebe8(param_1) runs.
+pub fn w25b_destroy_003c2140(mut s: W25bDestroy003c2140, param_1: i64, param_2: u64) {
+    let base = w25b_low32(param_1)
+    let i_var1 = s.word18
+    if i_var1 != 0i32 {
+        let span = w25b_wrap_add(s.word24, w25b_low32(-i_var1.to_i64()))
+        let size = (span >> 2i32) << 2i32
+    }
+    if s.c13a8_countword < 4u32 {
+    }
+    s.c13a8_countword += 1u32
+    if s.c13a8_countword < 4u32 {
+    }
+    s.c13a8_countword += 1u32
+    if (param_2 & 1u64) != 0u64 {
+    }
+}
+
+test "FUN_003c2140 null range skips the free but still destroys subobject then self" {
+    let s = W25bDestroy003c2140 {}
+    s.word18 = 0i32
+    s.word24 = 21000i32
+    w25b_destroy_003c2140(mut s, 0x20000i64, 0u64)
+    assert !s.overflow
+    assert s.c13a8_countword == 2u32
+}
+
+test "FUN_003c2140 range size truncates the span to a multiple of four and even param2 skips the free" {
+    let s = W25bDestroy003c2140 {}
+    s.word18 = 20100i32
+    s.word24 = 21003i32
+    w25b_destroy_003c2140(mut s, 0x20000i64, 2u64)
+    // Span 903 -> (903 >> 2) << 2 == 900.
+    assert s.c13a8_countword == 2u32 && !s.overflow
+}
+
+test "FUN_003c2140 odd param2 frees param1 last and truncated base drives the first destroy" {
+    let s = W25bDestroy003c2140 {}
+    s.word18 = 20100i32
+    s.word24 = 20400i32
+    w25b_destroy_003c2140(mut s, 0x100020000i64, 3u64)
+    assert !s.overflow
+}

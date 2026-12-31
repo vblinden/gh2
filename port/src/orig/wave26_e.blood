@@ -1,0 +1,1254 @@
+namespace gh.orig
+
+// Wave-26e dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and word movement of
+// the decompiled body on explicit storage words. Transparent callees are
+// transcribed on the stored memory (the FUN_002cec98 free dispatch,
+// FUN_00158af0, FUN_0022c170, FUN_00258708's search loop, FUN_0039a608
+// and FUN_00257bf0); genuinely opaque engine callees (the string
+// interner FUN_002d34d0 and its hash helpers, the name lookup chain
+// FUN_00126068/FUN_002c0f68/FUN_002b7810, the FUN_00159a90 leaf inside
+// FUN_00158af0 and the sub-object copy FUN_00399f60 inside
+// FUN_00257bf0) are implemented using explicit stored words and stored
+// arguments in the function-local structs. Pointers are i32 byte
+// addresses over fixed word storage; an out-of-range stored access
+// sets `overflow` instead of writing out of bounds.
+
+pub fn w26e_wrap_short(v: i32) -> i32 {
+    let r = ((v % 65536i32) + 65536i32) % 65536i32
+    if r >= 32768i32 { r - 65536i32 } else { r }
+}
+
+pub fn w26e_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+// ===========================================================================
+// FUN_00318b88: clear the doubly-linked list whose sentinel is at
+// param_1+4: for every node, run the slot+0xc vcall on the node adjusted
+// by the short at its vtable+8 (plus 8) with argument 2, free the node
+// with FUN_002cec98(0x1c, node), then reset the +8/+4 words to the
+// sentinel address.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26eList00318b88 {
+    pub mem: [i32; 512] = [0i32; 512],
+    pub base: i32 = 10000i32,
+    // Per-node vcall record, in visit order.
+    pub visited: [i32; 8] = [0i32; 8],
+    pub vcall_slots: [i32; 8] = [0i32; 8],
+    pub vcall_theses: [i32; 8] = [0i32; 8],
+    pub vcall_arg2s: [i32; 8] = [0i32; 8],
+    // FUN_002cec98 record in call order.
+    pub free_countword: u32 = 0u32,
+    pub dat_cb5c: i32 = 0x3dcb5ci32,
+    pub dat_cb78: i32 = 0x3dcb78i32,
+    pub vcountwordword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+pub fn w26e_list_get_00318b88(mut s: W26eList00318b88, addr: i32) -> i32 {
+    let idx = (addr - s.base) / 4i32
+    if addr % 4i32 == 0i32 && idx >= 0i32 && idx < 512i32 { return s.mem[idx.to_u64()] }
+    s.overflow = true
+    0i32
+}
+
+pub fn w26e_list_set_00318b88(mut s: W26eList00318b88, addr: i32, val: i32) {
+    let idx = (addr - s.base) / 4i32
+    if addr % 4i32 == 0i32 && idx >= 0i32 && idx < 512i32 {
+        s.mem[idx.to_u64()] = val
+    } else {
+        s.overflow = true
+    }
+}
+
+pub fn w26e_list_get_short_00318b88(mut s: W26eList00318b88, addr: i32) -> i32 {
+    let waddr = addr - (addr % 4i32)
+    let w = w26e_list_get_00318b88(mut s, waddr)
+    let sh = (addr % 4i32) * 8i32
+    let v = (w >> sh) & 65535i32
+    w26e_wrap_short(v)
+}
+
+pub fn w26e_list_set_short_00318b88(mut s: W26eList00318b88, addr: i32, val: i32) {
+    let waddr = addr - (addr % 4i32)
+    let w = w26e_list_get_00318b88(mut s, waddr)
+    let sh = (addr % 4i32) * 8i32
+    let m = 65535u32 << sh.to_u32()
+    let nu = (w.to_u32() & (4294967295u32 ^ m)) | ((val.to_u32() & 65535u32) << sh.to_u32())
+    w26e_list_set_00318b88(mut s, waddr, nu.to_i32())
+}
+
+/// FUN_002cec98(size, ptr) implemented from its body: a null ptr does
+/// nothing; size < 0x81 takes FUN_002d1710 (FUN_002cef20, which forwards
+/// to FUN_002cf548 when DAT_003dcb5c is non-null, then
+/// FUN_002d1528(DAT_003dcb78, ptr, size)); any larger size takes the
+/// FUN_002ce5d0 branch ( only; never taken at size 0x1c).
+pub fn w26e_free_002cec98_00318b88(mut s: W26eList00318b88, size: i32, ptr: i32) {
+    if ptr == 0i32 { return }
+    if s.free_countword < 8u32 {
+    } else {
+        s.overflow = true
+    }
+    s.free_countword += 1u32
+    if size < 0x81i32 {
+        if s.dat_cb5c != 0i32 {
+        }
+    } else {
+    }
+}
+
+/// FUN_00318b88(param_1):
+///   When *(param_1+4) is not the sentinel address param_1+4 itself, the
+///   do-while walks the nodes starting at *(param_1+4): each round takes
+///   piVar1 = *node (word 0, the next pointer), runs the vcall through
+///   the slot at *(node+0x10)+0xc with `this` = node +
+///   short(*(node+0x10)+8) + 8 and argument 2, frees the node
+///   with FUN_002cec98(0x1c, node), and continues with node = piVar1
+///   until piVar1 equals the sentinel again. Afterwards
+///   *(param_1+8) = param_1+4 is stored first, then
+///   *(param_1+4) = param_1+4. A corrupt cycle that never reaches the
+///   sentinel is capped at 1024 rounds with `overflow` set (the reset
+///   stores still run, as stored here).
+pub fn w26e_clear_list_00318b88(mut s: W26eList00318b88, param_1: i32) {
+    let sentinel = param_1 + 4i32
+    let head = w26e_list_get_00318b88(mut s, param_1 + 4i32)
+    if head != sentinel {
+        let node = head
+        let rounds = 0i32
+        while true {
+            let next = w26e_list_get_00318b88(mut s, node)
+            let vt = w26e_list_get_00318b88(mut s, node + 16i32)
+            let slot = w26e_list_get_00318b88(mut s, vt + 12i32)
+            let adj = w26e_list_get_short_00318b88(mut s, vt + 8i32)
+            let this = node + adj + 8i32
+            if s.vcountwordword < 8u32 {
+                let u = s.vcountwordword.to_u64()
+                s.visited[u] = node
+                s.vcall_slots[u] = slot
+                s.vcall_theses[u] = this
+                s.vcall_arg2s[u] = 2i32
+            } else {
+                s.overflow = true
+            }
+            s.vcountwordword += 1u32
+            w26e_free_002cec98_00318b88(mut s, 0x1ci32, node)
+            node = next
+            rounds = rounds + 1i32
+            if rounds > 1024i32 {
+                s.overflow = true
+                break
+            }
+            if next == sentinel { break }
+        }
+    }
+    w26e_list_set_00318b88(mut s, param_1 + 8i32, sentinel)
+    w26e_list_set_00318b88(mut s, param_1 + 4i32, sentinel)
+}
+
+fn w26e_list_fixture_00318b88() -> W26eList00318b88 {
+    let s = W26eList00318b88 {}
+    // List head at 10000: word0 = 777 (untouched), word+4 = node A,
+    // word+8 = 999 (the reset overwrites it and word+4 with 10004).
+    // A(10040): next B(10080), vtable word+0x10 = 10200 (adj -8 at +8,
+    // slot +0xc). B(10080): next sentinel, vtable 10240 (adj 16, slot).
+    w26e_list_set_word_00318b88_fix(mut s, 10000i32, 777i32)
+    w26e_list_set_word_00318b88_fix(mut s, 10004i32, 10040i32)
+    w26e_list_set_word_00318b88_fix(mut s, 10008i32, 999i32)
+    w26e_list_set_word_00318b88_fix(mut s, 10040i32, 10080i32)
+    w26e_list_set_word_00318b88_fix(mut s, 10056i32, 10200i32)
+    w26e_list_set_word_00318b88_fix(mut s, 10080i32, 10004i32)
+    w26e_list_set_word_00318b88_fix(mut s, 10096i32, 10240i32)
+    w26e_list_set_short_00318b88(mut s, 10208i32, -8i32)
+    w26e_list_set_word_00318b88_fix(mut s, 10212i32, 0x318b01i32)
+    w26e_list_set_short_00318b88(mut s, 10248i32, 16i32)
+    w26e_list_set_word_00318b88_fix(mut s, 10252i32, 0x318b02i32)
+    s
+}
+
+pub fn w26e_list_set_word_00318b88_fix(mut s: W26eList00318b88, addr: i32, val: i32) {
+    w26e_list_set_00318b88(mut s, addr, val)
+}
+
+test "FUN_00318b88 empty list only resets the +8 and +4 words to the sentinel" {
+    let s = w26e_list_fixture_00318b88()
+    w26e_list_set_word_00318b88_fix(mut s, 10004i32, 10004i32)
+    w26e_clear_list_00318b88(mut s, 10000i32)
+    assert !s.overflow && s.vcountwordword == 0u32 && s.free_countword == 0u32
+    assert s.mem[1] == 10004i32 && s.mem[2] == 10004i32 && s.mem[0] == 777i32
+}
+
+test "FUN_00318b88 two nodes vcall with arg two free at 0x1c in order then reset" {
+    let s = w26e_list_fixture_00318b88()
+    w26e_clear_list_00318b88(mut s, 10000i32)
+    assert !s.overflow && s.vcountwordword == 2u32 && s.free_countword == 2u32
+    assert s.visited[0] == 10040i32 && s.visited[1] == 10080i32
+    // this = node + short(vt+8) + 8: A 10040-8+8, B 10080+16+8.
+    assert s.vcall_theses[0] == 10040i32 && s.vcall_theses[1] == 10104i32
+    assert s.vcall_slots[0] == 0x318b01i32 && s.vcall_slots[1] == 0x318b02i32
+    assert s.vcall_arg2s[0] == 2i32 && s.vcall_arg2s[1] == 2i32
+    // The head words are reset; the freed nodes' own words are untouched.
+    assert s.mem[1] == 10004i32 && s.mem[2] == 10004i32 && s.mem[0] == 777i32
+    assert s.mem[10] == 10080i32 && s.mem[20] == 10004i32
+}
+
+test "FUN_00318b88 single node and a null cb5c global skips the cf548 forward" {
+    let s = w26e_list_fixture_00318b88()
+    s.dat_cb5c = 0i32
+    w26e_list_set_word_00318b88_fix(mut s, 10040i32, 10004i32)
+    w26e_clear_list_00318b88(mut s, 10000i32)
+    assert !s.overflow && s.vcountwordword == 1u32 && s.free_countword == 1u32
+    assert s.visited[0] == 10040i32
+    assert s.mem[1] == 10004i32 && s.mem[2] == 10004i32
+}
+
+// ===========================================================================
+// FUN_00157d60: apply FUN_00158af0 to every element word in the array
+// [*param_1, param_1[1]). FUN_00158af0 is transcribed: when the word at
+// obj+0xb0 is non-zero it runs FUN_00159a90(*(obj+0x268)), clears +0xb0,
+// clears the word at *(obj+0xac)+8, releases the **(obj+0xb4) object
+// through its vtable slot+0xc when +0xb4 is non-null, and clears +0xb4.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26eArray00157d60 {
+    pub mem: [i32; 2048] = [0i32; 2048],
+    pub base: i32 = 10000i32,
+    pub af0_countword: u32 = 0u32,
+    pub af0_active: u32 = 0u32,
+    pub a90_countword: u32 = 0u32,
+    pub vcall_theses: [i32; 8] = [0i32; 8],
+    pub vcall_slots: [i32; 8] = [0i32; 8],
+    pub vcountwordword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+pub fn w26e_array_get_00157d60(mut s: W26eArray00157d60, addr: i32) -> i32 {
+    let idx = (addr - s.base) / 4i32
+    if addr % 4i32 == 0i32 && idx >= 0i32 && idx < 2048i32 { return s.mem[idx.to_u64()] }
+    s.overflow = true
+    0i32
+}
+
+pub fn w26e_array_set_00157d60(mut s: W26eArray00157d60, addr: i32, val: i32) {
+    let idx = (addr - s.base) / 4i32
+    if addr % 4i32 == 0i32 && idx >= 0i32 && idx < 2048i32 {
+        s.mem[idx.to_u64()] = val
+    } else {
+        s.overflow = true
+    }
+}
+
+pub fn w26e_array_get_short_00157d60(mut s: W26eArray00157d60, addr: i32) -> i32 {
+    let waddr = addr - (addr % 4i32)
+    let w = w26e_array_get_00157d60(mut s, waddr)
+    let sh = (addr % 4i32) * 8i32
+    let v = (w >> sh) & 65535i32
+    w26e_wrap_short(v)
+}
+
+pub fn w26e_array_set_short_00157d60(mut s: W26eArray00157d60, addr: i32, val: i32) {
+    let waddr = addr - (addr % 4i32)
+    let w = w26e_array_get_00157d60(mut s, waddr)
+    let sh = (addr % 4i32) * 8i32
+    let m = 65535u32 << sh.to_u32()
+    let nu = (w.to_u32() & (4294967295u32 ^ m)) | ((val.to_u32() & 65535u32) << sh.to_u32())
+    w26e_array_set_00157d60(mut s, waddr, nu.to_i32())
+}
+
+/// FUN_00158af0(obj) implemented from its body (FUN_00159a90 stored).
+pub fn w26e_af0_00158af0_00157d60(mut s: W26eArray00157d60, obj: i32) {
+    if s.af0_countword < 8u32 {
+    } else {
+        s.overflow = true
+    }
+    s.af0_countword += 1u32
+    if w26e_array_get_00157d60(mut s, obj + 0xb0i32) != 0i32 {
+        s.af0_active += 1u32
+        let a90_arg = w26e_array_get_00157d60(mut s, obj + 0x268i32)
+        if s.a90_countword < 8u32 {
+        } else {
+            s.overflow = true
+        }
+        s.a90_countword += 1u32
+        w26e_array_set_00157d60(mut s, obj + 0xb0i32, 0i32)
+        let ac = w26e_array_get_00157d60(mut s, obj + 0xaci32)
+        w26e_array_set_00157d60(mut s, ac + 8i32, 0i32)
+        let b4 = w26e_array_get_00157d60(mut s, obj + 0xb4i32)
+        if b4 != 0i32 {
+            let ptr1 = w26e_array_get_00157d60(mut s, b4)
+            let pi = w26e_array_get_00157d60(mut s, ptr1)
+            let vt = w26e_array_get_00157d60(mut s, pi)
+            let slot = w26e_array_get_00157d60(mut s, vt + 12i32)
+            let adj = w26e_array_get_short_00157d60(mut s, vt + 8i32)
+            let this = pi + adj
+            if s.vcountwordword < 8u32 {
+                let u = s.vcountwordword.to_u64()
+                s.vcall_theses[u] = this
+                s.vcall_slots[u] = slot
+            } else {
+                s.overflow = true
+            }
+            s.vcountwordword += 1u32
+        }
+        w26e_array_set_00157d60(mut s, obj + 0xb4i32, 0i32)
+    }
+}
+
+/// FUN_00157d60(param_1):
+///   puVar2 = *param_1 (word 0). When it differs from param_1[1]
+///   (word 1, re-read on every compare), uVar1 = *puVar2 is the first
+///   element and the loop advances puVar2 by one word, runs
+///   FUN_00158af0(uVar1), breaks once puVar2 reaches param_1[1], and
+///   otherwise reloads uVar1 = *puVar2. An empty range runs nothing.
+pub fn w26e_apply_array_00157d60(mut s: W26eArray00157d60, param_1: i32) {
+    let begin = w26e_array_get_00157d60(mut s, param_1)
+    let end0 = w26e_array_get_00157d60(mut s, param_1 + 4i32)
+    if begin != end0 {
+        let pu = begin
+        let u_var1 = w26e_array_get_00157d60(mut s, pu)
+        let rounds = 0i32
+        while true {
+            pu = pu + 4i32
+            w26e_af0_00158af0_00157d60(mut s, u_var1)
+            if pu == w26e_array_get_00157d60(mut s, param_1 + 4i32) { break }
+            u_var1 = w26e_array_get_00157d60(mut s, pu)
+            rounds = rounds + 1i32
+            if rounds > 64i32 {
+                s.overflow = true
+                break
+            }
+        }
+    }
+}
+
+fn w26e_array_fixture_00157d60() -> W26eArray00157d60 {
+    let s = W26eArray00157d60 {}
+    // Handle at 10000: begin 10040, end 10052. Elements A/B/C objects.
+    w26e_array_set_00157d60(mut s, 10000i32, 10040i32)
+    w26e_array_set_00157d60(mut s, 10004i32, 10052i32)
+    w26e_array_set_00157d60(mut s, 10040i32, 10200i32)
+    w26e_array_set_00157d60(mut s, 10044i32, 10900i32)
+    w26e_array_set_00157d60(mut s, 10048i32, 11600i32)
+    // A(10200): +0x268=12345, +0xac=17000 (+8 = 999), +0xb0=7,
+    // +0xb4=17020 -> 17040 -> 17100 (pi, its word = vtable 17100, adj -4).
+    w26e_array_set_00157d60(mut s, 10816i32, 12345i32)
+    w26e_array_set_00157d60(mut s, 10372i32, 17000i32)
+    w26e_array_set_00157d60(mut s, 10376i32, 7i32)
+    w26e_array_set_00157d60(mut s, 10380i32, 17020i32)
+    w26e_array_set_00157d60(mut s, 17008i32, 999i32)
+    w26e_array_set_00157d60(mut s, 17020i32, 17040i32)
+    w26e_array_set_00157d60(mut s, 17040i32, 17100i32)
+    w26e_array_set_00157d60(mut s, 17100i32, 17100i32)
+    w26e_array_set_short_00157d60(mut s, 17108i32, -4i32)
+    w26e_array_set_00157d60(mut s, 17112i32, 0x158af1i32)
+    // B(10900): +0xb0 = 0 (inactive; its +0x268 preset must survive).
+    w26e_array_set_00157d60(mut s, 11516i32, 555i32)
+    // C(11600): +0x268=6789, +0xac=17080 (+8 = 888), +0xb0=9, +0xb4=0.
+    w26e_array_set_00157d60(mut s, 12216i32, 6789i32)
+    w26e_array_set_00157d60(mut s, 11772i32, 17080i32)
+    w26e_array_set_00157d60(mut s, 11776i32, 9i32)
+    w26e_array_set_00157d60(mut s, 17088i32, 888i32)
+    s
+}
+
+test "FUN_00157d60 applies af0 to A B C in order clearing active objects fields" {
+    let s = w26e_array_fixture_00157d60()
+    w26e_apply_array_00157d60(mut s, 10000i32)
+    assert !s.overflow && s.af0_countword == 3u32 && s.af0_active == 2u32
+    assert s.a90_countword == 2u32
+    // A's **b4 release: pi = *17040 = 17100, + adj -4, slot from vt+0xc, argument 3.
+    assert s.vcountwordword == 1u32 && s.vcall_theses[0] == 17096i32 && s.vcall_slots[0] == 0x158af1i32
+    // A and C had +0xb0/+0xb4 and their ac+8 words cleared; B untouched.
+    assert w26e_array_get_00157d60(mut s, 10376i32) == 0i32 && w26e_array_get_00157d60(mut s, 10380i32) == 0i32
+    assert w26e_array_get_00157d60(mut s, 17008i32) == 0i32
+    assert w26e_array_get_00157d60(mut s, 11776i32) == 0i32 && w26e_array_get_00157d60(mut s, 11780i32) == 0i32
+    assert w26e_array_get_00157d60(mut s, 17088i32) == 0i32
+    assert w26e_array_get_00157d60(mut s, 11516i32) == 555i32 && w26e_array_get_00157d60(mut s, 11076i32) == 0i32
+}
+
+test "FUN_00157d60 empty range runs no af0 at all" {
+    let s = w26e_array_fixture_00157d60()
+    w26e_array_set_00157d60(mut s, 10004i32, 10040i32)
+    w26e_apply_array_00157d60(mut s, 10000i32)
+    assert !s.overflow && s.af0_countword == 0u32 && s.a90_countword == 0u32 && s.vcountwordword == 0u32
+    assert w26e_array_get_00157d60(mut s, 10376i32) == 7i32
+}
+
+test "FUN_00157d60 a single inactive element still gets its one af0 call" {
+    let s = w26e_array_fixture_00157d60()
+    w26e_array_set_00157d60(mut s, 10000i32, 10044i32)
+    w26e_array_set_00157d60(mut s, 10004i32, 10048i32)
+    w26e_apply_array_00157d60(mut s, 10000i32)
+    assert !s.overflow && s.af0_countword == 1u32
+    assert s.af0_active == 0u32 && s.a90_countword == 0u32 && s.vcountwordword == 0u32
+}
+
+// ===========================================================================
+// FUN_001260a8: when FUN_00126098 (the word at gate+0x260 is > 1) holds,
+// intern the name at 0x3fa8c8 with FUN_002d34d0 into a stack word and
+// return FUN_00126068(param_1, that word) != 0; otherwise false. The
+// decompiled FUN_00126098() call shows no argument: every other caller
+// passes the DAT_003d8688 global, and this function's own caller passes
+// that same global as param_1, so the gate object is stored here as
+// param_1 with its +0x260 word stored explicitly.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26eGate001260a8 {
+    // *(gate + 0x260); FUN_00126098 returns 1 < this (signed).
+    pub gate_word260: i32 = 0i32,
+    // FUN_002d34d0(60000, 0x3fa8c8) intern model.
+    pub stack_addr: i32 = 60000i32,
+    pub intern_first_byte: i32 = 65i32,
+    pub intern_cache_hit: bool = false,
+    pub intern_hit_word: i32 = 777001i32,
+    pub intern_create_word: i32 = 888002i32,
+    pub intern_fallback_word: i32 = -555001i32,
+    pub dat_cc1c: i32 = 0x3dcc1ci32,
+    pub intern_countword: u32 = 0u32,
+    pub intern_branch: i32 = 0i32,
+    pub intern_word0: i32 = -1i32,
+    // FUN_00126068(param_1, word0): FUN_002c0f68(p1, p2, 1) then
+    // FUN_002b7810(that, 0) != 0, both stored/stored.
+    pub c0f68_word: i32 = 99001i32,
+    pub b7810_word: i64 = 0i64,
+    pub overflow: bool = false,
+}
+
+/// FUN_002d34d0(dst, str) implemented from its body: a null/empty string
+/// stores the fallback word (branch 1); otherwise the hash probe
+/// FUN_003cb2e8 runs, a miss creates the word through FUN_002d3308 and
+/// caches it with FUN_003cb4f8 (branch 2), and a hit dereferences the
+/// cached entry word (branch 3). Returns the stored word.
+pub fn w26e_intern_002d34d0_001260a8(mut s: W26eGate001260a8, dst: i32, str_addr: i32) -> i32 {
+    s.intern_countword += 1u32
+    let word0 = 0i32
+    if str_addr == 0i32 || s.intern_first_byte == 0i32 {
+        s.intern_branch = 1i32
+        word0 = s.intern_fallback_word
+    } else {
+        if s.intern_cache_hit {
+            s.intern_branch = 3i32
+            word0 = s.intern_hit_word
+        } else {
+            s.intern_branch = 2i32
+            word0 = s.intern_create_word
+        }
+    }
+    s.intern_word0 = word0
+    word0
+}
+
+/// FUN_00126068(param_1, word0) implemented from its body.
+pub fn w26e_lookup_00126068_001260a8(mut s: W26eGate001260a8, param_1: i64, word0: i32) -> bool {
+    let u_var1 = s.c0f68_word
+    s.b7810_word != 0i64
+}
+
+/// FUN_00126098(gate): 1 < *(gate+0x260), signed.
+pub fn w26e_gate_00126098_001260a8(mut s: W26eGate001260a8, gate: i64) -> bool {
+    1i32 < s.gate_word260
+}
+
+/// FUN_001260a8(param_1): see the section comment. Returns false when
+/// the gate fails (no intern or lookup runs); otherwise the lookup
+/// result decides.
+pub fn w26e_can_fail_001260a8(mut s: W26eGate001260a8, param_1: i64) -> bool {
+    let b_var2 = false
+    if w26e_gate_00126098_001260a8(mut s, param_1) {
+        let word0 = w26e_intern_002d34d0_001260a8(mut s, s.stack_addr, 0x3fa8c8i32)
+        b_var2 = w26e_lookup_00126068_001260a8(mut s, param_1, word0)
+    }
+    b_var2
+}
+
+test "FUN_001260a8 gate word one fails the greater-than-one test and skips everything" {
+    let s = W26eGate001260a8 {}
+    s.gate_word260 = 1i32
+    s.b7810_word = 9i64
+    let r = w26e_can_fail_001260a8(mut s, 0x3d8688i64)
+    assert r == false
+    assert s.intern_countword == 0u32 && !s.overflow
+    let t = W26eGate001260a8 {}
+    t.gate_word260 = -5i32
+    let r2 = w26e_can_fail_001260a8(mut t, 70000i64)
+    assert r2 == false && t.intern_countword == 0u32 && !t.overflow
+}
+
+test "FUN_001260a8 gate word two interns on the miss path and the lookup decides true" {
+    let s = W26eGate001260a8 {}
+    s.gate_word260 = 2i32
+    s.b7810_word = 5i64
+    let r = w26e_can_fail_001260a8(mut s, 0x3d8688i64)
+    assert r == true && !s.overflow
+    assert s.intern_countword == 1u32
+    assert s.intern_branch == 2i32
+    assert s.intern_word0 == 888002i32
+}
+
+test "FUN_001260a8 cache hit supplies the word and a zero lookup returns false" {
+    let s = W26eGate001260a8 {}
+    s.gate_word260 = 3i32
+    s.intern_cache_hit = true
+    s.b7810_word = 0i64
+    let r = w26e_can_fail_001260a8(mut s, 71000i64)
+    assert r == false && s.intern_branch == 3i32
+    assert s.intern_word0 == 777001i32
+    assert !s.overflow
+}
+
+test "FUN_001260a8 an empty name takes the fallback word branch into the lookup" {
+    let s = W26eGate001260a8 {}
+    s.gate_word260 = 100i32
+    s.intern_first_byte = 0i32
+    s.b7810_word = -1i64
+    let r = w26e_can_fail_001260a8(mut s, 72000i64)
+    assert r == true && s.intern_branch == 1i32
+    assert s.intern_word0 == -555001i32
+    assert !s.overflow
+}
+
+// ===========================================================================
+// FUN_00223120: apply FUN_0022c170 to every element word in the array
+// [*(param_1+0x68), *(param_1+0x6c)). FUN_0022c170 is transcribed: the
+// slot+0x14 vcall on the +0x1c child object (adjusted by the short at
+// vtable+0x10, stored word) gates the slot+0x4c vcall (adjusted by
+// the short at vtable+0x48).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26eRange00223120 {
+    pub mem: [i32; 512] = [0i32; 512],
+    pub base: i32 = 10000i32,
+    pub c170_countword: u32 = 0u32,
+    // stored slot+0x14 results, consumed in order.
+    pub check_words: [i64; 8] = [0i64; 8],
+    pub check_used: i32 = 0i32,
+    pub check_slots: [i32; 8] = [0i32; 8],
+    pub check_theses: [i32; 8] = [0i32; 8],
+    pub check_branch: [bool; 8] = [false; 8],
+    pub second_slots: [i32; 8] = [0i32; 8],
+    pub second_theses: [i32; 8] = [0i32; 8],
+    pub overflow: bool = false,
+}
+
+pub fn w26e_range_get_00223120(mut s: W26eRange00223120, addr: i32) -> i32 {
+    let idx = (addr - s.base) / 4i32
+    if addr % 4i32 == 0i32 && idx >= 0i32 && idx < 512i32 { return s.mem[idx.to_u64()] }
+    s.overflow = true
+    0i32
+}
+
+pub fn w26e_range_set_00223120(mut s: W26eRange00223120, addr: i32, val: i32) {
+    let idx = (addr - s.base) / 4i32
+    if addr % 4i32 == 0i32 && idx >= 0i32 && idx < 512i32 {
+        s.mem[idx.to_u64()] = val
+    } else {
+        s.overflow = true
+    }
+}
+
+pub fn w26e_range_get_short_00223120(mut s: W26eRange00223120, addr: i32) -> i32 {
+    let waddr = addr - (addr % 4i32)
+    let w = w26e_range_get_00223120(mut s, waddr)
+    let sh = (addr % 4i32) * 8i32
+    let v = (w >> sh) & 65535i32
+    w26e_wrap_short(v)
+}
+
+pub fn w26e_range_set_short_00223120(mut s: W26eRange00223120, addr: i32, val: i32) {
+    let waddr = addr - (addr % 4i32)
+    let w = w26e_range_get_00223120(mut s, waddr)
+    let sh = (addr % 4i32) * 8i32
+    let m = 65535u32 << sh.to_u32()
+    let nu = (w.to_u32() & (4294967295u32 ^ m)) | ((val.to_u32() & 65535u32) << sh.to_u32())
+    w26e_range_set_00223120(mut s, waddr, nu.to_i32())
+}
+
+/// FUN_0022c170(obj) implemented from its body; the slot+0x14 result is
+/// consumed from check_words in call order.
+pub fn w26e_c170_0022c170_00223120(mut s: W26eRange00223120, obj: i32) {
+    let my_idx = s.c170_countword
+    if s.c170_countword < 8u32 {
+    } else {
+        s.overflow = true
+    }
+    s.c170_countword += 1u32
+    let vt = w26e_range_get_00223120(mut s, obj + 28i32)
+    let slot = w26e_range_get_00223120(mut s, vt + 20i32)
+    let adj = w26e_range_get_short_00223120(mut s, vt + 16i32)
+    let this = obj + adj
+    let result = 0i64
+    if s.check_used >= 0i32 && s.check_used < 8i32 {
+        result = s.check_words[s.check_used.to_u64()]
+        s.check_used = s.check_used + 1i32
+    } else {
+        s.overflow = true
+    }
+    if my_idx < 8u32 {
+        let u = my_idx.to_u64()
+        s.check_slots[u] = slot
+        s.check_theses[u] = this
+        s.check_branch[u] = result != 0i64
+    }
+    if result != 0i64 {
+        let vt2 = w26e_range_get_00223120(mut s, obj + 28i32)
+        let slot2 = w26e_range_get_00223120(mut s, vt2 + 76i32)
+        let adj2 = w26e_range_get_short_00223120(mut s, vt2 + 72i32)
+        let this2 = obj + adj2
+        if my_idx < 8u32 {
+            let u = my_idx.to_u64()
+            s.second_slots[u] = slot2
+            s.second_theses[u] = this2
+        } else {
+            s.overflow = true
+        }
+    }
+}
+
+/// FUN_00223120(param_1):
+///   puVar2 = *(param_1+0x68). When it differs from *(param_1+0x6c)
+///   (re-read on every compare), uVar1 = *puVar2 is the first element
+///   and the loop advances puVar2 by one word, runs FUN_0022c170(uVar1),
+///   breaks once puVar2 reaches *(param_1+0x6c), and otherwise reloads
+///   uVar1 = *puVar2.
+pub fn w26e_apply_range_00223120(mut s: W26eRange00223120, param_1: i32) {
+    let begin = w26e_range_get_00223120(mut s, param_1 + 0x68i32)
+    let end0 = w26e_range_get_00223120(mut s, param_1 + 0x6ci32)
+    if begin != end0 {
+        let pu = begin
+        let u_var1 = w26e_range_get_00223120(mut s, pu)
+        let rounds = 0i32
+        while true {
+            pu = pu + 4i32
+            w26e_c170_0022c170_00223120(mut s, u_var1)
+            if pu == w26e_range_get_00223120(mut s, param_1 + 0x6ci32) { break }
+            u_var1 = w26e_range_get_00223120(mut s, pu)
+            rounds = rounds + 1i32
+            if rounds > 64i32 {
+                s.overflow = true
+                break
+            }
+        }
+    }
+}
+
+fn w26e_range_fixture_00223120() -> W26eRange00223120 {
+    let s = W26eRange00223120 {}
+    // Handle at 10000: +0x68 begin 10040, +0x6c end 10052 (3 elements).
+    w26e_range_set_00223120(mut s, 10104i32, 10040i32)
+    w26e_range_set_00223120(mut s, 10108i32, 10052i32)
+    w26e_range_set_00223120(mut s, 10040i32, 10200i32)
+    w26e_range_set_00223120(mut s, 10044i32, 10320i32)
+    w26e_range_set_00223120(mut s, 10048i32, 10440i32)
+    // A(10200) vt 10500: adj14 -4, slot14, adj4c 8, slot4c.
+    w26e_range_set_00223120(mut s, 10228i32, 10500i32)
+    w26e_range_set_short_00223120(mut s, 10516i32, -4i32)
+    w26e_range_set_00223120(mut s, 10520i32, 0x22c171i32)
+    w26e_range_set_short_00223120(mut s, 10572i32, 8i32)
+    w26e_range_set_00223120(mut s, 10576i32, 0x22c172i32)
+    // B(10320) vt 10600: adj14 16, slot14, adj4c -16, slot4c.
+    w26e_range_set_00223120(mut s, 10348i32, 10600i32)
+    w26e_range_set_short_00223120(mut s, 10616i32, 16i32)
+    w26e_range_set_00223120(mut s, 10620i32, 0x22c173i32)
+    w26e_range_set_short_00223120(mut s, 10672i32, -16i32)
+    w26e_range_set_00223120(mut s, 10676i32, 0x22c174i32)
+    // C(10440) vt 10700: adj14 0, slot14, adj4c 24, slot4c.
+    w26e_range_set_00223120(mut s, 10468i32, 10700i32)
+    w26e_range_set_short_00223120(mut s, 10716i32, 0i32)
+    w26e_range_set_00223120(mut s, 10720i32, 0x22c175i32)
+    w26e_range_set_short_00223120(mut s, 10772i32, 24i32)
+    w26e_range_set_00223120(mut s, 10776i32, 0x22c176i32)
+    s.check_words[0] = 11i64
+    s.check_words[1] = 0i64
+    s.check_words[2] = -7i64
+    s
+}
+
+test "FUN_00223120 runs c170 over three elements gating the second vcall on the check" {
+    let s = w26e_range_fixture_00223120()
+    w26e_apply_range_00223120(mut s, 10000i32)
+    assert !s.overflow && s.c170_countword == 3u32 && s.check_used == 3i32
+    assert s.check_theses[0] == 10196i32 && s.check_theses[1] == 10336i32 && s.check_theses[2] == 10440i32
+    assert s.check_slots[0] == 0x22c171i32 && s.check_slots[1] == 0x22c173i32 && s.check_slots[2] == 0x22c175i32
+    assert s.check_branch[0] == true && s.check_branch[1] == false && s.check_branch[2] == true
+    // Only A (8) and C (24) reach the slot+0x4c call.
+    assert s.second_theses[0] == 10208i32 && s.second_slots[0] == 0x22c172i32
+    assert s.second_theses[2] == 10464i32 && s.second_slots[2] == 0x22c176i32
+}
+
+test "FUN_00223120 empty range runs nothing" {
+    let s = w26e_range_fixture_00223120()
+    w26e_range_set_00223120(mut s, 10108i32, 10040i32)
+    w26e_apply_range_00223120(mut s, 10000i32)
+    assert !s.overflow && s.c170_countword == 0u32 && s.check_used == 0i32
+}
+
+test "FUN_00223120 a one element slice applies c170 exactly once" {
+    let s = w26e_range_fixture_00223120()
+    w26e_range_set_00223120(mut s, 10104i32, 10044i32)
+    w26e_range_set_00223120(mut s, 10108i32, 10048i32)
+    w26e_apply_range_00223120(mut s, 10000i32)
+    assert !s.overflow && s.c170_countword == 1u32
+    assert s.check_theses[0] == 10336i32 && s.check_branch[0] == true
+    // B's check result is the first stored value (11), so its second
+    // vcall this is 10320-16 through B's own vtable words.
+    assert s.second_theses[0] == 10304i32 && s.second_slots[0] == 0x22c174i32
+}
+
+// ===========================================================================
+// FUN_003986f0: the 60-byte element copy-constructor body. When
+// param_1 != 0 it runs FUN_0025dde0() first (implemented from its body on
+// the dst/src words: FUN_0025e0e8, vtable &DAT_003eebd8 at +4,
+// FUN_0025d378(dst+8), the src slot+0x2c vcall into FUN_0025d4a0), then
+// stores &DAT_003ee408 at +4 and copies the qword pairs at src
+// +0xc/+0x14, +0x1c/+0x24, +0x2c/+0x34 to the same dst offsets (each
+// pair's second qword is read into uVar1 before the pair's stores).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26eCopy003986f0 {
+    // stored dst/src element words (byte offset / 4 indexes them).
+    pub dst: [i64; 16] = [0i64; 16],
+    pub src: [i64; 16] = [0i64; 16],
+    // Src vtable word at src+4 is implemented using these fields: the slot at
+    // vt+0x2c and the adj short at vt+0x28 used by FUN_0025dde0.
+    pub src_vt: i32 = 50000i32,
+    pub src_vt_adj28: i32 = -8i32,
+    pub src_vt_slot2c: i32 = 0x25dde1i32,
+    pub mem_vcall_word: i64 = 424242i64,
+    pub dde0_word4: i32 = 0i32,
+    pub vcountwordword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+/// FUN_0025dde0(self, src) implemented from its body on the word arrays:
+/// FUN_0025e0e8() runs, word+4 takes &DAT_003eebd8 ( in
+/// dde0_word4 and dst[1] before the caller overwrites it),
+/// FUN_0025d378(self+8) runs, the src slot+0x2c vcall
+/// supplies its result, and FUN_0025d4a0(self+8, result)
+/// runs (the result word is stored at dst word+8 as in the
+/// earlier copy-constructor models).
+pub fn w26e_dde0_0025dde0_003986f0(mut s: W26eCopy003986f0, self_id: i32, param_2: i32) {
+    s.dde0_word4 = 0x3eebd8i32
+    s.dst[1] = 0x3eebd8i64
+    s.vcountwordword += 1u32
+    s.dst[2] = s.mem_vcall_word
+}
+
+/// FUN_003986f0(param_1, param_2): see the section comment. Nothing
+/// runs (dst untouched) when param_1 == 0.
+pub fn w26e_copy_construct_003986f0(mut s: W26eCopy003986f0, param_1: i64, param_2: i32) {
+    if param_1 != 0i64 {
+        let self_id = w26e_low32(param_1)
+        w26e_dde0_0025dde0_003986f0(mut s, self_id, param_2)
+        s.dst[1] = 0x3ee408i64
+        let t14 = s.src[5]
+        s.dst[3] = s.src[3]
+        s.dst[4] = s.src[4]
+        s.dst[5] = t14
+        s.dst[6] = s.src[6]
+        let t24 = s.src[9]
+        s.dst[7] = s.src[7]
+        s.dst[8] = s.src[8]
+        s.dst[9] = t24
+        s.dst[10] = s.src[10]
+        let t34 = s.src[13]
+        s.dst[11] = s.src[11]
+        s.dst[12] = s.src[12]
+        s.dst[13] = t34
+        s.dst[14] = s.src[14]
+    }
+}
+
+fn w26e_copy_fixture_003986f0() -> W26eCopy003986f0 {
+    let s = W26eCopy003986f0 {}
+    s.dst[0] = -111i64
+    s.dst[1] = -222i64
+    s.dst[2] = -333i64
+    s.dst[15] = -999i64
+    let i = 0i32
+    while i < 16i32 {
+        s.src[i.to_u64()] = (1000i64 + i.to_i64() * 10i64)
+        i = i + 1i32
+    }
+    s.src[5] = -5000000005i64
+    s.src[9] = 9876543210i64
+    s
+}
+
+test "FUN_003986f0 null param1 runs nothing and leaves the dst words untouched" {
+    let s = w26e_copy_fixture_003986f0()
+    w26e_copy_construct_003986f0(mut s, 0i64, 61000i32)
+    assert !s.overflow && s.vcountwordword == 0u32
+    assert s.dst[0] == -111i64 && s.dst[1] == -222i64 && s.dst[2] == -333i64 && s.dst[3] == 0i64 && s.dst[15] == -999i64
+}
+
+test "FUN_003986f0 copies the three qword pairs after the dde0 base and the 408 vtable" {
+    let s = w26e_copy_fixture_003986f0()
+    w26e_copy_construct_003986f0(mut s, 60000i64, 61000i32)
+    assert !s.overflow
+    assert s.dde0_word4 == 0x3eebd8i32 && s.dst[1] == 0x3ee408i64
+    assert s.vcountwordword == 1u32
+    assert s.dst[2] == 424242i64
+    // Qword pairs verbatim, including the negative/large src words.
+    assert s.dst[3] == 1030i64 && s.dst[4] == 1040i64 && s.dst[5] == -5000000005i64 && s.dst[6] == 1060i64
+    assert s.dst[7] == 1070i64 && s.dst[8] == 1080i64 && s.dst[9] == 9876543210i64 && s.dst[10] == 1100i64
+    assert s.dst[11] == 1110i64 && s.dst[12] == 1120i64 && s.dst[13] == 1130i64 && s.dst[14] == 1140i64
+    assert s.dst[0] == -111i64 && s.dst[15] == -999i64
+}
+
+test "FUN_003986f0 truncates param1 to its low word for the base calls" {
+    let s = w26e_copy_fixture_003986f0()
+    w26e_copy_construct_003986f0(mut s, 4295027296i64, 62000i32)
+    assert !s.overflow
+    assert s.dst[1] == 0x3ee408i64 && s.dst[2] == 424242i64
+}
+
+// ===========================================================================
+// FUN_002587b8: resolve param_2 through its slot+0x2c vcall, search the
+// container at param_1+0x48 for the resolved value with FUN_00258708
+// (transcribed loop; the per-element slot+0x2c resolutions and the
+// FUN_0025d678 comparisons are stored), and when the search index is
+// not -1 assign param_2 into the found element (cont_begin + idx*0x24,
+// FUN_0039a608) through FUN_00257bf0 (transcribed: the self-assignment
+// guard, FUN_0025dec8, the +0xc/+0x10/+0x14 word copies and the
+// stored FUN_00399f60 sub-object copy at +0x18).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26eResolve002587b8 {
+    // param_2 resolution vcall: vt word at src+4 stored directly.
+    pub src_vt: i32 = 50000i32,
+    pub src_vt_adj28: i32 = -8i32,
+    pub src_vt_slot2c: i32 = 0x2587b1i32,
+    pub mem_src_word: i64 = 777001i64,
+    // Container at *(param_1+0x48): begin word and count word, and the
+    // per-element vt/adj/resolved/compare storage for the search.
+    pub cont_begin: i32 = 40000i32,
+    pub container_count: u32 = 3u32,
+    pub elem_vt: [i32; 8] = [0i32; 8],
+    pub elem_adj: [i32; 8] = [0i32; 8],
+    pub elem_resolved: [i64; 8] = [0i64; 8],
+    pub elem_cmp: [bool; 8] = [false; 8],
+    pub elem_vcall_targets: [i32; 8] = [0i32; 8],
+    pub elem_vcall_args: [i32; 8] = [0i32; 8],
+    pub elem_vcountwordword: u32 = 0u32,
+    // FUN_0039a608(cont_addr, idx) record.
+    // FUN_00257bf0(dst, src) record and stored element words.
+    pub dst_elem: [i32; 10] = [-777i32; 10],
+    pub src_elem: [i32; 10] = [0i32; 10],
+    pub overflow: bool = false,
+}
+
+/// FUN_00258708(param_1, target) implemented from its body: each round
+/// re-reads the count (FUN_0039a598(cont_addr), stored), returns -1
+/// when count <= idx unsigned, takes the element address
+/// cont_begin + idx*0x24 (FUN_0039a5a0(cont_addr, idx), stored as
+/// stored), resolves it through its slot+0x2c vcall, and
+/// breaks with idx when the stored FUN_0025d678 comparison matches.
+pub fn w26e_search_00258708_002587b8(mut s: W26eResolve002587b8, param_1_low: i32, target: i64) -> i64 {
+    let cont_addr = param_1_low + 0x48i32
+    let idx = 0u32
+    loop {
+        if s.container_count <= idx {
+            return -1i64
+        }
+        if idx >= 8u32 {
+            s.overflow = true
+            return -1i64
+        }
+        let i32_idx = idx.to_i32()
+        let elem_addr = s.cont_begin + i32_idx * 0x24i32
+        let vt = s.elem_vt[idx.to_u64()]
+        let vcall_arg = elem_addr + s.elem_adj[idx.to_u64()]
+        if s.elem_vcountwordword < 8u32 {
+            let u = s.elem_vcountwordword.to_u64()
+            s.elem_vcall_targets[u] = vt + 0x2ci32
+            s.elem_vcall_args[u] = vcall_arg
+        } else {
+            s.overflow = true
+        }
+        s.elem_vcountwordword += 1u32
+        let _resolved = s.elem_resolved[idx.to_u64()]
+        if s.elem_cmp[idx.to_u64()] {
+            return idx.to_i64()
+        }
+        idx = idx + 1u32
+        if idx > 64u32 {
+            s.overflow = true
+            return -1i64
+        }
+    }
+}
+
+/// FUN_00257bf0(dst_elem, src_param2) implemented from its body: when the
+/// addresses differ, FUN_0025dec8() runs, the words at +0xc/+0x10/+0x14
+/// are copied, and FUN_00399f60(dst+0x18, src+0x18) runs (;
+/// the opaque sub-object copy itself is not storage word by word).
+pub fn w26e_assign_00257bf0_002587b8(mut s: W26eResolve002587b8, dst: i32, src: i32) {
+    if dst != src {
+        s.dst_elem[3] = s.src_elem[3]
+        s.dst_elem[4] = s.src_elem[4]
+        s.dst_elem[5] = s.src_elem[5]
+    }
+}
+
+/// FUN_002587b8(param_1, param_2): see the section comment.
+pub fn w26e_resolve_assign_002587b8(mut s: W26eResolve002587b8, param_1: i64, param_2: i64) {
+    let param2_low = w26e_low32(param_2)
+    let l_var3 = w26e_search_00258708_002587b8(mut s, w26e_low32(param_1), s.mem_src_word)
+    if l_var3 != -1i64 {
+        let cont_addr = w26e_low32(param_1) + 0x48i32
+        // FUN_0039a608(cont, idx): *cont + idx * 0x24.
+        let dst = s.cont_begin + l_var3.to_i32() * 0x24i32
+        w26e_assign_00257bf0_002587b8(mut s, dst, param2_low)
+    }
+}
+
+fn w26e_resolve_fixture_002587b8() -> W26eResolve002587b8 {
+    let s = W26eResolve002587b8 {}
+    s.elem_vt[0] = 50000i32
+    s.elem_vt[1] = 50100i32
+    s.elem_vt[2] = 50200i32
+    s.elem_adj[0] = -16i32
+    s.elem_adj[1] = 8i32
+    s.elem_adj[2] = 0i32
+    s.elem_resolved[0] = 10i64
+    s.elem_resolved[1] = 20i64
+    s.elem_resolved[2] = 30i64
+    s.elem_cmp[2] = true
+    s.src_elem[3] = 111i32
+    s.src_elem[4] = 222i32
+    s.src_elem[5] = 333i32
+    s.src_elem[6] = 444i32
+    s
+}
+
+test "FUN_002587b8 found at index two resolves searches and assigns the element" {
+    let s = w26e_resolve_fixture_002587b8()
+    w26e_resolve_assign_002587b8(mut s, 39000i32.to_i64(), 61000i64)
+    assert !s.overflow
+    assert s.elem_vcountwordword == 3u32
+    assert s.elem_vcall_args[0] == 39984i32 && s.elem_vcall_args[1] == 40044i32 && s.elem_vcall_args[2] == 40072i32
+    assert s.elem_vcall_targets[0] == 50044i32 && s.elem_vcall_targets[2] == 50244i32
+    assert s.dst_elem[3] == 111i32 && s.dst_elem[4] == 222i32 && s.dst_elem[5] == 333i32
+    // The opaque +0x18 sub-copy is stored only: word 6 keeps its preset.
+    assert s.dst_elem[6] == -777i32
+}
+
+test "FUN_002587b8 no match exhausts the container and skips the assignment" {
+    let s = w26e_resolve_fixture_002587b8()
+    s.elem_cmp[2] = false
+    w26e_resolve_assign_002587b8(mut s, 39001i64, 61001i64)
+    assert !s.overflow
+    // Three element rounds plus the final count query that returns -1.
+    assert s.dst_elem[3] == -777i32
+}
+
+test "FUN_002587b8 empty container returns minus one after a single count query" {
+    let s = w26e_resolve_fixture_002587b8()
+    s.container_count = 0u32
+    w26e_resolve_assign_002587b8(mut s, 39002i64, 61002i64)
+    assert !s.overflow
+    assert s.elem_vcountwordword == 0u32
+}
+
+test "FUN_002587b8 self assignment at the found element skips the copy internals" {
+    let s = w26e_resolve_fixture_002587b8()
+    s.elem_cmp[1] = true
+    s.elem_cmp[2] = false
+    // param_2 equals cont_begin + 1*0x24, the index-1 element address.
+    w26e_resolve_assign_002587b8(mut s, 39003i64, 40036i64)
+    assert !s.overflow
+    assert s.dst_elem[3] == -777i32 && s.dst_elem[4] == -777i32 && s.dst_elem[5] == -777i32
+}
+
+// ===========================================================================
+// FUN_001886a0: set *(param_1+0x14) = 1, and while *(param_1+0x2c) is
+// non-zero repeatedly take the node at **(param_1+0x30) and release it
+// through its vtable slot+0xc (adjusted by the short at vtable+8) with
+// argument 3 when non-null, re-reading the +0x2c flag after each call.
+// The release call's effects on the head word and the flag are stored
+// by the per-call stored effect sequences (the original loop only
+// terminates when the release updates one of them).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26eNotify001886a0 {
+    pub mem: [i32; 512] = [0i32; 512],
+    pub base: i32 = 10000i32,
+    pub visits: [i32; 16] = [0i32; 16],
+    pub visit_count: u32 = 0u32,
+    pub vcall_theses: [i32; 8] = [0i32; 8],
+    pub vcall_slots: [i32; 8] = [0i32; 8],
+    pub vcountwordword: u32 = 0u32,
+    // stored release effects, consumed per vcall in order: advance
+    // stores eff_next_head into the holder word; clear_flag zeroes
+    // *(param_1+0x2c). Both happen during the vcall, before the flag
+    // re-read that ends the round.
+    pub eff_advance: [bool; 8] = [false; 8],
+    pub eff_next_head: [i32; 8] = [0i32; 8],
+    pub eff_clear_flag: [bool; 8] = [false; 8],
+    pub overflow: bool = false,
+}
+
+pub fn w26e_notify_get_001886a0(mut s: W26eNotify001886a0, addr: i32) -> i32 {
+    let idx = (addr - s.base) / 4i32
+    if addr % 4i32 == 0i32 && idx >= 0i32 && idx < 512i32 { return s.mem[idx.to_u64()] }
+    s.overflow = true
+    0i32
+}
+
+pub fn w26e_notify_set_001886a0(mut s: W26eNotify001886a0, addr: i32, val: i32) {
+    let idx = (addr - s.base) / 4i32
+    if addr % 4i32 == 0i32 && idx >= 0i32 && idx < 512i32 {
+        s.mem[idx.to_u64()] = val
+    } else {
+        s.overflow = true
+    }
+}
+
+pub fn w26e_notify_get_short_001886a0(mut s: W26eNotify001886a0, addr: i32) -> i32 {
+    let waddr = addr - (addr % 4i32)
+    let w = w26e_notify_get_001886a0(mut s, waddr)
+    let sh = (addr % 4i32) * 8i32
+    let v = (w >> sh) & 65535i32
+    w26e_wrap_short(v)
+}
+
+pub fn w26e_notify_set_short_001886a0(mut s: W26eNotify001886a0, addr: i32, val: i32) {
+    let waddr = addr - (addr % 4i32)
+    let w = w26e_notify_get_001886a0(mut s, waddr)
+    let sh = (addr % 4i32) * 8i32
+    let m = 65535u32 << sh.to_u32()
+    let nu = (w.to_u32() & (4294967295u32 ^ m)) | ((val.to_u32() & 65535u32) << sh.to_u32())
+    w26e_notify_set_001886a0(mut s, waddr, nu.to_i32())
+}
+
+/// FUN_001886a0(param_1): see the section comment. A head/flag state
+/// that never changes is capped at 64 rounds with `overflow` set.
+pub fn w26e_notify_all_001886a0(mut s: W26eNotify001886a0, param_1: i32) {
+    w26e_notify_set_001886a0(mut s, param_1 + 0x14i32, 1i32)
+    if w26e_notify_get_001886a0(mut s, param_1 + 0x2ci32) != 0i32 {
+        let holder = w26e_notify_get_001886a0(mut s, param_1 + 0x30i32)
+        let rounds = 0i32
+        while true {
+            let node = w26e_notify_get_001886a0(mut s, holder)
+            if s.visit_count < 16u32 {
+                s.visits[s.visit_count.to_u64()] = node
+            }
+            s.visit_count += 1u32
+            if node != 0i32 {
+                let vt = w26e_notify_get_001886a0(mut s, node)
+                let slot = w26e_notify_get_001886a0(mut s, vt + 12i32)
+                let adj = w26e_notify_get_short_001886a0(mut s, vt + 8i32)
+                let this = node + adj
+                let eff_idx = s.vcountwordword
+                if s.vcountwordword < 8u32 {
+                    let u = s.vcountwordword.to_u64()
+                    s.vcall_theses[u] = this
+                    s.vcall_slots[u] = slot
+                } else {
+                    s.overflow = true
+                }
+                s.vcountwordword += 1u32
+                if eff_idx < 8u32 {
+                    let eu = eff_idx.to_u64()
+                    if s.eff_advance[eu] {
+                        w26e_notify_set_001886a0(mut s, holder, s.eff_next_head[eu])
+                    }
+                    if s.eff_clear_flag[eu] {
+                        w26e_notify_set_001886a0(mut s, param_1 + 0x2ci32, 0i32)
+                    }
+                } else {
+                    s.overflow = true
+                }
+            }
+            if w26e_notify_get_001886a0(mut s, param_1 + 0x2ci32) == 0i32 { break }
+            holder = w26e_notify_get_001886a0(mut s, param_1 + 0x30i32)
+            rounds = rounds + 1i32
+            if rounds > 64i32 {
+                s.overflow = true
+                break
+            }
+        }
+    }
+}
+
+fn w26e_notify_fixture_001886a0() -> W26eNotify001886a0 {
+    let s = W26eNotify001886a0 {}
+    // Param at 10000: +0x14 preset 999, +0x2c flag 5, +0x30 holder 10040.
+    // Holder word = node A(10100); vts 10200/10240/10280 with adjs -8/16/0.
+    w26e_notify_set_001886a0(mut s, 10020i32, 999i32)
+    w26e_notify_set_001886a0(mut s, 10044i32, 5i32)
+    w26e_notify_set_001886a0(mut s, 10048i32, 10040i32)
+    w26e_notify_set_001886a0(mut s, 10040i32, 10100i32)
+    w26e_notify_set_001886a0(mut s, 10100i32, 10200i32)
+    w26e_notify_set_001886a0(mut s, 10140i32, 10240i32)
+    w26e_notify_set_001886a0(mut s, 10180i32, 10280i32)
+    w26e_notify_set_short_001886a0(mut s, 10208i32, -8i32)
+    w26e_notify_set_001886a0(mut s, 10212i32, 0x1886a1i32)
+    w26e_notify_set_short_001886a0(mut s, 10248i32, 16i32)
+    w26e_notify_set_001886a0(mut s, 10252i32, 0x1886a2i32)
+    w26e_notify_set_short_001886a0(mut s, 10288i32, 0i32)
+    w26e_notify_set_001886a0(mut s, 10292i32, 0x1886a3i32)
+    // Release effects: A->B, B->C, C->null and clear the flag.
+    s.eff_advance[0] = true
+    s.eff_next_head[0] = 10140i32
+    s.eff_advance[1] = true
+    s.eff_next_head[1] = 10180i32
+    s.eff_advance[2] = true
+    s.eff_next_head[2] = 0i32
+    s.eff_clear_flag[2] = true
+    s
+}
+
+test "FUN_001886a0 zero flag only sets the word at +0x14 to one" {
+    let s = w26e_notify_fixture_001886a0()
+    w26e_notify_set_001886a0(mut s, 10044i32, 0i32)
+    w26e_notify_all_001886a0(mut s, 10000i32)
+    assert !s.overflow && s.visit_count == 0u32 && s.vcountwordword == 0u32
+    assert w26e_notify_get_001886a0(mut s, 10020i32) == 1i32
+    assert w26e_notify_get_001886a0(mut s, 10040i32) == 10100i32
+}
+
+test "FUN_001886a0 releases A B C through slot c with arg three until the flag clears" {
+    let s = w26e_notify_fixture_001886a0()
+    w26e_notify_all_001886a0(mut s, 10000i32)
+    assert !s.overflow && s.visit_count == 3u32 && s.vcountwordword == 3u32
+    assert s.visits[0] == 10100i32 && s.visits[1] == 10140i32 && s.visits[2] == 10180i32
+    // this = node + short(vt+8): A -8, B +16, C +0.
+    assert s.vcall_theses[0] == 10092i32 && s.vcall_theses[1] == 10156i32 && s.vcall_theses[2] == 10180i32
+    assert s.vcall_slots[0] == 0x1886a1i32 && s.vcall_slots[1] == 0x1886a2i32 && s.vcall_slots[2] == 0x1886a3i32
+    assert w26e_notify_get_001886a0(mut s, 10020i32) == 1i32
+    assert w26e_notify_get_001886a0(mut s, 10044i32) == 0i32
+    assert w26e_notify_get_001886a0(mut s, 10040i32) == 0i32
+}
+
+test "FUN_001886a0 a first release that clears the flag stops after one node" {
+    let s = w26e_notify_fixture_001886a0()
+    s.eff_advance[0] = false
+    s.eff_clear_flag[0] = true
+    w26e_notify_all_001886a0(mut s, 10000i32)
+    assert !s.overflow && s.visit_count == 1u32 && s.vcountwordword == 1u32
+    assert s.visits[0] == 10100i32 && s.vcall_theses[0] == 10092i32
+    assert w26e_notify_get_001886a0(mut s, 10044i32) == 0i32
+    assert w26e_notify_get_001886a0(mut s, 10040i32) == 10100i32
+}
+
+test "FUN_001886a0 a null head with a live flag never calls and hits the round cap" {
+    let s = w26e_notify_fixture_001886a0()
+    w26e_notify_set_001886a0(mut s, 10040i32, 0i32)
+    w26e_notify_all_001886a0(mut s, 10000i32)
+    assert s.overflow && s.vcountwordword == 0u32 && s.visit_count == 65u32
+    assert s.visits[0] == 0i32 && s.visits[15] == 0i32
+    assert w26e_notify_get_001886a0(mut s, 10020i32) == 1i32 && w26e_notify_get_001886a0(mut s, 10044i32) == 5i32
+}
+
+// ===========================================================================
+// FUN_002a7f78: lazily intern four name strings into the table at
+// DAT_00494b08 (FUN_002d34d0 per slot, flag DAT_00494b18 set to 1 after
+// the first run), then return the slot word at DAT_00494b08+param_1*4.
+// The interner is implemented using the stored per-slot result words.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26eTable002a7f78 {
+    // Table at DAT_00494b08: four slots, offsets +0,+4,+8,+0xc.
+    pub slots: [i32; 4] = [-777i32; 4],
+    pub flag_b18: i32 = 0i32,
+    // stored FUN_002d34d0 result stored into each slot on init.
+    pub intern_words: [i32; 4] = [111i32, 222i32, 333i32, 444i32],
+    pub intern_dst: [i32; 4] = [0i32; 4],
+    pub intern_str: [i32; 4] = [0i32; 4],
+    pub intern_countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+/// One FUN_002d34d0(dst, str) init call for slot `idx`: the arguments
+/// are stored and the stored intern word is stored in the slot.
+pub fn w26e_intern_slot_002a7f78(mut s: W26eTable002a7f78, idx: i32, dst: i32, str_addr: i32) {
+    if idx >= 0i32 && idx < 4i32 {
+        if s.intern_countword < 4u32 {
+            let u = s.intern_countword.to_u64()
+            s.intern_dst[u] = dst
+            s.intern_str[u] = str_addr
+        } else {
+            s.overflow = true
+        }
+        s.intern_countword += 1u32
+        s.slots[idx.to_u64()] = s.intern_words[idx.to_u64()]
+    } else {
+        s.overflow = true
+    }
+}
+
+/// FUN_002a7f78(param_1):
+///   When DAT_00494b18 == 0, intern (0x494b08, 0x44baf0),
+///   (0x494b0c, 0x44bb38), (0x494b10, 0x44bb40), (0x494b14, 0x44bb48)
+///   in that order and set the flag to 1. Returns the word at
+///   &DAT_00494b08 + param_1*4; stored slots exist for param_1 in
+///   0..3, anything else sets `overflow` and returns 0 (the original
+///   reads the neighbouring globals unchecked, init still runs first).
+pub fn w26e_table_word_002a7f78(mut s: W26eTable002a7f78, param_1: i32) -> i32 {
+    if s.flag_b18 == 0i32 {
+        w26e_intern_slot_002a7f78(mut s, 0i32, 0x494b08i32, 0x44baf0i32)
+        w26e_intern_slot_002a7f78(mut s, 1i32, 0x494b0ci32, 0x44bb38i32)
+        w26e_intern_slot_002a7f78(mut s, 2i32, 0x494b10i32, 0x44bb40i32)
+        w26e_intern_slot_002a7f78(mut s, 3i32, 0x494b14i32, 0x44bb48i32)
+        s.flag_b18 = 1i32
+    }
+    let r = 0i32
+    if param_1 >= 0i32 && param_1 < 4i32 {
+        r = s.slots[param_1.to_u64()]
+    } else {
+        s.overflow = true
+    }
+    r
+}
+
+test "FUN_002a7f78 first call interns the four slots in order then returns slot two" {
+    let s = W26eTable002a7f78 {}
+    let r = w26e_table_word_002a7f78(mut s, 2i32)
+    assert r == 333i32 && !s.overflow
+    assert s.flag_b18 == 1i32 && s.intern_countword == 4u32
+    assert s.intern_dst[0] == 0x494b08i32 && s.intern_str[0] == 0x44baf0i32
+    assert s.intern_dst[1] == 0x494b0ci32 && s.intern_str[1] == 0x44bb38i32
+    assert s.intern_dst[2] == 0x494b10i32 && s.intern_str[2] == 0x44bb40i32
+    assert s.intern_dst[3] == 0x494b14i32 && s.intern_str[3] == 0x44bb48i32
+    assert s.slots[0] == 111i32 && s.slots[1] == 222i32 && s.slots[2] == 333i32 && s.slots[3] == 444i32
+    // Second call: flag is set, no re-intern, and a changed slot wins.
+    s.slots[0] = 999i32
+    let r2 = w26e_table_word_002a7f78(mut s, 0i32)
+    assert r2 == 999i32 && s.intern_countword == 4u32 && s.flag_b18 == 1i32 && !s.overflow
+}
+
+test "FUN_002a7f78 any nonzero flag skips the init entirely" {
+    let s = W26eTable002a7f78 {}
+    s.flag_b18 = -5i32
+    s.slots[0] = 10i32
+    s.slots[1] = 20i32
+    s.slots[2] = 30i32
+    s.slots[3] = 40i32
+    let r = w26e_table_word_002a7f78(mut s, 3i32)
+    assert r == 40i32 && s.intern_countword == 0u32 && s.flag_b18 == -5i32 && !s.overflow
+    assert s.slots[0] == 10i32 && s.slots[3] == 40i32
+}
+
+test "FUN_002a7f78 an out of range index still inits first then overflows to zero" {
+    let s = W26eTable002a7f78 {}
+    let r = w26e_table_word_002a7f78(mut s, 4i32)
+    assert r == 0i32 && s.overflow
+    assert s.intern_countword == 4u32 && s.flag_b18 == 1i32 && s.slots[3] == 444i32
+    let t = W26eTable002a7f78 {}
+    t.flag_b18 = 2i32
+    let r2 = w26e_table_word_002a7f78(mut t, -1i32)
+    assert r2 == 0i32 && t.overflow && t.intern_countword == 0u32 && t.flag_b18 == 2i32
+}

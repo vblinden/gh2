@@ -1,0 +1,187 @@
+namespace gh.ui_hud_extras
+
+// P0 HUD content helpers wired into draw_rock_meter / draw_score_hud /
+// draw_gameplay (draw_mtv_caption at song start, rock_zone colours on
+// the meter, streak shake/blown helpers in the score HUD); the pure
+// rules stay here + tested:
+//
+//   * rock zones: draw_rock_meter should colour the bar/needle by
+//     rock_zone(health) — red below the 0.15 warning level (scoring.dtb
+//     crowd warning_level), yellow mid, green high — instead of fixed
+//     thirds. rock_zone_color gives the zone fill colour.
+//   * streak: draw_score_hud should offset the streak digits by
+//     streak_shake_offset(combo, ms_since_milestone) (Milestone streaks
+//     10/20/30 = x2/x3/x4 shake like BandStreakDisplay shake_anim) and
+//     flash streak_blown_* when a streak ends (blown_mesh, ~1s).
+//   * MTV overlay: draw_gameplay should draw draw_mtv_caption(g) at song
+//     start: title / "as made famous by" / artist (mtv_overlay.milo).
+//   * score digits: format_score_text is the plain-%d form (leading
+//     blanks, not zeros, is already the port's right-aligned rendering).
+
+pub const ROCK_ZONE_RED: u32 = 0u32
+pub const ROCK_ZONE_YELLOW: u32 = 1u32
+pub const ROCK_ZONE_GREEN: u32 = 2u32
+
+/// Crowd warning level in permille (scoring.dtb warning_level=0.15).
+pub const ROCK_WARNING_PERMILLE: i32 = 150
+/// Yellow/green boundary in permille (port choice; the original switches
+/// whole-meter anim state by value inside the difficulty range).
+pub const ROCK_GREEN_PERMILLE: i32 = 600
+
+/// When the song caption goes up and down, from the start of the intro.
+pub const MTV_CAPTION_SHOW_MS: u32 = 1000u32
+pub const MTV_CAPTION_HIDE_MS: u32 = 6000u32
+/// BandStreakDisplay blown indicator display time (pick ~1s; the exact
+/// value is per-Milo in the original).
+pub const STREAK_BLOWN_MS: u32 = 1000u32
+/// New-milestone streak shake duration (ms).
+pub const STREAK_SHAKE_MS: u32 = 300u32
+
+/// Rock zone for a crowd level in permille (0..1000, clamped).
+pub fn rock_zone(permille: i32) -> u32 {
+    let v = if permille < 0 { 0 } else if permille > 1000 { 1000 } else { permille }
+    if v < ROCK_WARNING_PERMILLE { ROCK_ZONE_RED } else if v < ROCK_GREEN_PERMILLE { ROCK_ZONE_YELLOW } else { ROCK_ZONE_GREEN }
+}
+
+pub fn rock_zone_name(zone: u32) -> str {
+    if zone == ROCK_ZONE_RED { return "red" }
+    if zone == ROCK_ZONE_YELLOW { return "yellow" }
+    "green"
+}
+
+pub fn rock_zone_color(zone: u32) -> u32 {
+    if zone == ROCK_ZONE_RED { return gh.draw.rgb(220u32, 48u32, 52u32) }
+    if zone == ROCK_ZONE_YELLOW { return gh.draw.rgb(245u32, 196u32, 32u32) }
+    gh.draw.rgb(46u32, 204u32, 80u32)
+}
+
+/// True below the warning level (original warning_anim state).
+pub fn rock_is_warning(permille: i32) -> bool { rock_zone(permille) == ROCK_ZONE_RED }
+
+/// Streak multiplier milestones from scoring.streaks (10/20/30 -> x2/x3/x4).
+pub fn is_streak_milestone(combo: u32) -> bool { combo > 0u32 && combo % 10u32 == 0u32 }
+
+/// Horizontal shake offset (px) right after a milestone streak: alternates
+/// -2/+2 every 60ms for STREAK_SHAKE_MS after `ms_since_milestone`
+/// (shake_anim on new streak), else 0. `combo` gates non-milestones to 0.
+pub fn streak_shake_offset(combo: u32, ms_since_milestone: u32) -> i32 {
+    if !is_streak_milestone(combo) { return 0 }
+    if ms_since_milestone >= STREAK_SHAKE_MS { return 0 }
+    if (ms_since_milestone / 60u32) % 2u32 == 0u32 { -2 } else { 2 }
+}
+
+/// Blown-streak indicator visibility/alpha for `ms_since_blown` after a
+/// streak ends (blown_mesh shown for blown_display_time).
+pub fn streak_blown_visible(ms_since_blown: u32) -> bool {
+    // u32 underflow guard: a huge sentinel (never blown) stays hidden.
+    ms_since_blown < STREAK_BLOWN_MS
+}
+
+pub fn streak_blown_alpha(ms_since_blown: u32) -> u32 {
+    if ms_since_blown >= STREAK_BLOWN_MS { return 0u32 }
+    255u32 - (ms_since_blown * 255u32 / STREAK_BLOWN_MS)
+}
+
+/// The song caption's three lines (mtv_overlay_panel setup_text): title,
+/// caption (locale performed_by for the original recordings, else
+/// mtv_made_famous) and artist.
+pub fn mtv_caption(song: u32) -> (str, str, str) {
+    if song >= 64u32 { return ("", "", "") }
+    let s = song.to_u64()
+    (songs.TITLES[s], if songs.PERFORMED[s] == 1u8 { gh.ui_text.MTV_PERFORMED_BY } else { gh.ui_text.MTV_MADE_FAMOUS }, songs.ARTISTS[s])
+}
+
+/// Whether the caption is up `ms` after the intro started (game.dtb
+/// intro_start_msg: shown at 1 s, hidden at 6 s).
+pub fn mtv_caption_visible(ms: u32) -> bool { ms >= MTV_CAPTION_SHOW_MS && ms < MTV_CAPTION_HIDE_MS }
+
+/// Plain %d score text (score_display digit meshes render digits; the
+/// port's right-aligned draw_u32 already suppresses leading zeros).
+pub fn format_score_text(score: u32) -> str { "${score}" }
+
+/// The band names songs_meta spells without their umlauts (songs.dtb has
+/// them in latin-1).
+pub fn mtv_artist(artist: str) -> str {
+    if artist == "Motley Crue" { return "MÖTLEY CRÜE" }
+    artist.clone()
+}
+
+/// Caption position and sizes, inside the centred 4:3 picture.
+pub const MTV_X: i32 = 176
+const MTV_SIZE: i32 = 34
+const MTV_SIZE_BY: i32 = 28
+
+/// Draw the song caption `ms` after the intro started.
+pub fn draw_mtv_caption(mut g: gh.Game, ms: u32) {
+    if !mtv_caption_visible(ms) || g.font_art_loaded == 0u8 { return }
+    let (title, by, artist) = mtv_caption(g.cur_song.to_u32())
+    // mtv_overlay.milo: three left-aligned lines in helveticablack capitals
+    // with black shadows down and to the right.
+    caption_line(mut g, title, MTV_SIZE, 40, 64)
+    caption_line(mut g, by, MTV_SIZE_BY, 34, 96)
+    caption_line(mut g, mtv_artist(artist), MTV_SIZE, 40, 129)
+}
+
+fn caption_line(mut g: gh.Game, text: str, size: i32, tall: i32, baseline: i32) {
+    let face = gh.font_art.FACE_HELVETICA_BLACK
+    gh.ui_mesh_text.draw_caps(mut g, face, text, MTV_X + 3, baseline + 3, size, tall, 0xff000000u32)
+    gh.ui_mesh_text.draw_caps(mut g, face, text, MTV_X, baseline, size, tall, 0xffe6e6e6u32)
+}
+
+test "ui_hud_extras rock zones by value" {
+    assert rock_zone(-100i32) == ROCK_ZONE_RED
+    assert rock_zone(0i32) == ROCK_ZONE_RED
+    assert rock_zone(149i32) == ROCK_ZONE_RED
+    assert rock_zone(150i32) == ROCK_ZONE_YELLOW
+    assert rock_zone(500i32) == ROCK_ZONE_YELLOW
+    assert rock_zone(599i32) == ROCK_ZONE_YELLOW
+    assert rock_zone(600i32) == ROCK_ZONE_GREEN
+    assert rock_zone(1000i32) == ROCK_ZONE_GREEN
+    assert rock_zone(5000i32) == ROCK_ZONE_GREEN
+    assert rock_is_warning(100i32)
+    assert !rock_is_warning(200i32)
+    assert rock_zone_name(ROCK_ZONE_RED) == "red"
+    assert rock_zone_name(ROCK_ZONE_YELLOW) == "yellow"
+    assert rock_zone_name(ROCK_ZONE_GREEN) == "green"
+    assert rock_zone_name(99u32) == "green"
+    assert rock_zone_color(ROCK_ZONE_RED) == gh.draw.rgb(220u32, 48u32, 52u32)
+    assert rock_zone_color(ROCK_ZONE_YELLOW) != rock_zone_color(ROCK_ZONE_GREEN)
+    assert ROCK_WARNING_PERMILLE == 150
+}
+
+test "ui_hud_extras streak milestone shake and blown flash" {
+    assert is_streak_milestone(10u32)
+    assert is_streak_milestone(20u32)
+    assert is_streak_milestone(30u32)
+    assert is_streak_milestone(100u32)
+    assert !is_streak_milestone(0u32)
+    assert !is_streak_milestone(9u32)
+    assert !is_streak_milestone(11u32)
+    assert streak_shake_offset(10u32, 0u32) == -2i32
+    assert streak_shake_offset(10u32, 59u32) == -2i32
+    assert streak_shake_offset(10u32, 60u32) == 2i32
+    assert streak_shake_offset(10u32, 299u32) == -2i32
+    assert streak_shake_offset(10u32, 300u32) == 0i32
+    assert streak_shake_offset(15u32, 0u32) == 0i32
+    assert streak_blown_visible(0u32)
+    assert streak_blown_visible(999u32)
+    assert !streak_blown_visible(1000u32)
+    assert !streak_blown_visible(4294967295u32)
+    assert streak_blown_alpha(0u32) == 255u32
+    assert streak_blown_alpha(1000u32) == 0u32
+    assert streak_blown_alpha(500u32) < 255u32 && streak_blown_alpha(500u32) > 0u32
+}
+
+test "ui_hud_extras mtv caption and score text" {
+    let (t, by, a) = mtv_caption(0u32)
+    assert t == "Shout At The Devil" && by == "as made famous by" && a == "Motley Crue"
+    let performed = 0u32
+    for i in 0..64u64 { performed += songs.PERFORMED[i].to_u32() }
+    assert performed == 26u32
+    assert !mtv_caption_visible(999u32)
+    assert mtv_caption_visible(1000u32) && mtv_caption_visible(5999u32)
+    assert !mtv_caption_visible(6000u32)
+    assert format_score_text(12345u32) == "12345"
+    assert format_score_text(0u32) == "0"
+    assert gh.ui_text.MTV_MADE_FAMOUS == "as made famous by"
+}

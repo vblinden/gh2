@@ -1,0 +1,268 @@
+namespace gh.venueanim
+
+// The venues' authored animation (anim_meta, built by tools/venue_anim.py):
+// video screen flipbooks, tickers, projections, neon, sparks, swinging lamps
+// and other props. A mesh it knows takes its texture, material colour, UV
+// matrix and position from the MatAnims and TransAnims the current excitement
+// level plays; every other mesh is drawn as saved.
+
+const B_COLOUR: u32 = 0u32
+const B_ALPHA: u32 = 1u32
+const B_OFFSET: u32 = 2u32
+const B_SCALE: u32 = 3u32
+const B_TEXTURE: u32 = 4u32
+const B_MOVE: u32 = 5u32
+/// Anim frames a second.
+const FPS: f32 = 30.0
+
+/// What the bindings of one mesh say at one moment.
+@derive(Copy)
+pub struct Look {
+    pub tex: i32,           // milo_art texture, -1 = the mesh's own
+    pub tinted: bool,
+    pub color: [f32; 4],
+    pub alpha: f32,         // of the material, -1 = as saved
+    pub scaled: bool,
+    pub uv_scale: [f32; 2],
+    pub uv_offset: [f32; 2],
+    pub moved: bool,
+    pub offset: [f32; 12],  // world offset, milo columns
+}
+
+fn rest() -> Look {
+    Look {
+        tex: -1i32, tinted: false, color: [1.0, 1.0, 1.0, 1.0], alpha: -1.0, scaled: false, uv_scale: [1.0, 1.0],
+        uv_offset: [0.0, 0.0], moved: false, offset: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+    }
+}
+
+/// The trigger level: bad (and boot), okay, great (and peak or star power).
+pub fn level(excitement: u32, star_power: bool) -> u32 {
+    if star_power || excitement >= 3u32 { return 2u32 }
+    if excitement <= 1u32 { return 0u32 }
+    1u32
+}
+
+/// Index of `mesh` among the animated meshes, or -1.
+pub fn find(mesh: u32) -> i32 {
+    let lo = 0u64
+    let hi = anim_meta.MESH.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if anim_meta.MESH[mid] == mesh { return mid.to_i32() }
+        if anim_meta.MESH[mid] < mesh { lo = mid + 1u64 } else { hi = mid }
+    }
+    -1i32
+}
+
+/// The frame binding `b` shows `anim_ms` into the song.
+pub fn frame(b: u32, anim_ms: u32) -> f32 {
+    let k = b.to_u64() * 4u64
+    let lo = anim_meta.WINDOW[k]
+    let span = anim_meta.WINDOW[k + 1u64]
+    if span <= 0.0 { return lo }
+    // Ticks in f64: an f32 would drop milliseconds late in a session.
+    let ticks = anim_ms.to_f64() * 0.001 * FPS.to_f64() * anim_meta.WINDOW[k + 2u64].to_f64()
+    let x = ticks + (anim_meta.WINDOW[k + 3u64] - lo).to_f64()
+    let turns = (x / span.to_f64()).to_u64()
+    lo + (x - turns.to_f64() * span.to_f64()).to_f32()
+}
+
+fn stride(channel: u32) -> u64 {
+    if channel == B_COLOUR { return 5u64 }
+    if channel == B_ALPHA || channel == B_TEXTURE { return 2u64 }
+    if channel == B_MOVE { return 13u64 }
+    3u64
+}
+
+/// The keys around `at`: offsets into KEY of the two, and the blend.
+fn around(first: u64, count: u64, width: u64, at: f32) -> (u64, u64, f32) {
+    let lo = 0u64
+    let hi = count
+    // The last key at or before `at`.
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if anim_meta.KEY[first + mid * width + width - 1u64] <= at { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return (first, first, 0.0) }
+    let a = first + (lo - 1u64) * width
+    if lo == count { return (a, a, 0.0) }
+    let b = a + width
+    let t0 = anim_meta.KEY[a + width - 1u64]
+    let t1 = anim_meta.KEY[b + width - 1u64]
+    (a, b, if t1 > t0 { (at - t0) / (t1 - t0) } else { 0.0 })
+}
+
+fn value(a: u64, b: u64, t: f32, i: u64) -> f32 { anim_meta.KEY[a + i] + (anim_meta.KEY[b + i] - anim_meta.KEY[a + i]) * t }
+
+/// Offset `a` after offset `b`, both milo columns.
+fn compose(a: [f32; 12], b: [f32; 12]) -> [f32; 12] {
+    let out: [f32; 12] = [0.0f32; 12]
+    for c in 0..4u64 {
+        for r in 0..3u64 {
+            out[c * 3u64 + r] = a[r] * b[c * 3u64] + a[3u64 + r] * b[c * 3u64 + 1u64] + a[6u64 + r] * b[c * 3u64 + 2u64]
+        }
+    }
+    for r in 0..3u64 { out[9u64 + r] += a[9u64 + r] }
+    out
+}
+
+/// The look of animated mesh `item` (see `find`) at `level`.
+pub fn look(item: u32, level: u32, anim_ms: u32) -> Look {
+    let l = rest()
+    let at = (item * 3u32 + level).to_u64()
+    for r in anim_meta.START[at]..anim_meta.START[at + 1u64] {
+        let b = anim_meta.REF[r.to_u64()]
+        let k = b.to_u64() * 3u64
+        let channel = anim_meta.BIND[k]
+        let width = stride(channel)
+        let (p, q, t) = around(anim_meta.BIND[k + 1u64].to_u64(), anim_meta.BIND[k + 2u64].to_u64(), width, frame(b, anim_ms))
+        if channel == B_TEXTURE {
+            // Flipbooks step; they do not blend.
+            l.tex = anim_meta.KEY[p].to_i32()
+        } else if channel == B_COLOUR {
+            l.tinted = true
+            for i in 0..4u64 { l.color[i] = value(p, q, t, i) }
+        } else if channel == B_ALPHA {
+            l.alpha = value(p, q, t, 0u64)
+        } else if channel == B_OFFSET {
+            l.uv_offset = [value(p, q, t, 0u64), value(p, q, t, 1u64)]
+        } else if channel == B_SCALE {
+            l.scaled = true
+            l.uv_scale = [value(p, q, t, 0u64), value(p, q, t, 1u64)]
+        } else {
+            let m: [f32; 12] = [0.0f32; 12]
+            for i in 0..12u64 { m[i] = value(p, q, t, i) }
+            l.offset = if l.moved { compose(l.offset, m) } else { m }
+            l.moved = true
+        }
+    }
+    l
+}
+
+fn chan(x: f32) -> u32 { if x >= 1.0 { 255u32 } else if x > 0.0 { (x * 255.0 + 0.5).to_u32() } else { 0u32 } }
+
+/// One venue mesh with whatever animation the excitement level plays on it.
+pub fn draw_mesh(mut fb: [u32], mut zb: [f32], vp: gh.r3d.Viewport, view_proj: gh.r3d.Mat4, art: [u8], milo: [u8], venue: u32, now: [f32], mesh: u32, model: gh.r3d.Mat4, alpha_scale: u32, excitement: u32, star_power: bool, anim_ms: u32) -> u32 {
+    let item = find(mesh)
+    if item < 0i32 {
+        return gh.scene_render.draw_venue_mesh_in(mut fb, mut zb, vp, view_proj, art, milo, venue, now, mesh, model, 0xffffffffu32, alpha_scale, false)
+    }
+    let vc = gh.meshart.mesh_vertex_count_in(art, mesh)
+    let ic = gh.meshart.mesh_index_count_in(art, mesh)
+    if vc == 0u32 || ic < 3u32 || gh.meshart.mesh_geom_in(art, mesh) < 0i32 { return 0u32 }
+    let l = look(item.to_u32(), level(excitement, star_power), anim_ms)
+    let flags = gh.meshart.mesh_flags_in(art, mesh)
+    let own_color = flags & gh.meshart.MESH_FLAG_MAT_COLOR != 0u32
+    let mat = gh.scene_render.material_for_mesh_in(art, mesh)
+    let tex_id = if l.tex >= 0i32 { l.tex } else { gh.meshart.mesh_texture_id_in(art, mesh) }
+    let tex = gh.r3d.tex_none()
+    if tex_id >= 0i32 { gh.r3d.tex_milo_in_into(mut tex, milo, tex_id.to_u32()) }
+    mat.has_texture = gh.r3d.tex_is_valid(tex)
+    mat.tex_filter = gh.r3d.FILTER_BILINEAR
+    // A prelit material's colour is in its vertices, not the material.
+    if l.tinted && own_color { mat.tint = gh.r3d.pack_color_a(chan(l.color[0]), chan(l.color[1]), chan(l.color[2]), 255u32) }
+    if l.alpha >= 0.0 {
+        mat.alpha = chan(l.alpha)
+    } else if l.tinted {
+        mat.alpha = chan(l.color[3])
+    }
+    mat.alpha = (mat.alpha * std.num.min(alpha_scale, 255u32)) / 255u32
+    if mat.alpha == 0u32 { return 0u32 }
+    if mat.alpha < 250u32 && mat.blend != gh.r3d.BLEND_ADDITIVE {
+        mat.blend = gh.r3d.BLEND_ALPHA
+        mat.depth_write = false
+    }
+    let placed = if l.moved { gh.r3d.mat4_mul(gh.scene_render.mat4_from_milo_cols(l.offset), model) } else { model }
+    let slot = (flags >> gh.meshart.MESH_ENV_SHIFT) & 63u32
+    let env = if slot == 0u32 { gh.lighting.unlit() } else { gh.lighting.env(now, venue, slot - 1u32) }
+    let (all_zero, _partial) = gh.scene_render.mesh_alpha_scan_in(art, mesh)
+    let (su, sv) = gh.meshart.mesh_uv_scale_in(art, mesh)
+    let scale_u = if l.scaled { l.uv_scale[0] } else if su == 0.0 { 1.0 } else { su }
+    let scale_v = if l.scaled { l.uv_scale[1] } else if sv == 0.0 { 1.0 } else { sv }
+    let mvp = gh.r3d.mat4_mul(view_proj, placed)
+    let verts = Vec.filled<gh.r3d.Vertex>(vc.to_u64(), gh.r3d.Vertex { pos: gh.r3d.vec3(0.0, 0.0, 0.0), normal: gh.r3d.vec3(0.0, 0.0, 0.0), u: 0.0, v: 0.0, color: 0xffffffffu32 })
+    for vi in 0..vc {
+        let vtx = gh.scene_render.vertex_for_mesh_in(art, mesh, vi, all_zero)
+        let (u, v) = gh.meshart.mesh_vertex_uv_in(art, mesh, vi)
+        vtx.u = u * scale_u + l.uv_offset[0]
+        vtx.v = v * scale_v + l.uv_offset[1]
+        if own_color { vtx.color |= 0x00ffffffu32 }
+        if env.lit {
+            vtx.color = if env.count == 0u64 { gh.lighting.shade(vtx.color, env.ambient) } else {
+                let p = gh.r3d.mat4_transform_point(placed, vtx.pos)
+                let n = gh.r3d.vec3_normalized(gh.r3d.mat4_transform_direction(placed, vtx.normal))
+                if own_color { gh.lighting.shade(vtx.color, gh.lighting.at(env, p, n)) } else { gh.lighting.prelit(vtx.color, env, p, n) }
+            }
+        }
+        verts[vi.to_u64()] = vtx
+    }
+    let drawn = 0u32
+    let i = 0u32
+    while i + 2u32 < ic {
+        let a = gh.meshart.mesh_index_in(art, mesh, i)
+        let b = gh.meshart.mesh_index_in(art, mesh, i + 1u32)
+        let c = gh.meshart.mesh_index_in(art, mesh, i + 2u32)
+        if a < vc && b < vc && c < vc {
+            drawn += gh.r3d.draw_tri_in(mut fb, mut zb, vp, mvp, verts[a.to_u64()], verts[b.to_u64()], verts[c.to_u64()], mat, tex)
+        }
+        i += 3u32
+    }
+    drawn
+}
+
+// ---- tests -----------------------------------------------------------------
+
+/// Texture ids mesh `item` shows over `ms` at `level`, in order of first use.
+fn frames_of(item: u32, level: u32, ms: u32) -> Vec<i32> {
+    let out = Vec.new<i32>()
+    let t = 0u32
+    while t < ms {
+        let tex = look(item, level, t).tex
+        let seen = false
+        for x in out { if x == tex { seen = true } }
+        if tex >= 0i32 && !seen { out.push(tex) }
+        t += 100u32
+    }
+    out
+}
+
+test "the trigger level follows excitement and star power" {
+    assert level(0u32, false) == 0u32 && level(1u32, false) == 0u32
+    assert level(2u32, false) == 1u32
+    assert level(3u32, false) == 2u32 && level(1u32, true) == 2u32
+}
+
+test "animated meshes are sorted and every binding is in range" {
+    assert anim_meta.START.len() == anim_meta.MESH.len() * 3u64 + 1u64
+    assert anim_meta.WINDOW.len() / 4u64 == anim_meta.BIND.len() / 3u64
+    for i in 1..anim_meta.MESH.len() { assert anim_meta.MESH[i - 1u64] < anim_meta.MESH[i] }
+    for k in 0..anim_meta.BIND.len() / 3u64 {
+        let channel = anim_meta.BIND[k * 3u64]
+        assert anim_meta.BIND[k * 3u64 + 1u64].to_u64() + anim_meta.BIND[k * 3u64 + 2u64].to_u64() * stride(channel) <= anim_meta.KEY.len()
+    }
+    for i in 0..anim_meta.MESH.len() { assert find(anim_meta.MESH[i]) == i.to_i32() }
+    assert find(0u32) == -1i32
+}
+
+test "a looping flipbook steps through its frames at 30 a second" {
+    // Battle's screens: some mesh shows the hand after three seconds of
+    // flicker, and the loop starts again after six.
+    let found = false
+    for i in 0..anim_meta.MESH.len() {
+        let item = i.to_u32()
+        let frames = frames_of(item, 2u32, 6000u32)
+        if frames.len() != 3u64 { continue }
+        let early = look(item, 2u32, 100u32).tex
+        let late = look(item, 2u32, 3500u32).tex
+        if late != early && look(item, 2u32, 6100u32).tex == early && look(item, 2u32, 5900u32).tex == late { found = true }
+    }
+    assert found
+}
+
+test "offsets compose like the matrices they are" {
+    let shift: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 3.0]
+    let turn: [f32; 12] = [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+    let both = compose(turn, shift)
+    assert both[9] == -2.0 && both[10] == 1.0 && both[11] == 3.0
+}

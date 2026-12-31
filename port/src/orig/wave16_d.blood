@@ -1,0 +1,1499 @@
+namespace gh.orig
+
+// Wave-16d dedicated translations. Each function below owns one original
+// address (doc heading plus address-suffixed name) and implements the real
+// control flow / data movement of the decompiled body on explicit Blood
+// storage: errno/dispatch state, DMA pool and tick models, register
+// files, object registries and stream readers. Pointers are i32 byte
+// addresses into a word array based at `base` where applicable.
+
+pub fn w16d_i16(v: i32) -> i32 {
+    let m = ((v % 65536i32) + 65536i32) % 65536i32
+    if m >= 32768i32 { m - 65536i32 } else { m }
+}
+
+pub fn w16d_word_idx(base: i32, addr: i32) -> i32 {
+    (addr - base) / 4i32
+}
+
+pub fn w16d_f32_signed_bits(x: f32) -> i32 {
+    std.f32.to_bits(x).to_i32()
+}
+
+// ================= FUN_002fe248 =================
+
+@repr(C) @derive(Copy)
+pub struct W16dLog10f002fe248 {
+    pub mode: i32 = 0i32,
+    pub dat_460c68: i32 = 0i32,
+    pub dat_461730: i32 = 0i32,
+    // Context word FUN_00103a10(0, DAT_00461730) produces.
+    pub ctx_461730_val: i64 = 0i64,
+    // DAT_004610f4: the kernel result for a zero input.
+    pub log10_zero_bits: i32 = -8388608i32,
+    // Word FUN_00301a70's dispatch writes into the descriptor.
+    pub dispatch_i50: i32 = 0i32,
+    pub dispatch_i50_set: bool = false,
+    pub stack_kind: i32 = 0i32,
+    pub stack_name: i32 = 0i32,
+    pub stack_arg68: i64 = 0i64,
+    pub stack_arg60: i64 = 0i64,
+    pub stack_arg58: i64 = 0i64,
+    pub stack_i50: i32 = 0i32,
+    // The errno register (*FUN_00303900()).
+    pub errno_reg: i32 = 0i32,
+}
+
+pub fn w16d_errno_write_002fe248(mut s: W16dLog10f002fe248, code: i32) {
+    // *FUN_00303900() = code (the errno pointer write).
+    s.errno_reg = code
+}
+
+// Widen an f32 to its f64 bit pattern (FUN_00101130 conversion).
+pub fn w16d_f64bits_002fe248(x: f32) -> i64 {
+    let bits = std.f32.to_bits(x)
+    let sign = (bits >> 31u32).to_u64()
+    let exp = ((bits >> 23u32) & 0xffu32).to_i64()
+    let frac = bits & 0x7fffffu32
+    let u = if exp == 255i64 {
+        (sign << 63u32) | (2047u64 << 52u32) | ((frac.to_u64()) << 29u32)
+    } else if exp == 0i64 {
+        if frac == 0u32 {
+            sign << 63u32
+        } else {
+            let f = frac
+            let e = -126i64
+            while (f & 0x800000u32) == 0u32 {
+                f = f << 1u32
+                e = e - 1i64
+            }
+            (sign << 63u32) | (((e + 1023i64).to_u64()) << 52u32) | (((f & 0x7fffffu32).to_u64()) << 29u32)
+        }
+    } else {
+        (sign << 63u32) | (((exp + 896i64).to_u64()) << 52u32) | ((frac.to_u64()) << 29u32)
+    }
+    u.to_i64()
+}
+
+// FUN_002ffd00 log10 kernel: zero input reads DAT_004610f4,
+// negative input is NaN, NaN/inf double, otherwise ln(x)/ln(10).
+pub fn w16d_log10_kernel_002fe248(s: W16dLog10f002fe248, x: f32) -> i32 {
+    if x == 0.0f32 { return s.log10_zero_bits }
+    let bits = std.f32.to_bits(x)
+    if (bits & 0x7fffffffu32) > 0x7f800000u32 { return std.f32.to_bits(x + x).to_i32() }
+    if x < 0.0f32 { return std.f32.to_bits((x - x) / 0.0f32).to_i32() }
+    if (bits & 0x7fffffffu32) == 0x7f800000u32 { return std.f32.to_bits(x + x).to_i32() }
+    std.f32.to_bits(std.f32.ln(x) / 2.3025851f32).to_i32()
+}
+
+/// FUN_002fe248: log10f front-end. FUN_002ffd00() runs first and its
+/// result is the early-return value: it is returned unchanged when
+/// DAT_00461738 == -1, when FUN_00301cc8(param_1) is nonzero
+/// (computed from the float bits: only NaN payloads above the
+/// infinity pattern), or when param_1 > 0. Otherwise a stack
+/// descriptor is built: the last word (+0x50, stack_i50) is 0, the
+/// name pointer is "log10f" (0x460c60), FUN_00101130(param_1) is
+/// stored into both argument words, and the context word is
+/// DAT_00460c68 when the captured mode word is 0, else
+/// FUN_00103a10(0, DAT_00461730). param_1 == 0 sets kind 2, any
+/// other (negative) input sets kind 1. When the mode word is 2 the
+/// errno register is written directly (0x22 for zero input, 0x21
+/// otherwise); otherwise FUN_00301a70(&descriptor) dispatches
+/// (returning 0, so errno is written 0x21). The descriptor word at
+/// stack_i50 (possibly set by the dispatch) is then written
+/// through the errno pointer when nonzero, and the function
+/// returns the kernel result through FUN_00104210.
+pub fn w16d_log10f_002fe248(mut s: W16dLog10f002fe248, param1: f32) -> i32 {
+    let uvar5 = w16d_log10_kernel_002fe248(s, param1)
+    let ivar1 = s.mode
+    if s.mode == -1i32 { return uvar5 }
+    let absbits = (std.f32.to_bits(param1) & 0x7fffffffu32).to_i32()
+    let cc8 = (0x7f800000i32 - absbits) >> 31i32
+    if cc8 != 0i32 { return uvar5 }
+    if 0.0f32 < param1 { return uvar5 }
+    s.stack_i50 = 0i32
+    s.stack_name = 0x460c60i32
+    s.stack_arg68 = w16d_f64bits_002fe248(param1)
+    s.stack_arg60 = s.stack_arg68
+    if ivar1 == 0i32 {
+        s.stack_arg58 = s.dat_460c68.to_i64()
+    } else {
+        s.stack_arg58 = s.ctx_461730_val
+    }
+    let dispatch = false
+    if param1 == 0.0f32 {
+        s.stack_kind = 2i32
+        if s.mode != 2i32 {
+            dispatch = true
+        } else {
+            uvar5 = 0x22i32
+            w16d_errno_write_002fe248(mut s, uvar5)
+        }
+    } else {
+        s.stack_kind = 1i32
+        if s.mode != 2i32 {
+            dispatch = true
+        } else {
+            uvar5 = 0x21i32
+            w16d_errno_write_002fe248(mut s, uvar5)
+        }
+    }
+    if dispatch {
+        // FUN_00301a70 returns 0 and may set the descriptor word.
+        if s.dispatch_i50_set { s.stack_i50 = s.dispatch_i50 }
+        uvar5 = 0x21i32
+        w16d_errno_write_002fe248(mut s, uvar5)
+    }
+    if s.stack_i50 != 0i32 {
+        w16d_errno_write_002fe248(mut s, s.stack_i50)
+    }
+    w16d_log10_kernel_002fe248(s, param1)
+}
+
+test "wave16d FUN_002fe248 early exits, mode-2 errno and dispatch tail" {
+    let a = W16dLog10f002fe248 {}
+    a.mode = -1i32
+    let ra = w16d_log10f_002fe248(mut a, 1.0f32)
+    assert ra == 0i32 && a.errno_reg == 0i32 && a.stack_kind == 0i32
+    let b = W16dLog10f002fe248 {}
+    let nanv = std.f32.from_bits(0x7fc00001u32)
+    let rb = w16d_log10f_002fe248(mut b, nanv)
+    assert rb == std.f32.to_bits(nanv + nanv).to_i32() && b.stack_kind == 0i32 && b.errno_reg == 0i32
+    let c = W16dLog10f002fe248 {}
+    let rc = w16d_log10f_002fe248(mut c, 2.5f32)
+    let rcf = std.f32.from_bits(rc.to_u32())
+    assert rcf > 0.39f32 && rcf < 0.4f32 && c.stack_kind == 0i32
+    let d = W16dLog10f002fe248 {}
+    d.mode = 2i32
+    d.dat_461730 = 4242i32
+    d.ctx_461730_val = 777i64
+    d.log10_zero_bits = 424242i32
+    let rd = w16d_log10f_002fe248(mut d, 0.0f32)
+    assert rd == 424242i32 && d.stack_kind == 2i32 && d.stack_name == 0x460c60i32
+    assert d.stack_arg68 == 0i64 && d.stack_arg60 == 0i64 && d.stack_arg58 == 777i64
+    assert d.errno_reg == 0x22i32
+    let e = W16dLog10f002fe248 {}
+    e.mode = 2i32
+    let re = w16d_log10f_002fe248(mut e, -4.0f32)
+    assert std.f32.from_bits(re.to_u32()) != std.f32.from_bits(re.to_u32())
+    assert e.stack_kind == 1i32 && e.errno_reg == 0x21i32
+    assert e.stack_arg68 == (0xc010000000000000u64).to_i64()
+    let f = W16dLog10f002fe248 {}
+    f.mode = 0i32
+    f.dat_460c68 = 888i32
+    f.dispatch_i50 = 55i32
+    f.dispatch_i50_set = true
+    let rf = w16d_log10f_002fe248(mut f, -1.0f32)
+    assert std.f32.from_bits(rf.to_u32()) != std.f32.from_bits(rf.to_u32())
+    assert f.stack_arg58 == 888i64 && f.stack_arg68 == (0xbff0000000000000u64).to_i64()
+    assert f.errno_reg == 55i32 && f.stack_i50 == 55i32
+    let g = W16dLog10f002fe248 {}
+    g.mode = 1i32
+    g.log10_zero_bits = 321i32
+    let rg = w16d_log10f_002fe248(mut g, 0.0f32)
+    assert rg == 321i32 && g.errno_reg == 0x21i32 && g.stack_kind == 2i32
+}
+
+// ================= FUN_002f90c0 =================
+
+@repr(C) @derive(Copy)
+pub struct W16dDma002f90c0 {
+    pub f08: i32 = 0i32,
+    pub f0c: i32 = 0i32,
+    pub f1c: i32 = 0i32,
+    pub f20: i32 = 0i32,
+    pub f24: i32 = 0i32,
+    pub f28: i32 = 0i32,
+    pub f2c: i32 = 0i32,
+    pub f30: i32 = 0i32,
+    pub f34: u32 = 0u32,
+    // Function-pointer slot registry keyed by the +0x24 handler
+    // id: the result the slot at +4 returns for (f24, f08, f0c).
+    pub slot_keys: [i32; 8] = [0i32; 8],
+    pub slot_values: [i64; 8] = [0i64; 8],
+    pub slot_count: u32 = 0u32,
+    // Cache-flush ranges enqueued by FUN_002f82c0 calls.
+    pub flush_addr: [i64; 8] = [0i64; 8],
+    pub flush_size: [i64; 8] = [0i64; 8],
+    pub flush_len: u32 = 0u32,
+    // Interrupt state toggled by FUN_002fb9f8 / FUN_002fba48.
+    pub intr_enabled: bool = true,
+    // Descriptor pool at 0x529500 (FUN_002f8600 / FUN_002f8630):
+    // round-robin counter and modulus, fixed-slot base and index.
+    pub pool_counter: i32 = 0i32,
+    pub pool_mod: i32 = 1i32,
+    pub pool_base: i64 = 700000i64,
+    pub pool_slot_base: i64 = 800000i64,
+    pub pool_slot_index: i32 = 0i32,
+    pub pool_slot_count: i32 = 0i32,
+    // Block descriptor words written through the allocated block.
+    pub out10: i64 = -777i64,
+    pub out18: i64 = -777i64,
+    pub out1c: i64 = -777i64,
+    pub out20: i64 = -777i64,
+    // Stack DMA descriptor array.
+    pub ai_stack: [i64; 8] = [0i64; 8],
+    // DMA engine tick model: sceSifSetDma succeeds once the tick
+    // reaches dma_ready_at; each failed attempt burns the 0x100000
+    // busy delay (advancing the tick by that many cycles).
+    pub dma_tick: i64 = 0i64,
+    pub dma_ready_at: i64 = 0i64,
+    // SIF path state: the current FUN_002f80f8 descriptor and its
+    // tick/ready model (one tick per attempt).
+    pub sif_tick: i64 = 0i64,
+    pub sif_ready_at: i64 = 0i64,
+    pub sif_block: i64 = 0i64,
+    pub sif_len: i32 = 0i32,
+    pub sif_src: i64 = 0i64,
+    pub sif_addr: i32 = 0i32,
+    pub sif_bytes: i32 = 0i32,
+}
+
+pub fn w16d_flush_enqueue_002f90c0(mut s: W16dDma002f90c0, addr: i64, size: i64) {
+    if s.flush_len < 8u32 {
+        s.flush_addr[s.flush_len.to_u64()] = addr
+        s.flush_size[s.flush_len.to_u64()] = size
+        s.flush_len += 1u32
+    }
+}
+
+/// FUN_002f90c0: submit one DMA job. The function pointer at +4 is
+/// called with (+0x24, +8, +0xc) through the slot registry; when it
+/// returns nonzero the word at +0x2c becomes the byte size (ivar5).
+/// A positive +0xc enqueues a cache flush of +8 through
+/// FUN_002f82c0, and a positive size enqueues (result, size).
+/// Between FUN_002fb9f8 (interrupts off) and FUN_002fba48
+/// (interrupts on) a descriptor block is taken from the pool:
+/// FUN_002f8600 round-robin when flag bit 2 of +0x34 is clear,
+/// else FUN_002f8630 fixed slot; its +0x20 word is 0x8000000a and
+/// +0x1c is the word at +0x1c. When +0x30 is 0 the block's +0x18
+/// and +0x10 words are zeroed, an optional first stack descriptor
+/// (result, +0x28, size, 0) is built when size > 0, the block
+/// descriptor (block, +0x20, 0x40, 0) follows in the next slot, and
+/// sceSifSetDma(stack, count) is retried after a 0x100000-cycle
+/// busy delay until the DMA tick reaches dma_ready_at. Otherwise
+/// FUN_002f80f8(0xffffffff80000008, block, 0x40, result, +0x28,
+/// size) is retried (one tick per attempt) until the SIF tick
+/// reaches sif_ready_at.
+pub fn w16d_dma_submit_002f90c0(mut s: W16dDma002f90c0) {
+    let ivar5 = 0i32
+    let lvar2 = 0i64
+    let scap = if s.slot_count > 8u32 { 8u32 } else { s.slot_count }
+    let si = 0u32
+    while si < scap {
+        if s.slot_keys[si.to_u64()] == s.f24 {
+            lvar2 = s.slot_values[si.to_u64()]
+            break
+        }
+        si += 1u32
+    }
+    if lvar2 != 0i64 { ivar5 = s.f2c }
+    if 0i32 < s.f0c {
+        w16d_flush_enqueue_002f90c0(mut s, s.f08.to_i64(), 0i64)
+    }
+    if 0i32 < ivar5 {
+        w16d_flush_enqueue_002f90c0(mut s, lvar2, ivar5.to_i64())
+    }
+    // FUN_002fb9f8 disables interrupts while submitting.
+    s.intr_enabled = false
+    let block = 0i64
+    if (s.f34 & 4u32) == 0u32 {
+        let idx = if s.pool_mod != 0i32 { s.pool_counter % s.pool_mod } else { 0i32 }
+        s.pool_counter = idx + 1i32
+        block = s.pool_base + idx.to_i64() * 64i64
+    } else {
+        if s.pool_slot_index < 0i32 || s.pool_slot_count <= s.pool_slot_index {
+            let idx2 = if s.pool_mod != 0i32 { s.pool_counter % s.pool_mod } else { 0i32 }
+            s.pool_counter = idx2 + 1i32
+            block = s.pool_base + idx2.to_i64() * 64i64
+        } else {
+            block = s.pool_slot_base + s.pool_slot_index.to_i64() * 64i64
+        }
+    }
+    // FUN_002fba48 re-enables interrupts.
+    s.intr_enabled = true
+    s.out20 = 0x8000000au64.to_i64()
+    s.out1c = s.f1c.to_i64()
+    if s.f30 == 0i32 {
+        s.out18 = 0i64
+        s.out10 = 0i64
+        if 0i32 < ivar5 {
+            s.ai_stack[1] = s.f28.to_i64()
+            s.ai_stack[0] = lvar2
+            s.ai_stack[3] = 0i64
+            s.ai_stack[2] = ivar5.to_i64()
+        }
+        let uvar7 = if 0i32 < ivar5 { 1u32 } else { 0u32 }
+        ivar5 = s.f20
+        let slot = uvar7.to_i32() * 4i32
+        s.ai_stack[slot.to_u64()] = block
+        s.ai_stack[(slot + 1i32).to_u64()] = ivar5.to_i64()
+        s.ai_stack[(slot + 2i32).to_u64()] = 0x40i64
+        s.ai_stack[(slot + 3i32).to_u64()] = 0i64
+        while s.dma_tick < s.dma_ready_at {
+            s.dma_tick = s.dma_tick + 0x100000i64
+        }
+    } else {
+        s.sif_block = block
+        s.sif_len = 0x40i32
+        s.sif_src = lvar2
+        s.sif_addr = s.f28
+        s.sif_bytes = ivar5
+        while s.sif_tick < s.sif_ready_at {
+            s.sif_tick = s.sif_tick + 1i64
+        }
+    }
+}
+
+test "wave16d FUN_002f90c0 dma descriptors, retry delay and sif path" {
+    let s = W16dDma002f90c0 {}
+    s.f08 = 111i32
+    s.f0c = 0i32
+    s.f1c = 222i32
+    s.f20 = 333i32
+    s.f24 = 444i32
+    s.f28 = 555i32
+    s.f2c = 20i32
+    s.f34 = 0x00030000u32
+    s.slot_keys[0] = 444i32
+    s.slot_values[0] = 500i64
+    s.slot_count = 1u32
+    s.pool_base = 700000i64
+    s.pool_mod = 4i32
+    w16d_dma_submit_002f90c0(mut s)
+    assert s.flush_len == 1u32 && s.flush_addr[0] == 500i64 && s.flush_size[0] == 20i64
+    assert s.intr_enabled == true && s.pool_counter == 1i32
+    assert s.out20 == 2147483658i64 && s.out1c == 222i64 && s.out18 == 0i64 && s.out10 == 0i64
+    assert s.ai_stack[0] == 500i64 && s.ai_stack[1] == 555i64 && s.ai_stack[2] == 20i64 && s.ai_stack[3] == 0i64
+    assert s.ai_stack[4] == 700000i64 && s.ai_stack[5] == 333i32.to_i64() && s.ai_stack[6] == 64i64
+    assert s.dma_tick == 0i64
+    let t = W16dDma002f90c0 {}
+    t.f0c = 7i32
+    t.f08 = 909i32
+    t.f2c = 99i32
+    t.dma_ready_at = 2097152i64
+    w16d_dma_submit_002f90c0(mut t)
+    assert t.flush_len == 1u32 && t.flush_addr[0] == 909i64
+    assert t.dma_tick == 2097152i64
+    assert t.ai_stack[0] == 700000i64 && t.ai_stack[2] == 64i64
+    let u = W16dDma002f90c0 {}
+    u.f30 = 1i32
+    u.f34 = 4u32
+    u.f28 = 1234i32
+    u.f2c = 44i32
+    u.f1c = 777i32
+    u.f24 = 432i32
+    u.slot_keys[0] = 432i32
+    u.slot_values[0] = 800i64
+    u.slot_count = 1u32
+    u.pool_slot_base = 800000i64
+    u.pool_slot_count = 10i32
+    u.pool_slot_index = 0i32
+    u.sif_ready_at = 2i64
+    w16d_dma_submit_002f90c0(mut u)
+    assert u.out10 == -777i64 && u.out18 == -777i64 && u.out1c == 777i64 && u.out20 == 2147483658i64
+    assert u.sif_tick == 2i64 && u.dma_tick == 0i64
+    assert u.sif_block == 800000i64 && u.sif_len == 64i32
+    assert u.sif_src == 800i64 && u.sif_addr == 1234i32 && u.sif_bytes == 44i32
+}
+
+// ================= FUN_0029f790 =================
+
+@repr(C) @derive(Copy)
+pub struct W16dCtor0029f790 {
+    pub words: [i32; 192] = [0i32; 192],
+    pub base: i32 = 65536i32,
+    pub table15b0: [i32; 32] = [0i32; 32],
+    pub stack1c0: [i32; 32] = [0i32; 32],
+    pub stack1c0_addr: i32 = 2000000i32,
+    pub table3f0de8: [i32; 32] = [0i32; 32],
+    pub stack140: [i32; 32] = [0i32; 32],
+    pub stack140_addr: i32 = 2100000i32,
+    pub stackc0_addr: i32 = 2200000i32,
+    pub t15b8: i32 = 0i32,
+    pub adj15b8: i32 = 0i32,
+    pub ca08_val: i32 = 0x003dca08i32,
+    pub bb398_stack_addr: i32 = -777101i32,
+    pub b54_stack_addr: i32 = -777102i32,
+}
+
+pub fn w16d_set_qword_0029f790(mut s: W16dCtor0029f790, idx: i32, val: i32) {
+    if idx >= 0i32 && idx + 1i32 < 192i32 {
+        s.words[idx.to_u64()] = val
+        s.words[(idx + 1i32).to_u64()] = 0i32
+    }
+}
+
+/// FUN_0029f790: constructor (param_2 nonzero = inplace subobject).
+/// Word indices are undefined4 offsets from the object base. Inplace:
+/// words 0x25/0x39 take base+0xa2*4 and words
+/// 0x6c/0x68/0x38/0x34/0xa2/0x24/0x0 take base+0x98*4, then
+/// FUN_002c0a10(base+0x98*4) initialises the list head there. The
+/// DAT_003e15b0 table (0x80 bytes)
+/// is copied to a stack local, its address is installed through the
+/// pointer stored at word 0xa2 (an 8-byte write, so the following
+/// word is zeroed), the DAT_003e15b8 short is rebased by
+/// (short)word0x39_ptr - ((short)*word0x39_ptr - 8) into both the
+/// stored field and the low short of stack word 2, and word 0xa3
+/// takes DAT_003e1598. FUN_001b2a20(param_1, 0) always runs. The
+/// DAT_003f0de8 qword is installed through *word0 and DAT_003f0dd0
+/// through *(word0x25 + 4 bytes); when not inplace the DAT_003f0de8
+/// table (0x80 bytes) is copied to a stack local and the stack
+/// addresses replace those two installed values. Tail assignments
+/// (in order, later overwriting earlier): 0x86=3e4fb8, 0x31=3f0f00,
+/// 0x85=0x3f000000, 0x84=0x3f000000, 0x37=3f0eb0, 0x66=3f0e98,
+/// 0x69=3f0e68, 0x22=3f0f50, 0x87=*word0, 0x88=0, 0x89=3e7458,
+/// 0x86=3e4f90, 0x8a=*word0, 0x8b=0, 0x8c=3e7458, 0x89=3e7648,
+/// 0x8d=*word0, 0x8e=0, 0x8f=3e7458, 0x8c=3e7648, 0x90=*word0, 0x91=0,
+/// 0x92=3e7458, 0x8f=3e7648, 0x93=*word0, 0x94=0, 0x92=3e7648,
+/// 0x95=0x3dcccccd. Returns the object base.
+pub fn w16d_construct_0029f790(mut s: W16dCtor0029f790, inplace: bool) -> i32 {
+    let base = s.base
+    if inplace {
+        let p98 = base + 0x98i32 * 4i32
+        let pa2 = base + 0xa2i32 * 4i32
+        s.words[0x25] = pa2
+        s.words[0x39] = pa2
+        s.words[0x6c] = p98
+        s.words[0x68] = p98
+        s.words[0x38] = p98
+        s.words[0x34] = p98
+        s.words[0xa2] = p98
+        s.words[0x24] = p98
+        s.words[0] = p98
+        // FUN_002c0a10 list head at word 0x98.
+        s.words[0x98] = 0x003f16c8i32
+        s.words[0x99] = 0i32
+        s.words[0x9a] = 0x003f1a10i32
+        s.words[0x9b] = 0i32
+        s.words[0x9c] = p98
+        s.words[0x9d] = 0i32
+        s.words[0x9e] = 0i32
+        s.words[0x9f] = s.ca08_val
+        s.words[0xa0] = p98 + 32i32
+        s.words[0xa1] = p98 + 32i32
+        let pu1 = s.words[0x39]
+        let pu1_idx = w16d_word_idx(base, pu1)
+        let deref1 = s.words[pu1_idx.to_u64()]
+        let tgt1 = w16d_word_idx(base, deref1)
+        w16d_set_qword_0029f790(mut s, tgt1, 0x3e15b0i32)
+        let ci = 0i32
+        while ci < 32i32 {
+            s.stack1c0[ci.to_u64()] = s.table15b0[ci.to_u64()]
+            ci = ci + 1i32
+        }
+        w16d_set_qword_0029f790(mut s, tgt1, s.stack1c0_addr)
+        s.adj15b8 = s.t15b8 + (w16d_i16(pu1) - (w16d_i16(deref1) - 8i32))
+        s.stack1c0[2] = (s.stack1c0[2] & -65536i32) | (s.adj15b8 & 65535i32)
+        if pu1_idx + 1i32 >= 0i32 && pu1_idx + 1i32 < 192i32 {
+            s.words[(pu1_idx + 1i32).to_u64()] = 0x3e1598i32
+        }
+    }
+    // FUN_001b2a20(obj, 0) base installs visible after the tail:
+    // FUN_002bb398 template through *word0 (overwritten below),
+    // words 0x22/0x11..0x1b, FUN_001b54d0 at +0x24 (0x26=1, 0x2c/0x30
+    // zeroed), FUN_001ab060 at +0x34 (0x35/0x36 zeroed).
+    let tgtbb = w16d_word_idx(base, s.words[0])
+    w16d_set_qword_0029f790(mut s, tgtbb, s.bb398_stack_addr)
+    s.words[0x22] = 0x003f1560i32
+    s.words[0x11] = 0x003e11f8i32
+    s.words[0x12] = 0i32
+    s.words[0x13] = 0x003dcc18i32
+    s.words[0x14] = 0i32
+    s.words[0x15] = 0i32
+    s.words[0x16] = 0i32
+    s.words[0x17] = 0i32
+    s.words[0x18] = 0i32
+    s.words[0x1a] = 0i32
+    s.words[0x1b] = 0i32
+    s.words[0x26] = 1i32
+    s.words[0x28] = 0i32
+    s.words[0x29] = 0i32
+    s.words[0x2a] = 0i32
+    s.words[0x2b] = 0i32
+    s.words[0x2c] = 0i32
+    s.words[0x30] = 0i32
+    s.words[0x35] = 0i32
+    s.words[0x36] = 0i32
+    let tgt0 = w16d_word_idx(base, s.words[0])
+    w16d_set_qword_0029f790(mut s, tgt0, 0x3f0de8i32)
+    let tgt25 = w16d_word_idx(base, s.words[0x25] + 4i32)
+    w16d_set_qword_0029f790(mut s, tgt25, 0x3f0dd0i32)
+    if !inplace {
+        let cj = 0i32
+        while cj < 32i32 {
+            s.stack140[cj.to_u64()] = s.table3f0de8[cj.to_u64()]
+            cj = cj + 1i32
+        }
+        let tgt0b = w16d_word_idx(base, s.words[0])
+        w16d_set_qword_0029f790(mut s, tgt0b, s.stack140_addr)
+        let tgt25b = w16d_word_idx(base, s.words[0x25] + 4i32)
+        w16d_set_qword_0029f790(mut s, tgt25b, s.stackc0_addr)
+    }
+    s.words[0x86] = 0x3e4fb8i32
+    s.words[0x31] = 0x3f0f00i32
+    s.words[0x85] = 0x3f000000i32
+    s.words[0x84] = 0x3f000000i32
+    s.words[0x37] = 0x3f0eb0i32
+    s.words[0x66] = 0x3f0e98i32
+    s.words[0x69] = 0x3f0e68i32
+    s.words[0x22] = 0x3f0f50i32
+    s.words[0x87] = s.words[0]
+    s.words[0x88] = 0i32
+    s.words[0x89] = 0x3e7458i32
+    s.words[0x86] = 0x3e4f90i32
+    s.words[0x8a] = s.words[0]
+    s.words[0x8b] = 0i32
+    s.words[0x8c] = 0x3e7458i32
+    s.words[0x89] = 0x3e7648i32
+    s.words[0x8d] = s.words[0]
+    s.words[0x8e] = 0i32
+    s.words[0x8f] = 0x3e7458i32
+    s.words[0x8c] = 0x3e7648i32
+    s.words[0x90] = s.words[0]
+    s.words[0x91] = 0i32
+    s.words[0x92] = 0x3e7458i32
+    s.words[0x8f] = 0x3e7648i32
+    s.words[0x93] = s.words[0]
+    s.words[0x94] = 0i32
+    s.words[0x92] = 0x3e7648i32
+    s.words[0x95] = 0x3dcccccdi32
+    base
+}
+
+test "wave16d FUN_0029f790 inplace qwords, rebase and tail overwrites" {
+    let s = W16dCtor0029f790 {}
+    let base = 65536i32
+    let i = 0i32
+    while i < 32i32 {
+        s.table15b0[i.to_u64()] = 0x12340000i32 + i
+        i = i + 1i32
+    }
+    s.t15b8 = 1000i32
+    let r = w16d_construct_0029f790(mut s, true)
+    assert r == base
+    assert s.words[0x9a] == 0x003f1a10i32 && s.words[0x11] == 0x003e11f8i32 && s.words[0x13] == 0x003dcc18i32 && s.words[0x26] == 1i32
+    assert s.words[0x25] == base + 648i32 && s.words[0x39] == base + 648i32 && s.words[0x6c] == base + 608i32
+    assert s.words[0x68] == base + 608i32 && s.words[0x24] == base + 608i32 && s.words[0] == base + 608i32
+    assert s.words[0xa2] == base + 608i32 && s.words[0x98] == 0x3f0de8i32 && s.words[0x99] == 0i32
+    assert s.words[0xa3] == 0x3f0dd0i32 && s.words[0xa4] == 0i32
+    assert s.adj15b8 == 1048i32 && s.stack1c0[2] == 0x12340418i32 && s.stack1c0[31] == 0x1234001fi32
+    assert s.words[0x86] == 0x3e4f90i32 && s.words[0x89] == 0x3e7648i32 && s.words[0x8c] == 0x3e7648i32
+    assert s.words[0x8f] == 0x3e7648i32 && s.words[0x92] == 0x3e7648i32 && s.words[0x95] == 0x3dcccccdi32
+    assert s.words[0x87] == base + 608i32 && s.words[0x93] == base + 608i32 && s.words[0x31] == 0x3f0f00i32
+    let t = W16dCtor0029f790 {}
+    t.words[0] = base + 128i32
+    t.words[0x25] = base + 160i32
+    t.words[0x38] = 777777i32
+    let j = 0i32
+    while j < 32i32 {
+        t.table3f0de8[j.to_u64()] = 5000i32 + j
+        j = j + 1i32
+    }
+    let r2 = w16d_construct_0029f790(mut t, false)
+    assert r2 == base && t.words[0x38] == 777777i32 && t.words[0x26] == 1i32 && t.words[0x35] == 0i32
+    assert t.stack140[0] == 5000i32 && t.stack140[31] == 5031i32
+    assert t.words[0x20] == t.stack140_addr && t.words[0x21] == 0i32
+    assert t.words[0x29] == t.stackc0_addr && t.words[0x2a] == 0i32
+    assert t.words[0x87] == base + 128i32 && t.words[0x86] == 0x3e4f90i32 && t.words[0x95] == 0x3dcccccdi32
+}
+
+// ================= FUN_002ef0c0 =================
+
+@repr(C) @derive(Copy)
+pub struct W16dIpu002ef0c0 {
+    pub src: [i32; 32] = [0i32; 32],
+    // Device registers and tick model: CTRL reads return negative
+    // while tick < ctrl_ready_at and nonnegative once reached;
+    // each poll advances the tick by one.
+    pub ctrl_reg: i32 = 0i32,
+    pub cmd_reg: i32 = 0i32,
+    pub fifo_reg: i32 = 0i32,
+    pub tick: i32 = 0i32,
+    pub ctrl_ready_at: i32 = 0i32,
+    // FUN_002ef048 DMA channel state.
+    pub ipu_chcr: i32 = 0i32,
+    pub dmac_enabler: i32 = 0i32,
+    pub intr_enabled: bool = true,
+    pub out7014: i32 = 0i32,
+    pub out7018: i32 = 0i32,
+    pub out701c: i32 = 0i32,
+}
+
+pub fn w16d_ipu_quad_002ef0c0(mut s: W16dIpu002ef0c0, src_idx: i32) {
+    // REG_IPU_IN_FIFO = src[+0]; DAT_10007014/18/1c = src[+1/+2/+3].
+    let v0 = if src_idx >= 0i32 && src_idx < 32i32 { s.src[src_idx.to_u64()] } else { 0i32 }
+    let v1 = if src_idx + 1i32 >= 0i32 && src_idx + 1i32 < 32i32 { s.src[(src_idx + 1i32).to_u64()] } else { 0i32 }
+    let v2 = if src_idx + 2i32 >= 0i32 && src_idx + 2i32 < 32i32 { s.src[(src_idx + 2i32).to_u64()] } else { 0i32 }
+    let v3 = if src_idx + 3i32 >= 0i32 && src_idx + 3i32 < 32i32 { s.src[(src_idx + 3i32).to_u64()] } else { 0i32 }
+    s.fifo_reg = v0
+    s.out7014 = v1
+    s.out7018 = v2
+    s.out701c = v3
+}
+
+// Poll REG_IPU_CTRL until nonnegative: while the device is busy
+// (tick < ctrl_ready_at) each read advances the tick.
+pub fn w16d_ipu_wait_002ef0c0(mut s: W16dIpu002ef0c0) {
+    while s.tick < s.ctrl_ready_at {
+        s.tick = s.tick + 1i32
+    }
+}
+
+/// FUN_002ef0c0: IPU register initialisation sequence.
+/// FUN_002ef048(1) sets the IPU DMA channel control register to 1
+/// (toggling the enabler bit around it), REG_IPU_CTRL is set to
+/// 0x40000000 and polled until nonnegative, REG_IPU_CMD = 0 is
+/// polled, then ten FIFO quads are pushed from the constant table
+/// at DAT_003dcf50 (src indices 0,4,8,12, then the cf90 quad at
+/// index 16 repeated four times, then indices 20 and 24 after the
+/// command writes below): each quad writes REG_IPU_IN_FIFO and
+/// DAT_10007014/18/1c from four consecutive table words.
+/// REG_IPU_CMD = 0x50000000 and 0x58000000 are each polled, two
+/// more quads follow, then REG_IPU_CMD = 0x60000000 and 0x90000000
+/// are polled, REG_IPU_CTRL = 0x40000000 is polled, and
+/// REG_IPU_CMD = 0 is polled last. Polls run against the tick /
+/// ctrl_ready_at device model.
+pub fn w16d_ipu_init_002ef0c0(mut s: W16dIpu002ef0c0) {
+    // FUN_002ef048(1).
+    s.dmac_enabler = s.dmac_enabler | 0x10000i32
+    s.ipu_chcr = 1i32
+    s.dmac_enabler = s.dmac_enabler & -65537i32
+    s.ctrl_reg = 0x40000000i32
+    w16d_ipu_wait_002ef0c0(mut s)
+    s.cmd_reg = 0i32
+    w16d_ipu_wait_002ef0c0(mut s)
+    w16d_ipu_quad_002ef0c0(mut s, 0i32)
+    w16d_ipu_quad_002ef0c0(mut s, 4i32)
+    w16d_ipu_quad_002ef0c0(mut s, 8i32)
+    w16d_ipu_quad_002ef0c0(mut s, 12i32)
+    let rep = 0i32
+    while rep < 4i32 {
+        w16d_ipu_quad_002ef0c0(mut s, 16i32)
+        rep = rep + 1i32
+    }
+    s.cmd_reg = 0x50000000i32
+    w16d_ipu_wait_002ef0c0(mut s)
+    s.cmd_reg = 0x58000000i32
+    w16d_ipu_wait_002ef0c0(mut s)
+    w16d_ipu_quad_002ef0c0(mut s, 20i32)
+    w16d_ipu_quad_002ef0c0(mut s, 24i32)
+    s.cmd_reg = 0x60000000i32
+    w16d_ipu_wait_002ef0c0(mut s)
+    s.cmd_reg = -1879048192i32
+    w16d_ipu_wait_002ef0c0(mut s)
+    s.ctrl_reg = 0x40000000i32
+    w16d_ipu_wait_002ef0c0(mut s)
+    s.cmd_reg = 0i32
+    w16d_ipu_wait_002ef0c0(mut s)
+}
+
+test "wave16d FUN_002ef0c0 register sequence, polls and fifo quads" {
+    let s = W16dIpu002ef0c0 {}
+    let i = 0i32
+    while i < 32i32 {
+        s.src[i.to_u64()] = 1000i32 + i
+        i = i + 1i32
+    }
+    s.ctrl_ready_at = 3i32
+    w16d_ipu_init_002ef0c0(mut s)
+    assert s.ipu_chcr == 1i32 && s.dmac_enabler == 0i32
+    assert s.ctrl_reg == 0x40000000i32 && s.cmd_reg == 0i32
+    // Last quad pushed is src[24..27]; the tick reached ready_at.
+    assert s.fifo_reg == 1024i32
+    assert s.out7014 == 1025i32 && s.out7018 == 1026i32 && s.out701c == 1027i32
+    assert s.tick == 3i32
+    let t = W16dIpu002ef0c0 {}
+    t.ctrl_ready_at = 0i32
+    w16d_ipu_init_002ef0c0(mut t)
+    assert t.tick == 0i32 && t.fifo_reg == 0i32 && t.cmd_reg == 0i32 && t.ctrl_reg == 0x40000000i32
+}
+
+// ================= FUN_002fd5e8 =================
+
+@repr(C) @derive(Copy)
+pub struct W16dTanh002fd5e8 {
+    pub coeff: [f32; 11] = [0.0f32; 11],
+    pub table_a: [f32; 4] = [0.0f32; 4],
+    pub table_b: [f32; 4] = [0.0f32; 4],
+    pub last_index: i32 = -99i32,
+    pub last_absbits: u32 = 0u32,
+    pub last_f5: f32 = 0.0f32,
+}
+
+/// FUN_002fd5e8: tanhf kernel. absbits = bits(x) & 0x7fffffff. Above
+/// 0x507fffff: NaN-range (above 0x7f800000) returns x+x, otherwise
+/// the saturation constants table_a[3]+table_b[3] (DAT_00460bc4 +
+/// DAT_00460bd4) with the sign of the signed-bit-pattern (< 1 means
+/// the sign bit is set). Below 0x3ee00000 the index is -1 and x is
+/// used directly (returned as-is when absbits <= 0x30ffffff and
+/// 1.0 < x + 1e30, the usual tiny-input shortcut). Otherwise
+/// f5 = |x| (FUN_002fda50 clears the sign bit) and the range
+/// reduction picks index 0 (< 0x3f980000 and < 0x3f300000:
+/// f5 = (2*f5-1)/(f5+2)), index 1 (< 0x3f980000: (f5-1)/(f5+1)),
+/// index 2 (< 0x401c0000: (f5-1.5)/(1.5*f5+1)), or index 3
+/// (f5 = -1/f5). With f6 = f5*f5 and f4 = f6*f6 the polynomial at
+/// DAT_00460bd8..c00 (11 stored coefficients: even slots build
+/// f6', odd slots build f3) is evaluated. Index -1 returns
+/// f5 - f5*(f6'+f3); other indices return
+/// a[i] - ((f5*(f6'+f3) - b[i]) - f5), negated when the sign bit of
+/// x is set. Coefficients and both constant tables (at 0x460bb8 and
+/// 0x460bc8) are stored fields.
+pub fn w16d_tanh_002fd5e8(mut s: W16dTanh002fd5e8, param1: f32) -> f32 {
+    let bits = std.f32.to_bits(param1)
+    let absbits = bits & 0x7fffffffu32
+    s.last_absbits = absbits
+    if absbits > 0x507fffffu32 {
+        s.last_index = -2i32
+        if absbits > 0x7f800000u32 { return param1 + param1 }
+        if w16d_f32_signed_bits(param1) < 1i32 {
+            return -s.table_a[3] - s.table_b[3]
+        }
+        return s.table_a[3] + s.table_b[3]
+    }
+    let f5 = 0.0f32
+    let f6 = 0.0f32
+    let idx = 0i32
+    if absbits < 0x3ee00000u32 {
+        idx = -1i32
+        f5 = param1
+        if absbits <= 0x30ffffffu32 {
+            if 1.0f32 < param1 + 1.0e30f32 {
+                s.last_index = -1i32
+                s.last_f5 = f5
+                return param1
+            }
+            f6 = param1 * param1
+        } else {
+            f6 = f5 * f5
+        }
+    } else {
+        f5 = std.f32.from_bits(absbits)
+        if absbits < 0x3f980000u32 {
+            idx = 0i32
+            if absbits < 0x3f300000u32 {
+                f5 = ((f5 + f5) - 1.0f32) / (f5 + 2.0f32)
+                f6 = f5 * f5
+            } else {
+                f5 = (f5 - 1.0f32) / (f5 + 1.0f32)
+                idx = 1i32
+                f6 = f5 * f5
+            }
+        } else {
+            idx = 3i32
+            if absbits < 0x401c0000u32 {
+                f5 = (f5 - 1.5f32) / (f5 * 1.5f32 + 1.0f32)
+                idx = 2i32
+            } else {
+                f5 = -1.0f32 / f5
+            }
+            f6 = f5 * f5
+        }
+    }
+    s.last_index = idx
+    s.last_f5 = f5
+    let f4 = f6 * f6
+    let f3 = f4 * (s.coeff[1] + f4 * (s.coeff[3] + f4 * (s.coeff[5] + f4 * (s.coeff[7] + f4 * s.coeff[9]))))
+    let f6p = f6 * (s.coeff[0] + f4 * (s.coeff[2] + f4 * (s.coeff[4] + f4 * (s.coeff[6] + f4 * (s.coeff[8] + f4 * s.coeff[10])))))
+    if idx < 0i32 {
+        return f5 - f5 * (f6p + f3)
+    }
+    let a = s.table_a[idx.to_u64()]
+    let b = s.table_b[idx.to_u64()]
+    let res = a - ((f5 * (f6p + f3) - b) - f5)
+    if w16d_f32_signed_bits(param1) < 0i32 { return -res }
+    res
+}
+
+test "wave16d FUN_002fd5e8 tanh ranges, saturation and sign" {
+    let s = W16dTanh002fd5e8 {}
+    s.table_a[3] = 0.75f32
+    s.table_b[3] = 0.5f32
+    let rbig = w16d_tanh_002fd5e8(mut s, 30000000000.0f32)
+    assert rbig == 1.25f32 && s.last_index == -2i32
+    let rnegbig = w16d_tanh_002fd5e8(mut s, -30000000000.0f32)
+    assert rnegbig == -1.25f32 && s.last_index == -2i32
+    let rinf = w16d_tanh_002fd5e8(mut s, std.f32.from_bits(0x7f800000u32))
+    assert rinf == 1.25f32
+    let rnan = w16d_tanh_002fd5e8(mut s, std.f32.from_bits(0x7fc00001u32))
+    assert rnan != rnan && s.last_index == -2i32
+    let t = W16dTanh002fd5e8 {}
+    t.table_a[0] = 0.125f32
+    t.table_b[0] = 0.375f32
+    t.table_a[1] = 0.25f32
+    t.table_b[1] = 0.5f32
+    t.table_a[2] = 0.25f32
+    t.table_b[2] = 0.125f32
+    t.table_a[3] = 0.75f32
+    t.table_b[3] = 0.5f32
+    let r0 = w16d_tanh_002fd5e8(mut t, 0.5f32)
+    assert r0 == 0.5f32 && t.last_index == 0i32 && t.last_f5 == 0.0f32
+    let r1 = w16d_tanh_002fd5e8(mut t, 1.0f32)
+    assert r1 == 0.75f32 && t.last_index == 1i32 && t.last_f5 == 0.0f32
+    let rn1 = w16d_tanh_002fd5e8(mut t, -1.0f32)
+    assert rn1 == -0.75f32 && t.last_index == 1i32
+    let r2 = w16d_tanh_002fd5e8(mut t, 2.0f32)
+    assert r2 == 0.5f32 && t.last_index == 2i32 && t.last_f5 == 0.125f32
+    let r3 = w16d_tanh_002fd5e8(mut t, 4.0f32)
+    assert r3 == 1.0f32 && t.last_index == 3i32 && t.last_f5 == -0.25f32
+    let u = W16dTanh002fd5e8 {}
+    u.coeff[0] = 2.0f32
+    let rq = w16d_tanh_002fd5e8(mut u, 0.25f32)
+    assert rq == 0.21875f32 && u.last_index == -1i32 && u.last_f5 == 0.25f32
+    let rtiny = w16d_tanh_002fd5e8(mut u, 0.0f32)
+    assert rtiny == 0.0f32 && u.last_index == -1i32
+    let rnegtiny = w16d_tanh_002fd5e8(mut u, -0.25f32)
+    assert rnegtiny == -0.21875f32 && u.last_index == -1i32
+}
+
+// ================= FUN_0027e5d8 =================
+
+@repr(C) @derive(Copy)
+pub struct W16dCtor0027e5d8 {
+    pub words: [i32; 96] = [0i32; 96],
+    pub base: i32 = 65536i32,
+    pub table3ef7f8: [i32; 32] = [0i32; 32],
+    pub stack_copy: [i32; 32] = [0i32; 32],
+    pub stack_addr: i32 = 2000000i32,
+    pub dat_003dca08_val: i32 = 0i32,
+    pub ca08_val: i32 = 0x003dca08i32,
+    pub ab060_stack_addr: i32 = -777103i32,
+}
+
+pub fn w16d_set_qword_0027e5d8(mut s: W16dCtor0027e5d8, idx: i32, val: i32) {
+    if idx >= 0i32 && idx + 1i32 < 96i32 {
+        s.words[idx.to_u64()] = val
+        s.words[(idx + 1i32).to_u64()] = 0i32
+    }
+}
+
+/// FUN_0027e5d8: constructor (param_2 nonzero = inplace subobject).
+/// Inplace: word0 takes base+0x38*4 and FUN_002c0a10(that) runs.
+/// FUN_001ab060(param_1, 0) always runs. Stack pointer locals mirror
+/// words 0x11, 0x13, 0x17, 0x2b, 0x19, 0x24, 0x27, 0x29, 0x2d; their
+/// +1 word writes appear in the tail below. The DAT_003ef7f8 qword
+/// is installed through *word0; when not inplace the 0x80-byte table
+/// at DAT_003ef7f8..DAT_003ef878 is copied to a stack local whose
+/// address replaces it. Tail, in order: [4]=0, [3]=3ef878, [5]=0,
+/// [7]=0, [8]=*word0, [9]=0, [0xc]=0, [0xd]=0, [0xe]=0, [0x10]=0,
+/// [0x11]=0, [0x12]=0 (stack 0x11 +1), [0x14]=0 (0x13 +1), [0x15]=0,
+/// [0x17]=0, [0x16]=*PTR_DAT_003dca08, [0x18]=0 (0x17 +1),
+/// [0x1a]=0 (0x19 +1), [0x1d]=3ef758, [0x1c]=4, [0x1b]=0, [0x1e]=*word0,
+/// [0x1f]=0, [0x1d]=3ef730, [0x20..0x23]=0, [0x25]=0 (0x24 +1),
+/// [0x26]=*word0, [0x27]=0, [0x28]=0 (0x27 +1), [0x2a]=0 (0x29 +1),
+/// [0x2b]=0, [0x2c]=0 (0x2b +1), [0x2e]=0 (0x2d +1), [0x34]=-1,
+/// [0x32]=0, [0x33]=0, [0x36]=0, [0x37]=0. Returns the object base.
+pub fn w16d_construct_0027e5d8(mut s: W16dCtor0027e5d8, inplace: bool) -> i32 {
+    let base = s.base
+    if inplace {
+        s.words[0] = base + 0x38i32 * 4i32
+        // FUN_002c0a10 list head at word 0x38.
+        s.words[0x38] = 0x003f16c8i32
+        s.words[0x39] = 0i32
+        s.words[0x3a] = 0x003f1a10i32
+        s.words[0x3b] = 0i32
+        s.words[0x3c] = base + 0x38i32 * 4i32
+        s.words[0x3d] = 0i32
+        s.words[0x3e] = 0i32
+        s.words[0x3f] = s.ca08_val
+        s.words[0x40] = 0i32
+        s.words[0x41] = base + 0x38i32 * 4i32 + 32i32
+        s.words[0x42] = base + 0x38i32 * 4i32 + 32i32
+    }
+    // FUN_001ab060(param_1, 0): words 1/2 zeroed, word 3 swung to
+    // its stack template (overwritten by the tail) before the
+    // DAT_003ef7f8 install through *word0.
+    s.words[1] = 0i32
+    s.words[2] = 0i32
+    s.words[3] = s.ab060_stack_addr
+    let tgt0 = w16d_word_idx(base, s.words[0])
+    w16d_set_qword_0027e5d8(mut s, tgt0, 0x3ef7f8i32)
+    if !inplace {
+        let ci = 0i32
+        while ci < 32i32 {
+            s.stack_copy[ci.to_u64()] = s.table3ef7f8[ci.to_u64()]
+            ci = ci + 1i32
+        }
+        let tgt0b = w16d_word_idx(base, s.words[0])
+        w16d_set_qword_0027e5d8(mut s, tgt0b, s.stack_addr)
+    }
+    s.words[4] = 0i32
+    s.words[3] = 0x3ef878i32
+    s.words[5] = 0i32
+    s.words[7] = 0i32
+    s.words[8] = s.words[0]
+    s.words[9] = 0i32
+    s.words[10] = 0i32
+    s.words[0xc] = 0i32
+    s.words[0xd] = 0i32
+    s.words[0xe] = 0i32
+    s.words[0x10] = 0i32
+    s.words[0x11] = 0i32
+    s.words[0x12] = 0i32
+    s.words[0x14] = 0i32
+    s.words[0x15] = 0i32
+    s.words[0x17] = 0i32
+    s.words[0x16] = s.dat_003dca08_val
+    s.words[0x18] = 0i32
+    s.words[0x1a] = 0i32
+    s.words[0x1d] = 0x3ef758i32
+    s.words[0x1c] = 4i32
+    s.words[0x1b] = 0i32
+    s.words[0x1e] = s.words[0]
+    s.words[0x1f] = 0i32
+    s.words[0x1d] = 0x3ef730i32
+    s.words[0x20] = 0i32
+    s.words[0x21] = 0i32
+    s.words[0x22] = 0i32
+    s.words[0x23] = 0i32
+    s.words[0x25] = 0i32
+    s.words[0x26] = s.words[0]
+    s.words[0x27] = 0i32
+    s.words[0x28] = 0i32
+    s.words[0x2a] = 0i32
+    s.words[0x2b] = 0i32
+    s.words[0x2c] = 0i32
+    s.words[0x2e] = 0i32
+    s.words[0x34] = -1i32
+    s.words[0x32] = 0i32
+    s.words[0x33] = 0i32
+    s.words[0x36] = 0i32
+    s.words[0x37] = 0i32
+    base
+}
+
+test "wave16d FUN_0027e5d8 inplace and stack-table constructors" {
+    let s = W16dCtor0027e5d8 {}
+    let base = 65536i32
+    s.dat_003dca08_val = 606060i32
+    s.words[0x13] = 1113i32
+    s.words[0x19] = 1119i32
+    s.words[0x24] = 1124i32
+    s.words[0x29] = 1129i32
+    s.words[0x2d] = 0x113d0i32
+    let r = w16d_construct_0027e5d8(mut s, true)
+    assert r == base && s.words[0x3a] == 0x003f1a10i32 && s.words[0x3c] == base + 224i32 && s.words[1] == 0i32 && s.words[2] == 0i32
+    assert s.words[0x38] == 0x3ef7f8i32 && s.words[0x39] == 0i32
+    assert s.words[3] == 0x3ef878i32 && s.words[8] == base + 224i32 && s.words[0x16] == 606060i32
+    assert s.words[0x1d] == 0x3ef730i32 && s.words[0x1c] == 4i32 && s.words[0x1e] == base + 224i32
+    assert s.words[0x26] == base + 224i32 && s.words[0x34] == -1i32 && s.words[0x37] == 0i32
+    assert s.words[0x12] == 0i32 && s.words[0x18] == 0i32 && s.words[0x25] == 0i32 && s.words[0x2e] == 0i32
+    assert s.words[0x13] == 1113i32 && s.words[0x19] == 1119i32 && s.words[0x24] == 1124i32
+    assert s.words[0x29] == 1129i32 && s.words[0x2d] == 0x113d0i32
+    let t = W16dCtor0027e5d8 {}
+    t.words[0] = base + 188i32
+    t.dat_003dca08_val = 707070i32
+    let i = 0i32
+    while i < 32i32 {
+        t.table3ef7f8[i.to_u64()] = 8000i32 + i
+        i = i + 1i32
+    }
+    let r2 = w16d_construct_0027e5d8(mut t, false)
+    assert r2 == base && t.words[1] == 0i32
+    assert t.stack_copy[0] == 8000i32 && t.stack_copy[31] == 8031i32
+    assert t.words[0x14] == 0i32 && t.words[0x15] == 0i32
+    assert t.words[0x16] == 707070i32 && t.words[0x1d] == 0x3ef730i32
+    assert t.words[0x2f] == t.stack_addr && t.words[0x30] == 0i32 && t.words[8] == base + 188i32
+}
+
+// ================= FUN_00133478 =================
+
+@repr(C) @derive(Copy)
+pub struct W16dBuild00133478 {
+    pub param_base: i32 = 500000i32,
+    // Source object at param+4: count short at +8 and the pair
+    // table (val/tag/deref per slot) resolved by FUN_002b79d8.
+    pub src_count: i32 = 0i32,
+    pub src_pair_val: [i32; 16] = [0i32; 16],
+    pub src_pair_tag: [i32; 16] = [0i32; 16],
+    pub src_pair_deref: [i32; 16] = [0i32; 16],
+    pub global_pair_val: i32 = 0i32,
+    // Destination vector words at dest_base with cursor/end.
+    pub dest_cursor: i32 = 100000i32,
+    pub dest_end: i32 = 100064i32,
+    pub dest_base: i32 = 100000i32,
+    pub dest_words: [i32; 64] = [0i32; 64],
+    // Grow arena for FUN_0031d040.
+    pub dest_next_base: i32 = 200000i32,
+    pub dest_arena_end: i32 = 300000i32,
+    // Name interning (FUN_002d34d0) for 0x3fd6e8 / 0x3fd6f8.
+    pub intern_keys: [i32; 8] = [0i32; 8],
+    pub intern_ids: [i32; 8] = [0i32; 8],
+    pub intern_count: u32 = 0u32,
+    pub next_intern_id: i32 = 0x7000i32,
+    // Object registry keyed by (owner id, interned name id):
+    // FUN_002afa10 results, with the pair at object+8 and the
+    // string pointer for the strcmp comparison.
+    pub reg_owner: [i32; 16] = [0i32; 16],
+    pub reg_name: [i32; 16] = [0i32; 16],
+    pub reg_obj: [i32; 16] = [0i32; 16],
+    pub reg_pair_val: [i32; 16] = [0i32; 16],
+    pub reg_pair_tag: [i32; 16] = [0i32; 16],
+    pub reg_pair_deref: [i32; 16] = [0i32; 16],
+    pub reg_count: u32 = 0u32,
+    // Object word0 pairs keyed by object id (second FUN_002b7838).
+    pub obj_ids: [i32; 16] = [0i32; 16],
+    pub obj_word0_val: [i32; 16] = [0i32; 16],
+    pub obj_word0_tag: [i32; 16] = [0i32; 16],
+    pub obj_word0_deref: [i32; 16] = [0i32; 16],
+    pub obj_count: u32 = 0u32,
+    // String memory for FUN_00303ed4 and the 0x3fd6f0 literal.
+    pub str_ptrs: [i32; 16] = [0i32; 16],
+    pub str_bytes: [u8; 256] = [0u8; 256],
+    pub str_count: u32 = 0u32,
+    pub lit_f0: [u8; 16] = [0u8; 16],
+    pub entry_w3_base: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+pub fn w16d_intern_00133478(mut s: W16dBuild00133478, addr: i32) -> i32 {
+    let cap = if s.intern_count > 8u32 { 8u32 } else { s.intern_count }
+    let i = 0u32
+    while i < cap {
+        if s.intern_keys[i.to_u64()] == addr { return s.intern_ids[i.to_u64()] }
+        i += 1u32
+    }
+    let id = s.next_intern_id
+    s.next_intern_id = s.next_intern_id + 1i32
+    if s.intern_count < 8u32 {
+        s.intern_keys[s.intern_count.to_u64()] = addr
+        s.intern_ids[s.intern_count.to_u64()] = id
+        s.intern_count += 1u32
+    } else {
+        s.overflow = true
+    }
+    id
+}
+
+// FUN_002b7720 pair resolution: tag 2 reads the dereferenced word,
+// tag 0x11 the global pair, otherwise the pair word itself.
+pub fn w16d_resolve_pair_00133478(v: i32, tag: i32, deref: i32, glob: i32) -> i32 {
+    if tag == 2i32 { deref } else if tag == 0x11i32 { glob } else { v }
+}
+
+pub fn w16d_find_reg_00133478(s: W16dBuild00133478, owner: i32, name_id: i32) -> i32 {
+    let cap = if s.reg_count > 16u32 { 16u32 } else { s.reg_count }
+    let i = 0u32
+    while i < cap {
+        if s.reg_owner[i.to_u64()] == owner && s.reg_name[i.to_u64()] == name_id { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+// FUN_00303ed4 strcmp of the stored string bytes against lit_f0.
+pub fn w16d_strcmp_lit_00133478(s: W16dBuild00133478, ptr: i32) -> i32 {
+    let cap = if s.str_count > 16u32 { 16u32 } else { s.str_count }
+    let si = -1i32
+    let i = 0u32
+    while i < cap {
+        if s.str_ptrs[i.to_u64()] == ptr { si = i.to_i32() }
+        i += 1u32
+    }
+    if si < 0i32 { return 1i32 }
+    let k = 0i32
+    while k < 16i32 {
+        let a = s.str_bytes[(si * 16i32 + k).to_u64()]
+        let b = s.lit_f0[k.to_u64()]
+        if a != b { return a.to_i32() - b.to_i32() }
+        if a == 0u8 { return 0i32 }
+        k += 1i32
+    }
+    0i32
+}
+
+/// FUN_00133478: build entries for source slots 1..count-1, where
+/// count is the signed short at source+8 (reread each iteration).
+/// The loop only runs when count > 1. Per slot i: FUN_002b79d8
+/// resolves the slot pair to uVar3, intern 0x3fd6e8, FUN_002afa10
+/// (uVar3, name, 1) finds the object, FUN_002b7838 resolves its
+/// pair at +8, and FUN_00303ed4 compares that type string against
+/// the 0x3fd6f0 literal; a nonzero result skips the slot.
+/// Otherwise FUN_002b7838(*uVar3, uVar3) feeds FUN_00140950
+/// (&entry, 3, that, 0, 0, 1, 0) constructing the 16-byte entry
+/// [3, id, 0, w3] with w3 from entry_w3_base, intern 0x3fd6f8, and
+/// FUN_002afa10(uVar3, name, 0) returning 0 forces bit 0x20000 of
+/// w3. When the destination cursor equals the end, FUN_0031d040
+/// grows the vector (bump arena, prefix copied, entry appended);
+/// otherwise a nonzero cursor receives the entry bytes and the
+/// cursor advances by 0x10 either way. After each slot the index
+/// increments and the loop breaks when the reread count is <= it.
+pub fn w16d_build_entries_00133478(mut s: W16dBuild00133478) {
+    if 1i32 < w16d_i16(s.src_count) {
+        let slot = 1i32
+        while true {
+            let uvar3 = w16d_resolve_pair_00133478(
+                s.src_pair_val[slot.to_u64()],
+                s.src_pair_tag[slot.to_u64()],
+                s.src_pair_deref[slot.to_u64()],
+                s.global_pair_val)
+            let name_e8 = w16d_intern_00133478(mut s, 0x3fd6e8i32)
+            let ri = w16d_find_reg_00133478(s, uvar3, name_e8)
+            let firstret = if ri >= 0i32 {
+                w16d_resolve_pair_00133478(s.reg_pair_val[ri.to_u64()], s.reg_pair_tag[ri.to_u64()], s.reg_pair_deref[ri.to_u64()], s.global_pair_val)
+            } else { 0i32 }
+            if w16d_strcmp_lit_00133478(s, firstret) == 0i32 {
+                let ocap = if s.obj_count > 16u32 { 16u32 } else { s.obj_count }
+                let oi = 0u32
+                let secondret = 0i32
+                while oi < ocap {
+                    if s.obj_ids[oi.to_u64()] == uvar3 {
+                        secondret = w16d_resolve_pair_00133478(s.obj_word0_val[oi.to_u64()], s.obj_word0_tag[oi.to_u64()], s.obj_word0_deref[oi.to_u64()], s.global_pair_val)
+                        break
+                    }
+                    oi += 1u32
+                }
+                // FUN_00140950(&entry, 3, secondret, 0, 0, 1, 0).
+                let entry_w3 = ((s.entry_w3_base.to_u32() & 0xffff0000u32) & 0xffe0ffffu32 | (1u32 << 18u32)).to_i32()
+                let name_f8 = w16d_intern_00133478(mut s, 0x3fd6f8i32)
+                let found = w16d_find_reg_00133478(s, uvar3, name_f8) >= 0i32
+                if !found {
+                    entry_w3 = (entry_w3 & -131073i32) | 0x20000i32
+                }
+                if s.dest_cursor == s.dest_end {
+                    // FUN_0031d040 grow-insert at the end.
+                    let count = (s.dest_cursor - s.dest_base) / 16i32
+                    let new_cap = count + count
+                    let alloc_ok = s.dest_next_base + new_cap * 16i32 <= s.dest_arena_end
+                    let new_base = if alloc_ok { s.dest_next_base } else { 0i32 }
+                    if alloc_ok { s.dest_next_base = s.dest_next_base + new_cap * 16i32 }
+                    s.dest_base = new_base
+                    s.dest_end = new_base + new_cap * 16i32
+                    s.dest_cursor = new_base + (count + 1i32) * 16i32
+                    let didx = count * 4i32
+                    if didx + 3i32 < 64i32 {
+                        s.dest_words[didx.to_u64()] = 3i32
+                        s.dest_words[(didx + 1i32).to_u64()] = secondret
+                        s.dest_words[(didx + 2i32).to_u64()] = 0i32
+                        s.dest_words[(didx + 3i32).to_u64()] = entry_w3
+                    }
+                } else {
+                    if s.dest_cursor != 0i32 {
+                        let didx2 = (s.dest_cursor - s.dest_base) / 4i32
+                        if didx2 >= 0i32 && didx2 + 3i32 < 64i32 {
+                            s.dest_words[didx2.to_u64()] = 3i32
+                            s.dest_words[(didx2 + 1i32).to_u64()] = secondret
+                            s.dest_words[(didx2 + 2i32).to_u64()] = 0i32
+                            s.dest_words[(didx2 + 3i32).to_u64()] = entry_w3
+                        }
+                    }
+                    s.dest_cursor = s.dest_cursor + 0x10i32
+                }
+            }
+            slot += 1i32
+            if w16d_i16(s.src_count) <= slot { break }
+            if slot >= 16i32 {
+                s.overflow = true
+                break
+            }
+        }
+    }
+}
+
+test "wave16d FUN_00133478 entry build, flag word, grow and null cursor" {
+    let a = W16dBuild00133478 {}
+    a.src_count = 1i32
+    w16d_build_entries_00133478(mut a)
+    assert a.dest_cursor == 100000i32 && a.intern_count == 0u32
+    let b = W16dBuild00133478 {}
+    b.src_count = -32766i32
+    w16d_build_entries_00133478(mut b)
+    assert b.dest_cursor == 100000i32 && b.intern_count == 0u32
+    let s = W16dBuild00133478 {}
+    s.src_count = 3i32
+    s.src_pair_val[1] = 600i32
+    s.src_pair_val[2] = 601i32
+    // Interned names land on 0x7000 (e8) then 0x7001 (f8).
+    s.reg_owner[0] = 600i32
+    s.reg_name[0] = 0x7000i32
+    s.reg_obj[0] = 900i32
+    s.reg_pair_val[0] = 1100i32
+    s.reg_owner[1] = 601i32
+    s.reg_name[1] = 0x7000i32
+    s.reg_obj[1] = 901i32
+    s.reg_pair_val[1] = 1101i32
+    s.reg_owner[2] = 600i32
+    s.reg_name[2] = 0x7001i32
+    s.reg_obj[2] = 1300i32
+    s.reg_count = 3u32
+    s.obj_ids[0] = 600i32
+    s.obj_word0_val[0] = 1200i32
+    s.obj_ids[1] = 601i32
+    s.obj_word0_val[1] = 1201i32
+    s.obj_count = 2u32
+    s.str_ptrs[0] = 1100i32
+    s.str_bytes[0] = 65u8
+    s.str_bytes[1] = 66u8
+    s.str_ptrs[1] = 1101i32
+    s.str_bytes[16] = 65u8
+    s.str_bytes[17] = 66u8
+    s.str_count = 2u32
+    s.lit_f0[0] = 65u8
+    s.lit_f0[1] = 66u8
+    w16d_build_entries_00133478(mut s)
+    // Slot1 afa0 found: w3 stays 0x40000. Slot2 afa0 missing: bit set.
+    assert s.dest_words[0] == 3i32 && s.dest_words[1] == 1200i32 && s.dest_words[2] == 0i32 && s.dest_words[3] == 0x40000i32
+    assert s.dest_words[4] == 3i32 && s.dest_words[5] == 1201i32 && s.dest_words[7] == 0x60000i32
+    assert s.dest_cursor == 100032i32 && s.intern_count == 2u32
+    let t = W16dBuild00133478 {}
+    t.src_count = 2i32
+    t.src_pair_val[1] = 600i32
+    t.reg_owner[0] = 600i32
+    t.reg_name[0] = 0x7000i32
+    t.reg_pair_val[0] = 1100i32
+    t.reg_count = 1u32
+    t.lit_f0[0] = 65u8
+    t.str_ptrs[0] = 1100i32
+    t.str_bytes[0] = 67u8
+    t.str_count = 1u32
+    w16d_build_entries_00133478(mut t)
+    assert t.dest_cursor == 100000i32 && t.dest_words[0] == 0i32
+    let g = W16dBuild00133478 {}
+    g.src_count = 2i32
+    g.src_pair_val[1] = 600i32
+    g.reg_owner[0] = 600i32
+    g.reg_name[0] = 0x7000i32
+    g.reg_pair_val[0] = 1100i32
+    g.reg_count = 1u32
+    g.obj_ids[0] = 600i32
+    g.obj_word0_val[0] = 1200i32
+    g.obj_count = 1u32
+    g.str_ptrs[0] = 1100i32
+    g.str_bytes[0] = 65u8
+    g.str_count = 1u32
+    g.lit_f0[0] = 65u8
+    g.dest_cursor = 100064i32
+    g.dest_end = 100064i32
+    w16d_build_entries_00133478(mut g)
+    // Grow: count 4, new cap 8 at 200000, entry appended at word 16.
+    assert g.dest_base == 200000i32 && g.dest_cursor == 200080i32 && g.dest_end == 200128i32
+    assert g.dest_words[16] == 3i32 && g.dest_words[17] == 1200i32 && g.dest_words[19] == 0x60000i32
+    assert g.dest_next_base == 200128i32
+    let n = W16dBuild00133478 {}
+    n.src_count = 2i32
+    n.src_pair_val[1] = 600i32
+    n.reg_owner[0] = 600i32
+    n.reg_name[0] = 0x7000i32
+    n.reg_pair_val[0] = 1100i32
+    n.reg_count = 1u32
+    n.obj_ids[0] = 600i32
+    n.obj_word0_val[0] = 1200i32
+    n.obj_count = 1u32
+    n.str_ptrs[0] = 1100i32
+    n.str_bytes[0] = 65u8
+    n.str_count = 1u32
+    n.lit_f0[0] = 65u8
+    n.dest_cursor = 0i32
+    n.dest_end = 64i32
+    w16d_build_entries_00133478(mut n)
+    assert n.dest_cursor == 16i32 && n.dest_words[0] == 0i32
+}
+
+// ================= FUN_003aa3a0 =================
+
+@repr(C) @derive(Copy)
+pub struct W16dFill003aa3a0 {
+    pub words: [i32; 128] = [0i32; 128],
+    pub base: i32 = 65536i32,
+    pub range_begin: i32 = 65536i32,
+    pub range_end: i32 = 65536i32,
+    pub stack_src_addr: i32 = 900000i32,
+    pub stack_u80: i32 = 0i32,
+    pub stack_u7c: u8 = 0u8,
+}
+
+pub fn w16d_read_src_003aa3a0(s: W16dFill003aa3a0, addr: i32) -> i32 {
+    if addr == s.stack_src_addr { return s.stack_u80 }
+    let idx = w16d_word_idx(s.base, addr)
+    if idx >= 0i32 && idx < 128i32 { s.words[idx.to_u64()] } else { 0i32 }
+}
+
+pub fn w16d_write_word_003aa3a0(mut s: W16dFill003aa3a0, addr: i32, val: i32) {
+    let idx = w16d_word_idx(s.base, addr)
+    if idx >= 0i32 && idx < 128i32 { s.words[idx.to_u64()] = val }
+}
+
+pub fn w16d_memcpy_003aa3a0(mut s: W16dFill003aa3a0, dest: i32, src: i32, nbytes: i32) {
+    // FUN_003039a4: forward copy, word by word.
+    let count = nbytes / 4i32
+    let i = 0i32
+    while i < count {
+        let sval = w16d_read_src_003aa3a0(s, src + i * 4i32)
+        w16d_write_word_003aa3a0(mut s, dest + i * 4i32, sval)
+        i = i + 1i32
+    }
+}
+
+pub fn w16d_memmove_003aa3a0(mut s: W16dFill003aa3a0, dest: i32, src: i32, nbytes: i32) {
+    // FUN_00303a50: memmove (direction chosen for overlap safety).
+    let count = nbytes / 4i32
+    if dest > src {
+        let i = count
+        while i > 0i32 {
+            let j = i - 1i32
+            let sval = w16d_read_src_003aa3a0(s, src + j * 4i32)
+            w16d_write_word_003aa3a0(mut s, dest + j * 4i32, sval)
+            i = j
+        }
+    } else {
+        let i2 = 0i32
+        while i2 < count {
+            let sval2 = w16d_read_src_003aa3a0(s, src + i2 * 4i32)
+            w16d_write_word_003aa3a0(mut s, dest + i2 * 4i32, sval2)
+            i2 = i2 + 1i32
+        }
+    }
+}
+
+/// FUN_003aa3a0: insert count copies of *src at dest in the range
+/// [range_begin, range_end) (the param_1 object words). When src lies
+/// inside that range the value is first copied to a stack word
+/// (with the following stack byte zeroed) and the function recurses
+/// with src pointing at the stack copy (stack_src_addr /
+/// stack_u80). Otherwise, with end = range_end and
+/// uVar2 = (end - dest) >> 2 existing words from dest to end:
+/// count < uVar2 copies the last count words of [dest,end) to end
+/// with FUN_003039a4 (memcpy), sets range_end = end + count*4, and
+/// when the shift length (end-count*4 - dest) is positive memmoves
+/// [dest, end-count*4) right by count words with FUN_00303a50 (the
+/// decompiler dropped the third memmove argument; the guarded
+/// length expression is that argument), then fills
+/// [dest, dest+count*4) re-reading *src each step. The
+/// count >= uVar2 arm appends count-uVar2 copies of *src at end,
+/// sets range_end past them, copies [dest,end) after the appended
+/// copies with FUN_003039a4 when dest != end, advances range_end by
+/// uVar2*4, and fills [dest,end) re-reading *src each step. Both
+/// arms finish with range_end grown by count*4. Memory is a word
+/// array at base; memcpy is forward and memmove is overlap-safe.
+pub fn w16d_fill_insert_003aa3a0(mut s: W16dFill003aa3a0, dest: i32, count: i32, src: i32) {
+    if s.range_begin <= src && src < s.range_end {
+        s.stack_u80 = w16d_read_src_003aa3a0(s, src)
+        s.stack_u7c = 0u8
+        w16d_fill_insert_003aa3a0(mut s, dest, count, s.stack_src_addr)
+        return
+    }
+    let end0 = s.range_end
+    let uvar2 = (end0 - dest) >> 2i32
+    let rem = count - uvar2
+    if count < uvar2 {
+        let tail_src = end0 - count * 4i32
+        if end0 != tail_src {
+            w16d_memcpy_003aa3a0(mut s, end0, tail_src, end0 - tail_src)
+        }
+        s.range_end = s.range_end + count * 4i32
+        if 0i32 < tail_src - dest {
+            let mm_dest = end0 - (tail_src - dest)
+            w16d_memmove_003aa3a0(mut s, mm_dest, dest, tail_src - dest)
+        }
+        let fill_end = dest + count * 4i32
+        if dest != fill_end {
+            let pos = dest
+            while true {
+                let v = w16d_read_src_003aa3a0(s, src)
+                w16d_write_word_003aa3a0(mut s, pos, v)
+                pos = pos + 4i32
+                if pos == fill_end { break }
+            }
+        }
+    } else {
+        let p6 = end0
+        let left = rem
+        while left != 0i32 {
+            let v = w16d_read_src_003aa3a0(s, src)
+            w16d_write_word_003aa3a0(mut s, p6, v)
+            p6 = p6 + 4i32
+            left = left - 1i32
+        }
+        s.range_end = p6
+        if end0 != dest {
+            w16d_memcpy_003aa3a0(mut s, p6, dest, end0 - dest)
+        }
+        s.range_end = s.range_end + uvar2 * 4i32
+        if dest != end0 {
+            let pos2 = dest
+            while true {
+                let v2 = w16d_read_src_003aa3a0(s, src)
+                w16d_write_word_003aa3a0(mut s, pos2, v2)
+                pos2 = pos2 + 4i32
+                if pos2 == end0 { break }
+            }
+        }
+    }
+}
+
+pub fn w16d_addr003aa3a0(base: i32, idx: i32) -> i32 {
+    base + idx * 4i32
+}
+
+test "wave16d FUN_003aa3a0 insert arms, alias recursion and edges" {
+    let base = 65536i32
+    let s = W16dFill003aa3a0 {}
+    s.range_begin = base
+    s.range_end = w16d_addr003aa3a0(base, 10i32)
+    let seg = 0i32
+    while seg < 8i32 {
+        s.words[(2i32 + seg).to_u64()] = 20i32 + seg
+        seg = seg + 1i32
+    }
+    s.words[100] = 777i32
+    let dest = w16d_addr003aa3a0(base, 2i32)
+    let src = w16d_addr003aa3a0(base, 100i32)
+    w16d_fill_insert_003aa3a0(mut s, dest, 10i32, src)
+    assert s.stack_u80 == 0i32
+    assert s.range_end == w16d_addr003aa3a0(base, 20i32)
+    assert s.words[2] == 777i32 && s.words[9] == 777i32 && s.words[10] == 777i32 && s.words[11] == 777i32
+    assert s.words[12] == 20i32 && s.words[19] == 27i32
+    let t = W16dFill003aa3a0 {}
+    t.range_begin = base
+    t.range_end = w16d_addr003aa3a0(base, 10i32)
+    let seg2 = 0i32
+    while seg2 < 8i32 {
+        t.words[(2i32 + seg2).to_u64()] = 20i32 + seg2
+        seg2 = seg2 + 1i32
+    }
+    t.words[100] = 777i32
+    w16d_fill_insert_003aa3a0(mut t, dest, 3i32, src)
+    assert t.range_end == w16d_addr003aa3a0(base, 13i32)
+    assert t.words[2] == 777i32 && t.words[4] == 777i32 && t.words[5] == 20i32 && t.words[12] == 27i32
+    let u = W16dFill003aa3a0 {}
+    u.range_begin = base
+    u.range_end = w16d_addr003aa3a0(base, 10i32)
+    let seg3 = 0i32
+    while seg3 < 8i32 {
+        u.words[(2i32 + seg3).to_u64()] = 20i32 + seg3
+        seg3 = seg3 + 1i32
+    }
+    w16d_fill_insert_003aa3a0(mut u, dest, 10i32, w16d_addr003aa3a0(base, 0i32))
+    assert u.stack_u80 == 0i32 && u.stack_u7c == 0u8
+    assert u.words[2] == 0i32 && u.words[11] == 0i32 && u.words[12] == 20i32 && u.words[19] == 27i32
+    assert u.range_end == w16d_addr003aa3a0(base, 20i32)
+    let v = W16dFill003aa3a0 {}
+    v.range_begin = base
+    v.range_end = w16d_addr003aa3a0(base, 10i32)
+    let seg4 = 0i32
+    while seg4 < 8i32 {
+        v.words[(2i32 + seg4).to_u64()] = 20i32 + seg4
+        seg4 = seg4 + 1i32
+    }
+    v.words[100] = 777i32
+    w16d_fill_insert_003aa3a0(mut v, dest, 0i32, src)
+    assert v.range_end == w16d_addr003aa3a0(base, 10i32) && v.words[2] == 20i32 && v.words[9] == 27i32
+    let w = W16dFill003aa3a0 {}
+    w.range_begin = base
+    w.range_end = w16d_addr003aa3a0(base, 10i32)
+    w.words[100] = 777i32
+    w16d_fill_insert_003aa3a0(mut w, w.range_end, 3i32, src)
+    assert w.range_end == w16d_addr003aa3a0(base, 13i32) && w.words[10] == 777i32 && w.words[12] == 777i32
+    let x = W16dFill003aa3a0 {}
+    x.range_begin = base
+    x.range_end = w16d_addr003aa3a0(base, 10i32)
+    let seg5 = 0i32
+    while seg5 < 8i32 {
+        x.words[(2i32 + seg5).to_u64()] = 20i32 + seg5
+        seg5 = seg5 + 1i32
+    }
+    x.words[100] = 888i32
+    w16d_fill_insert_003aa3a0(mut x, dest, 8i32, src)
+    assert x.words[2] == 888i32 && x.words[9] == 888i32 && x.words[10] == 20i32 && x.words[17] == 27i32
+    assert x.range_end == w16d_addr003aa3a0(base, 18i32)
+}

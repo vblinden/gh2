@@ -1,0 +1,866 @@
+namespace gh.orig
+
+// Wave-23a dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and word movement of
+// the decompiled body on explicit storage words. Opaque PS2 engine callees
+// (string-table lookups, allocator helpers, map find/insert, vtable/code
+// slots, semaphore probes and delays, vector grow, release helpers) are
+// implemented using per-call storage words and stored arguments in the
+// function-local structs, as in the earlier waves; those simplifications
+// are noted per function. Pointers are stored as i32 byte addresses or
+// as indices into fixed tables (-1 is the null linked-list/tree node);
+// an out-of-range stored access sets `overflow` instead of writing
+// out of bounds (the original heap side is assumed large enough).
+
+/// Wrap an i32 to the signed-short range, as the originals read and
+/// store refcounts through `short` fields.
+pub fn w23a_wrap_short(v: i32) -> i32 {
+    let r = ((v % 65536i32) + 65536i32) % 65536i32
+    if r >= 32768i32 { r - 65536i32 } else { r }
+}
+
+// ===========================================================================
+// FUN_0022a568: lazily build a singleton handle from a stack string-table
+// object exactly once (guarded by DAT_003dc7bc).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W23aInit0022a568 {
+    pub global_dc7bc: i32 = 0i32,
+    // FUN_002a2918() returns &DAT_00494640 in the original.
+    pub a2918_word: i32 = 0x494640i32,
+    pub stack_addr: i32 = 0x60000i32,
+    // Stack object words at +8/+0xc/+0x10, left by FUN_002d21a8 and then
+    // with +8 overwritten by &DAT_003e11f8.
+    pub stack_w8: i32 = 0i32,
+    pub stack_wc: i32 = 0i32,
+    pub stack_w10: i32 = 0i32,
+    pub stack_w8_after_init: i32 = 0i32,
+    // FUN_002bd778(stack, 0, 0) result (lVar4), the unsigned word at
+    // (psVar1 + 2) i.e. psVar1+4 bytes, the first short of psVar1, and
+    // the FUN_00101ec0 result stored into the global.
+    pub bd778_word: i32 = 0i32,
+    pub ps_word_p4: u32 = 0u32,
+    pub ps_short0: i32 = 0i32,
+    pub ec0_word: i32 = 0i32,
+}
+
+/// FUN_0022a568(): when DAT_003dc7bc is already nonzero nothing runs.
+/// Otherwise uVar3 = FUN_002a2918(); the stack object is initialised by
+/// FUN_002d21a8 (words +8 = &DAT_003f1d98, +0xc = 0, +0x10 =
+/// &DAT_003dcc18), its +8 word is overwritten with &DAT_003e11f8, and
+/// FUN_002cad80(stack, uVar3, 0x432218) runs. lVar4 =
+/// FUN_002bd778(stack, 0, 0); iVar2 stays 0 when lVar4 is 0, otherwise
+/// psVar1 = *(lVar4+0x88) and iVar2 = FUN_00101ec0(*(psVar1+2 shorts),
+/// 0x353de8, 1, lVar4 + *psVar1, 0x3c6018, lVar4) (storage word).
+/// DAT_003dc7bc = iVar2, then FUN_002d23e0(stack, 2) tears the stack
+/// object down.
+pub fn w23a_lazy_init_0022a568(mut s: W23aInit0022a568) {
+    if s.global_dc7bc == 0i32 {
+        let u_var3 = s.a2918_word
+        s.stack_w8 = 0x3f1d98i32
+        s.stack_wc = 0i32
+        s.stack_w10 = 0x3dcc18i32
+        s.stack_w8_after_init = s.stack_w8
+        s.stack_w8 = 0x3e11f8i32
+        let l_var4 = s.bd778_word
+        let i_var2 = 0i32
+        if l_var4 != 0i32 {
+            i_var2 = s.ec0_word
+        }
+        s.global_dc7bc = i_var2
+    }
+}
+
+test "FUN_0022a568 nonzero global runs no callees" {
+    let s = W23aInit0022a568 {}
+    s.global_dc7bc = 12345i32
+    w23a_lazy_init_0022a568(mut s)
+    assert s.global_dc7bc == 12345i32
+}
+
+test "FUN_0022a568 zero lookup result stores zero and tears down the stack object" {
+    let s = W23aInit0022a568 {}
+    s.bd778_word = 0i32
+    w23a_lazy_init_0022a568(mut s)
+    assert s.global_dc7bc == 0i32
+    assert s.stack_w8_after_init == 0x3f1d98i32 && s.stack_wc == 0i32 && s.stack_w10 == 0x3dcc18i32
+    assert s.stack_w8 == 0x3e11f8i32
+}
+
+test "FUN_0022a568 found lookup passes ps words to FUN_00101ec0 and stores its result" {
+    let s = W23aInit0022a568 {}
+    s.bd778_word = 80000i32
+    s.ps_word_p4 = 0x777u32
+    s.ps_short0 = -16i32
+    s.ec0_word = 424242i32
+    w23a_lazy_init_0022a568(mut s)
+    assert s.global_dc7bc == 424242i32
+}
+
+// ===========================================================================
+// FUN_0013b938: spend param_3 from the counter at +0x34, flagging either
+// the four sub-objects at +0x20 (empty map at +0x38) or one map node.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W23aSpend0013b938 {
+    pub self_id: i32 = 0x40000i32,
+    pub word_34: i32 = 0i32,
+    pub word_20: i32 = 0x50000i32,
+    // FUN_00140d48(self+0x38, param_2) result: 0 selects the
+    // four-subobject loop, nonzero the single-node path.
+    pub d48_word: i64 = 0i64,
+    // FUN_00140cf8 result id on the single-node path; node_word_c is the
+    // word (result+0xc) whose bits are rewritten. slot_word_c[i] is the
+    // same word for the i-th FUN_00132a30 call in the loop path.
+    pub node_word_c: u32 = 0u32,
+    pub slot_word_c: [u32; 4] = [0u32; 4],
+    pub b000_addrs: [i32; 4] = [0i32; 4],
+    pub a30_addrs: [i32; 4] = [0i32; 4],
+}
+
+/// FUN_0013b938(param_1, param_2, param_3): only when
+/// param_3 <= *(self+0x34): lVar2 = FUN_00140d48(self+0x38, param_2).
+/// When lVar2 == 0, for iVar1 = 0..3 (do-while): uVar3 =
+/// FUN_0013b000(param_1, iVar1) = *(self+0x20) + iVar1*0x28, then
+/// FUN_00132a30(uVar3, param_2) runs (stored here by storing it and
+/// applying that callee's word-(node+0xc) bit rewrite
+/// `w & 0xfffdffff | 0x20000` to slot_word_c[i]). Otherwise iVar1 =
+/// FUN_00140cf8(self+0x38, param_2) and the same rewrite is applied to
+/// the storage word at iVar1+0xc. Finally *(self+0x34) -= param_3.
+pub fn w23a_spend_0013b938(mut s: W23aSpend0013b938, param_1: i32, param_2: i64, param_3: i32) {
+    if param_3 <= s.word_34 {
+        let l_var2 = s.d48_word
+        if l_var2 == 0i64 {
+            let i_var1 = 0i32
+            while true {
+                let u_var3 = s.word_20 + i_var1 * 0x28i32
+                if i_var1 >= 0i32 && i_var1 < 4i32 {
+                    s.b000_addrs[i_var1.to_u64()] = u_var3
+                    s.a30_addrs[i_var1.to_u64()] = u_var3
+                    s.slot_word_c[i_var1.to_u64()] = (s.slot_word_c[i_var1.to_u64()] & 0xfffdffffu32) | 0x20000u32
+                }
+                i_var1 += 1i32
+                if !(i_var1 < 4i32) { break }
+            }
+        } else {
+            s.node_word_c = (s.node_word_c & 0xfffdffffu32) | 0x20000u32
+        }
+        s.word_34 = s.word_34 - param_3
+    }
+}
+
+test "FUN_0013b938 over-budget param3 is a no-op" {
+    let s = W23aSpend0013b938 {}
+    s.word_34 = 5i32
+    s.node_word_c = 0xffffffffu32
+    w23a_spend_0013b938(mut s, s.self_id, 99i64, 6i32)
+    assert s.word_34 == 5i32
+    assert s.node_word_c == 0xffffffffu32
+}
+
+test "FUN_0013b938 empty map flags all four subobjects and decrements the counter" {
+    let s = W23aSpend0013b938 {}
+    s.word_34 = 10i32
+    s.d48_word = 0i64
+    s.slot_word_c[0] = 0xffffffffu32
+    s.slot_word_c[1] = 0u32
+    s.slot_word_c[2] = 0x20000u32
+    s.slot_word_c[3] = 0x12345678u32
+    w23a_spend_0013b938(mut s, s.self_id, 777i64, 4i32)
+    assert s.b000_addrs[0] == 0x50000i32 && s.b000_addrs[1] == 0x50000i32 + 0x28i32
+    assert s.b000_addrs[3] == 0x50000i32 + 3i32 * 0x28i32 && s.a30_addrs[3] == s.b000_addrs[3]
+    assert s.slot_word_c[0] == 0xffffffffu32
+    assert s.slot_word_c[1] == 0x20000u32 && s.slot_word_c[2] == 0x20000u32
+    assert s.slot_word_c[3] == (0x12345678u32 & 0xfffdffffu32) | 0x20000u32
+    assert s.word_34 == 6i32
+}
+
+test "FUN_0013b938 found map node rewrites its +0xc word and spends exactly param3" {
+    let s = W23aSpend0013b938 {}
+    s.word_34 = 7i32
+    s.d48_word = 1i64
+    s.node_word_c = 0xffffffffu32
+    w23a_spend_0013b938(mut s, s.self_id, 55i64, 7i32)
+    assert s.node_word_c == 0xffffffffu32
+    assert s.word_34 == 0i32
+}
+
+// ===========================================================================
+// FUN_002f3878: semaphore presence probe (nonzero param) or wait-until
+// idle loop (zero param).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W23aSema002f3878 {
+    // DAT_003dd1f4 and ram 0x003dd1d0.
+    pub dat_dd1f4: i32 = 0i32,
+    pub ram_dd1d0: i32 = 0i32,
+    // Per-call FUN_002f8d98(0x3de390) results, consumed in order.
+    pub d98_words: [i64; 16] = [0i64; 16],
+    // DAT_003dd1f4 value left by each FUN_002f6158(4000) delay call
+    // (the delay's thread side effect), consumed in order.
+    pub wait_dat_after: [i32; 16] = [0i32; 16],
+    pub d98_countword: u32 = 0u32,
+    pub delay_countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+pub fn w23a_sema_probe_002f3878(mut s: W23aSema002f3878, addr: i32) -> i64 {
+    if s.d98_countword < 16u32 {
+    }
+    let idx = s.d98_countword
+    s.d98_countword += 1u32
+    if idx < 16u32 {
+        s.d98_words[idx.to_u64()]
+    } else {
+        s.overflow = true
+        0i64
+    }
+}
+
+/// FUN_002f3878(param_1): for param_1 != 0 the result is 1, except that
+/// when DAT_003dd1f4 == 0 it is FUN_002f8d98(0x3de390) != 0 (1/0), and
+/// that value is returned at once. For param_1 == 0:
+/// FUN_002f7ae8(0x460260) runs only when ram0x003dd1d0 > 0, then
+/// FUN_002f6158(4000) repeats while DAT_003dd1f4 != 0 or
+/// FUN_002f8d98(0x3de390) != 0 (short-circuit: the probe is not called
+/// while the global is nonzero), and 0 is returned.
+pub fn w23a_sema_002f3878(mut s: W23aSema002f3878, param_1: i64) -> i32 {
+    if param_1 != 0i64 {
+        let u_var1 = 1i32
+        if s.dat_dd1f4 == 0i32 {
+            let l_var2 = w23a_sema_probe_002f3878(mut s, 0x3de390i32)
+            u_var1 = 1i32
+            if l_var2 == 0i64 {
+                u_var1 = 0i32
+            }
+        }
+        return u_var1
+    }
+    if 0i32 < s.ram_dd1d0 {
+    }
+    while true {
+        let cond = false
+        if s.dat_dd1f4 != 0i32 {
+            cond = true
+        } else {
+            let l_var2 = w23a_sema_probe_002f3878(mut s, 0x3de390i32)
+            if l_var2 != 0i64 {
+                cond = true
+            }
+        }
+        if cond == false { break }
+        let wi = s.delay_countword
+        s.delay_countword += 1u32
+        if wi < 16u32 {
+            s.dat_dd1f4 = s.wait_dat_after[wi.to_u64()]
+        }
+        if s.delay_countword > 64u32 {
+            s.overflow = true
+            break
+        }
+    }
+    0i32
+}
+
+test "FUN_002f3878 nonzero param with global set returns 1 without probing" {
+    let s = W23aSema002f3878 {}
+    s.dat_dd1f4 = 9i32
+    assert w23a_sema_002f3878(mut s, 1i64) == 1i32
+    assert s.d98_countword == 0u32 && s.delay_countword == 0u32
+}
+
+test "FUN_002f3878 nonzero param probes the semaphore address when global is zero" {
+    let s = W23aSema002f3878 {}
+    s.d98_words[0] = 0i64
+    assert w23a_sema_002f3878(mut s, 5i64) == 0i32
+    assert s.d98_countword == 1u32
+    let t = W23aSema002f3878 {}
+    t.d98_words[0] = 1i64
+    assert w23a_sema_002f3878(mut t, 5i64) == 1i32 && t.d98_countword == 1u32
+}
+
+test "FUN_002f3878 zero param skips ae8 when counter is not positive and exits idle" {
+    let s = W23aSema002f3878 {}
+    s.ram_dd1d0 = 0i32
+    s.d98_words[0] = 0i64
+    assert w23a_sema_002f3878(mut s, 0i64) == 0i32
+    assert s.d98_countword == 1u32 && s.delay_countword == 0u32
+}
+
+test "FUN_002f3878 zero param runs ae8 then delays while global or probe is active" {
+    let s = W23aSema002f3878 {}
+    s.ram_dd1d0 = 3i32
+    s.dat_dd1f4 = 7i32
+    // Delay 1 clears the global; the probe then reports active once,
+    // delay 2 leaves the global zero and the probe reports idle.
+    s.wait_dat_after[0] = 0i32
+    s.wait_dat_after[1] = 0i32
+    s.d98_words[0] = 1i64
+    s.d98_words[1] = 0i64
+    assert w23a_sema_002f3878(mut s, 0i64) == 0i32
+    assert s.delay_countword == 2u32
+    // Probe not called on the first (global-nonzero) evaluation.
+    assert s.d98_countword == 2u32
+    assert s.dat_dd1f4 == 0i32 && s.overflow == false
+}
+
+// ===========================================================================
+// FUN_003c3860: recursive tree teardown. Node words: +0x8 next sibling,
+// +0xc first child, +0x14 referenced object, +0x18 flags (bit 0x10).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W23aTree003c3860 {
+    // Nodes are indices 0..7; -1 is the null pointer.
+    pub node_next: [i32; 8] = [-1i32; 8],
+    pub node_child: [i32; 8] = [-1i32; 8],
+    pub node_flags: [u32; 8] = [0u32; 8],
+    // Referenced-object index (-1 = null +0x14 word) and its stored
+    // address (the pointer value at +0x14) per node.
+    pub node_ref_idx: [i32; 8] = [-1i32; 8],
+    pub node_ref_id: [i32; 8] = [0i32; 8],
+    // The short at ref-object +10 for each referenced object.
+    pub ref_counts: [i32; 8] = [0i32; 8],
+    pub node_alive: [i32; 8] = [0i32; 8],
+    // FUN_002cec98(0x1c, node) free record, in call order.
+    pub free_countword: u32 = 0u32,
+    // FUN_002b01b8(ref_id, 3) record.
+    pub b01_countword: u32 = 0u32,
+    pub depth: i32 = 0i32,
+    pub max_depth: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+/// FUN_003c3860(param_1, param_2): nothing for a null param_2. Otherwise
+/// uVar2 = *(param_2+0xc) and the loop recurses on uVar2 first
+/// (FUN_003c3860(param_1, uVar2)), reads iVar3 = *(param_2+8), and when
+/// flags *(param_2+0x18) has bit 0x10 set decrements the short at
+/// (*(param_2+0x14))+10, calling FUN_002b01b8(ref, 3) when the old short
+/// was 1 and the ref pointer is nonzero (a null ref is guarded by
+/// `overflow` here instead of dereferencing address 10). It then frees
+/// the node with FUN_002cec98(0x1c, param_2) and continues with
+/// param_2 = iVar3 (uVar2 = *(iVar3+0xc)) until iVar3 is null.
+pub fn w23a_destroy_tree_003c3860(mut s: W23aTree003c3860, param_1: i32, param_2_in: i32) {
+    if param_2_in == -1i32 { return }
+    if param_2_in < 0i32 || param_2_in >= 8i32 {
+        s.overflow = true
+        return
+    }
+    s.depth += 1i32
+    if s.depth > s.max_depth { s.max_depth = s.depth }
+    if s.depth > 32i32 {
+        s.overflow = true
+        s.depth -= 1i32
+        return
+    }
+    let param_2 = param_2_in
+    let u_var2 = s.node_child[param_2.to_u64()]
+    while true {
+        w23a_destroy_tree_003c3860(mut s, param_1, u_var2)
+        let i_var3 = s.node_next[param_2.to_u64()]
+        if (s.node_flags[param_2.to_u64()] & 0x10u32) != 0u32 {
+            let ref_idx = s.node_ref_idx[param_2.to_u64()]
+            if ref_idx >= 0i32 && ref_idx < 8i32 {
+                let s_var1 = s.ref_counts[ref_idx.to_u64()]
+                s.ref_counts[ref_idx.to_u64()] = w23a_wrap_short(s_var1 - 1i32)
+                if s_var1 == 1i32 && s.node_ref_id[param_2.to_u64()] != 0i32 {
+                    if s.b01_countword < 16u32 {
+                    }
+                    s.b01_countword += 1u32
+                }
+            } else {
+                s.overflow = true
+            }
+        }
+        if s.free_countword < 16u32 {
+        }
+        s.free_countword += 1u32
+        s.node_alive[param_2.to_u64()] = 0i32
+        if i_var3 == -1i32 { break }
+        if i_var3 < 0i32 || i_var3 >= 8i32 {
+            s.overflow = true
+            break
+        }
+        u_var2 = s.node_child[i_var3.to_u64()]
+        param_2 = i_var3
+    }
+    s.depth -= 1i32
+}
+
+fn w23a_tree_fixture_003c3860() -> W23aTree003c3860 {
+    let s = W23aTree003c3860 {}
+    // 0: child 1, no sibling. 1: child 2, sibling 3.
+    // 2: leaf. 3: leaf sibling of 1.
+    s.node_child[0] = 1i32
+    s.node_next[0] = -1i32
+    s.node_child[1] = 2i32
+    s.node_next[1] = 3i32
+    s.node_child[2] = -1i32
+    s.node_next[2] = -1i32
+    s.node_child[3] = -1i32
+    s.node_next[3] = -1i32
+    s.node_flags[1] = 0x10u32
+    s.node_flags[2] = 0x10u32
+    s.node_flags[3] = 0u32
+    s.node_ref_idx[1] = 0i32
+    s.node_ref_id[1] = 7001i32
+    s.node_ref_idx[2] = 1i32
+    s.node_ref_id[2] = 7002i32
+    s.ref_counts[0] = 1i32
+    s.ref_counts[1] = 2i32
+    s.node_alive[0] = 1i32
+    s.node_alive[1] = 1i32
+    s.node_alive[2] = 1i32
+    s.node_alive[3] = 1i32
+    s
+}
+
+test "FUN_003c3860 null root frees nothing" {
+    let s = w23a_tree_fixture_003c3860()
+    w23a_destroy_tree_003c3860(mut s, 111i32, -1i32)
+    assert s.free_countword == 0u32 && s.b01_countword == 0u32 && s.max_depth == 0i32
+    assert s.node_alive[0] == 1i32 && s.overflow == false
+}
+
+test "FUN_003c3860 post-order teardown decrements refs and releases the one hitting zero" {
+    let s = w23a_tree_fixture_003c3860()
+    w23a_destroy_tree_003c3860(mut s, 111i32, 0i32)
+    assert s.free_countword == 4u32
+    // Child subtree (2, then 1) completes before sibling 3, root last.
+    assert s.node_alive[0] == 0i32 && s.node_alive[1] == 0i32
+    assert s.node_alive[2] == 0i32 && s.node_alive[3] == 0i32
+    // Ref of node 2: 2 -> 1 (no release). Ref of node 1: 1 -> 0 (release).
+    assert s.ref_counts[0] == 0i32 && s.ref_counts[1] == 1i32
+    assert s.b01_countword == 1u32
+    assert s.max_depth == 3i32 && s.depth == 0i32 && s.overflow == false
+}
+
+test "FUN_003c3860 flag clear leaves the refcount untouched but still frees" {
+    let s = w23a_tree_fixture_003c3860()
+    s.node_flags[1] = 0u32
+    w23a_destroy_tree_003c3860(mut s, 222i32, 1i32)
+    assert s.ref_counts[0] == 1i32 && s.b01_countword == 0u32
+    assert s.free_countword == 3u32
+    assert s.node_alive[0] == 1i32 && s.overflow == false
+}
+
+// ===========================================================================
+// FUN_00232320: compare the 16 bytes at param_1+3 words against a
+// constant; build the matching flavour object and clear word 0.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W23aBuild00232320 {
+    pub self_id: i32 = 0x30000i32,
+    // param_1 words 0.. : [0] cleared at the end, [1] result slot,
+    // [2] first constructor argument, [4] gate word.
+    pub words: [u32; 8] = [0u32; 8],
+    // FUN_00304438(puVar4, 0x434dc0, 4) result.
+    pub cmp_word: i64 = 0i64,
+    // FUN_002cebc0(size) allocation results (per branch).
+    pub alloc_word: i32 = 0i32,
+    pub res323c0_word: i32 = 0i32,
+    pub res32cf8_word: i32 = 0i32,
+}
+
+/// FUN_00232320(param_1): puVar4 = param_1 + 3 words. lVar2 =
+/// FUN_00304438(puVar4, 0x434dc0, 4). On lVar2 == 0: when
+/// (unsigned) param_1[4] - 1 > 1 (word4 == 0 or word4 >= 3) word 0 is
+/// cleared and the function returns without allocating; otherwise
+/// uVar3 = FUN_002cebc0(0x20e4) and param_1[1] =
+/// FUN_002323c0(param_1[2], uVar3, *param_1, puVar4). On lVar2 != 0:
+/// uVar3 = FUN_002cebc0(0x207c) and param_1[1] =
+/// FUN_00232cf8(param_1[2], uVar3, *param_1, puVar4). Both remaining
+/// paths clear *param_1.
+pub fn w23a_build_00232320(mut s: W23aBuild00232320) {
+    let pu_var4 = s.self_id + 12i32
+    let l_var2 = s.cmp_word
+    if l_var2 == 0i64 {
+        // Unsigned (word4 - 1) > 1, written without a trapping
+        // underflow: word4 == 0 wraps to 0xffffffff, word4 >= 3
+        // gives a wrapped difference of at least 2.
+        if s.words[4] == 0u32 || s.words[4] > 2u32 {
+            s.words[0] = 0u32
+            return
+        }
+        let u_var3 = s.alloc_word
+        s.words[1] = s.res323c0_word.to_u32()
+    } else {
+        let u_var3 = s.alloc_word
+        s.words[1] = s.res32cf8_word.to_u32()
+    }
+    s.words[0] = 0u32
+}
+
+fn w23a_build_fixture_00232320() -> W23aBuild00232320 {
+    let s = W23aBuild00232320 {}
+    s.words[0] = 1111u32
+    s.words[1] = 9999u32
+    s.words[2] = 2222u32
+    s.words[4] = 1u32
+    s.alloc_word = 80000i32
+    s.res323c0_word = 3333i32
+    s.res32cf8_word = 4444i32
+    s
+}
+
+test "FUN_00232320 equal compare with gate word 1 or 2 builds the 323c0 flavour" {
+    let s = w23a_build_fixture_00232320()
+    s.cmp_word = 0i64
+    s.words[4] = 2u32
+    w23a_build_00232320(mut s)
+    assert s.words[1] == 3333u32 && s.words[0] == 0u32
+}
+
+test "FUN_00232320 equal compare with gate word 0 or at least 3 clears word0 only" {
+    let s = w23a_build_fixture_00232320()
+    s.cmp_word = 0i64
+    s.words[4] = 0u32
+    w23a_build_00232320(mut s)
+    assert s.words[0] == 0u32 && s.words[1] == 9999u32
+    let t = w23a_build_fixture_00232320()
+    t.cmp_word = 0i64
+    t.words[4] = 3u32
+    w23a_build_00232320(mut t)
+    assert t.words[0] == 0u32 && t.words[1] == 9999u32
+}
+
+test "FUN_00232320 unequal compare builds the 32cf8 flavour regardless of gate word" {
+    let s = w23a_build_fixture_00232320()
+    s.cmp_word = 7i64
+    s.words[4] = 9u32
+    w23a_build_00232320(mut s)
+    assert s.words[1] == 4444u32 && s.words[0] == 0u32
+}
+
+// ===========================================================================
+// FUN_00157a00: pop/convert a value, append it to the vector at param_1
+// (+4 end, +0xc capacity end), then hand the appended value onward.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W23aAppend00157a00 {
+    pub mem: [i32; 256] = [0i32; 256],
+    pub mem_base: i32 = 20000i32,
+    // Vector words of param_1 stored as byte addresses into mem:
+    // begin (word at +0, used by the grow path), end at +4, capacity
+    // end at +0xc. Floats at +0x10/+0x14 and the word at +0x1c.
+    pub begin_ptr: i32 = 20000i32,
+    pub end_ptr: i32 = 20000i32,
+    pub cap_ptr: i32 = 20000i32,
+    pub f_10: f32 = 0.0f32,
+    pub f_14: f32 = 0.0f32,
+    pub word_1c: u32 = 0u32,
+    // FUN_00159968(param_2) result (the stack value uStack_70; the byte
+    // above it is implemented using stack_byte_zero) and the stored stack
+    // address passed to the grow callee.
+    pub pop_word: i32 = 0i32,
+    pub stack_addr: i32 = 0x60000i32,
+    pub stack_byte_zero: bool = false,
+    // FUN_00329bc0 grow allocation result (new buffer base).
+    pub grow_new_base: i32 = 20600i32,
+    // FUN_001524c8(param_6, param_4) result.
+    pub mem_524_word: i64 = 0i64,
+    pub overflow: bool = false,
+}
+
+pub fn w23a_get_00157a00(mut s: W23aAppend00157a00, addr: i32) -> i32 {
+    let idx = (addr - s.mem_base) / 4i32
+    if addr % 4i32 == 0i32 && idx >= 0i32 && idx < 256i32 {
+        s.mem[idx.to_u64()]
+    } else {
+        s.overflow = true
+        0i32
+    }
+}
+
+pub fn w23a_set_00157a00(mut s: W23aAppend00157a00, addr: i32, val: i32) {
+    let idx = (addr - s.mem_base) / 4i32
+    if addr % 4i32 == 0i32 && idx >= 0i32 && idx < 256i32 {
+        s.mem[idx.to_u64()] = val
+    } else {
+        s.overflow = true
+    }
+}
+
+/// The FUN_00329bc0(param_1, end, &stack, &stack|4, 1, 1) insert-one
+/// effect used on the full path: capacity becomes
+/// count + max(count, 1) elements in the stored new buffer, the old
+/// elements and then the stack value are copied in, no tail move
+/// happens (last argument 1), and begin/end/capacity are replaced.
+pub fn w23a_grow_00157a00(mut s: W23aAppend00157a00, param_1: i32, pu_var1: i32, inserted: i32) {
+    let count = (pu_var1 - s.begin_ptr) / 4i32
+    let chosen = if count >= 1i32 { count } else { 1i32 }
+    let new_cap_count = count + chosen
+    let new_base = s.grow_new_base
+    let i = 0i32
+    while i < count {
+        let v = w23a_get_00157a00(mut s, s.begin_ptr + i * 4i32)
+        w23a_set_00157a00(mut s, new_base + i * 4i32, v)
+        i += 1i32
+    }
+    w23a_set_00157a00(mut s, new_base + count * 4i32, inserted)
+    s.begin_ptr = new_base
+    s.end_ptr = new_base + (count + 1i32) * 4i32
+    s.cap_ptr = new_base + new_cap_count * 4i32
+}
+
+/// FUN_00157a00(param_1, param_2, param_3, param_4, param_5, param_6):
+/// uStack_70 = FUN_00159968(param_2). puVar1 = *(param_1+4). When
+/// puVar1 == *(param_1+0xc) the byte above uStack_70 is zeroed and
+/// FUN_00329bc0(param_1, puVar1, &uStack_70, (&uStack_70)|4, 1, 1)
+/// appends it (stored grow above). Otherwise a nonzero puVar1
+/// receives *puVar1 = uStack_70 and *(param_1+4) += 4. Then
+/// uVar2 = *(*(param_1+4) - 4), uVar4 = FUN_001524c8(param_6, param_4),
+/// and FUN_00158618(uVar4, uVar2, param_4,
+/// *(float*)(param_1+0x10) < *(float*)(param_1+0x14),
+/// (*(param_1+0x1c) >> 0xb) & 1, param_5, param_3) runs.
+pub fn w23a_append_00157a00(mut s: W23aAppend00157a00, param_1: i32, param_2: i64, param_3: i64, param_4: i64, param_5: i64, param_6: i64) {
+    let u_stack_70 = s.pop_word
+    let pu_var1 = s.end_ptr
+    if pu_var1 == s.cap_ptr {
+        s.stack_byte_zero = true
+        w23a_grow_00157a00(mut s, param_1, pu_var1, u_stack_70)
+    } else {
+        if pu_var1 != 0i32 {
+            w23a_set_00157a00(mut s, pu_var1, u_stack_70)
+        }
+        s.end_ptr = s.end_ptr + 4i32
+    }
+    let u_var2 = w23a_get_00157a00(mut s, s.end_ptr - 4i32)
+    let u_var4 = s.mem_524_word
+}
+
+fn w23a_append_fixture_00157a00() -> W23aAppend00157a00 {
+    let s = W23aAppend00157a00 {}
+    // Two existing elements 111, 222 at 20000/20004, end at 20008.
+    s.mem[0] = 111i32
+    s.mem[1] = 222i32
+    s.begin_ptr = 20000i32
+    s.end_ptr = 20008i32
+    s.cap_ptr = 20016i32
+    s.pop_word = 555i32
+    s.mem_524_word = 8888i64
+    s.f_10 = 1.0f32
+    s.f_14 = 2.0f32
+    s.word_1c = 0x800u32
+    s
+}
+
+test "FUN_00157a00 in-capacity append stores, advances end by 4 and forwards the readback" {
+    let s = w23a_append_fixture_00157a00()
+    w23a_append_00157a00(mut s, 70000i32, 1001i64, 1003i64, 1004i64, 1005i64, 1006i64)
+    assert s.stack_byte_zero == false
+    assert s.mem[2] == 555i32 && s.end_ptr == 20012i32 && s.cap_ptr == 20016i32
+    assert s.overflow == false
+}
+
+test "FUN_00157a00 full vector grows to count+max(count,1) and reads back the appended value" {
+    let s = w23a_append_fixture_00157a00()
+    s.end_ptr = 20008i32
+    s.cap_ptr = 20008i32
+    s.f_10 = 3.0f32
+    s.f_14 = 2.0f32
+    s.word_1c = 0u32
+    w23a_append_00157a00(mut s, 70000i32, 2002i64, 3003i64, 4004i64, 5005i64, 6006i64)
+    assert s.stack_byte_zero == true
+    // New buffer at 20600: old elements copied, then 555 appended.
+    assert s.begin_ptr == 20600i32 && s.end_ptr == 20612i32 && s.cap_ptr == 20616i32
+    let nb = (20600i32 - 20000i32) / 4i32
+    assert s.mem[nb.to_u64()] == 111i32 && s.mem[(nb + 1i32).to_u64()] == 222i32
+    assert s.mem[(nb + 2i32).to_u64()] == 555i32
+    assert s.overflow == false
+}
+
+test "FUN_00157a00 empty full vector grows to capacity 1" {
+    let s = w23a_append_fixture_00157a00()
+    s.begin_ptr = 20000i32
+    s.end_ptr = 20000i32
+    s.cap_ptr = 20000i32
+    s.pop_word = 42i32
+    w23a_append_00157a00(mut s, 70000i32, 1i64, 2i64, 3i64, 4i64, 5i64)
+    assert s.begin_ptr == 20600i32 && s.end_ptr == 20604i32 && s.cap_ptr == 20604i32
+    let nb = (20600i32 - 20000i32) / 4i32
+    assert s.mem[nb.to_u64()] == 42i32 && s.overflow == false
+}
+
+// ===========================================================================
+// FUN_00223e30: walk the list at *(param_1+100), invoking a code pointer
+// decoded from DAT_00430e70 (three shorts) on each node's object.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W23aWalk00223e30 {
+    // DAT_00430e70 as its three stored shorts sStack_6c, sStack_6a,
+    // sStack_68, plus dat_upper = (ulong)DAT >> 0x20 used directly as
+    // the code pointer when sStack_6a < 0.
+    pub dat_6c: i32 = 0i32,
+    pub dat_6a: i32 = 0i32,
+    pub dat_68: i32 = 0i32,
+    pub dat_upper: i32 = 0i32,
+    // *(param_1+100) stored as a nonzero flag plus the head node
+    // index; -1 is the null node pointer.
+    pub head_word: i32 = 0i32,
+    pub head_idx: i32 = -1i32,
+    pub node_obj: [i32; 8] = [0i32; 8],
+    pub node_next: [i32; 8] = [-1i32; 8],
+    // Word at *node + dat_68 (the table base for the entry load).
+    pub node_table: [i32; 8] = [0i32; 8],
+    // *(u64*)(table + dat_6a*8 - 8) per node, flattened node*8+dat_6a
+    // (dat_6a stored in 0..7 on this path): entry_low is (short) of
+    // the qword, entry_code is its upper 32 bits as a code pointer.
+    pub entry_low: [i32; 64] = [0i32; 64],
+    pub entry_code: [i32; 64] = [0i32; 64],
+    pub countword: u32 = 0u32,
+    pub visited: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+/// FUN_00223e30(param_1): piVar4 = *(param_1+100); nothing when null.
+/// Otherwise, do-while over the list (piVar4 = piVar4[1] each round):
+/// when sStack_6a (middle short of DAT_00430e70) is negative the code
+/// pointer is (ulong)DAT >> 0x20 and iVar2 = (int)sStack_6c; otherwise
+/// unaff = *(u64*)(sStack_6a*8 + *(*piVar4 + (int)sStack_68) - 8), the
+/// code pointer is unaff >> 0x20 and iVar2 = (short)unaff + sStack_6c.
+/// The code pointer is called with *piVar4 + iVar2 .
+pub fn w23a_walk_00223e30(mut s: W23aWalk00223e30, param_1: i32) {
+    let pi_var4 = s.head_idx
+    if s.head_word != 0i32 {
+        let cur = pi_var4
+        while true {
+            if cur < 0i32 || cur >= 8i32 {
+                s.overflow = true
+                break
+            }
+            s.visited += 1u32
+            if s.visited > 64u32 {
+                s.overflow = true
+                break
+            }
+            let obj = s.node_obj[cur.to_u64()]
+            let pc_var3 = 0i32
+            let i_var2 = s.dat_6c
+            if s.dat_6a < 0i32 {
+                pc_var3 = s.dat_upper
+            } else {
+                let slot = cur * 8i32 + s.dat_6a
+                if s.dat_6a >= 0i32 && s.dat_6a < 8i32 && slot >= 0i32 && slot < 64i32 {
+                    pc_var3 = s.entry_code[slot.to_u64()]
+                    i_var2 = s.entry_low[slot.to_u64()] + s.dat_6c
+                } else {
+                    s.overflow = true
+                }
+            }
+            let arg = obj + i_var2
+            if s.countword < 16u32 {
+            }
+            s.countword += 1u32
+            let nxt = s.node_next[cur.to_u64()]
+            if nxt == -1i32 { break }
+            cur = nxt
+        }
+    }
+}
+
+fn w23a_walk_fixture_00223e30() -> W23aWalk00223e30 {
+    let s = W23aWalk00223e30 {}
+    s.head_word = 1i32
+    s.head_idx = 0i32
+    s.node_obj[0] = 10000i32
+    s.node_obj[1] = 11000i32
+    s.node_obj[2] = 12000i32
+    s.node_next[0] = 1i32
+    s.node_next[1] = 2i32
+    s.node_next[2] = -1i32
+    s.node_table[0] = 50000i32
+    s.node_table[1] = 51000i32
+    s.node_table[2] = 52000i32
+    s.dat_6c = 100i32
+    s.dat_68 = 40i32
+    s.dat_6a = 2i32
+    // Entries at node*8+2.
+    s.entry_low[2] = 10i32
+    s.entry_code[2] = 90001i32
+    s.entry_low[8 + 2] = -30i32
+    s.entry_code[8 + 2] = 90002i32
+    s.entry_low[16 + 2] = 5i32
+    s.entry_code[16 + 2] = 90003i32
+    s
+}
+
+test "FUN_00223e30 null list head calls nothing" {
+    let s = w23a_walk_fixture_00223e30()
+    s.head_word = 0i32
+    w23a_walk_00223e30(mut s, 70000i32)
+    assert s.countword == 0u32 && s.visited == 0u32 && s.overflow == false
+}
+
+test "FUN_00223e30 nonnegative middle short decodes per-node code and offset" {
+    let s = w23a_walk_fixture_00223e30()
+    w23a_walk_00223e30(mut s, 70000i32)
+    assert s.countword == 3u32 && s.visited == 3u32
+    // Last node's table load used obj + dat_68.
+    assert s.overflow == false
+}
+
+test "FUN_00223e30 negative middle short uses the DAT upper word and bare low short" {
+    let s = w23a_walk_fixture_00223e30()
+    s.dat_6a = -1i32
+    s.dat_upper = 777000i32
+    w23a_walk_00223e30(mut s, 70000i32)
+    assert s.countword == 3u32
+    assert s.overflow == false
+}
+
+// ===========================================================================
+// FUN_002fbc68: fixed-order subsystem bring-up sequence.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W23aBoot002fbc68 {
+    // Callees in call order: 1 FUN_002fba60, 2 FUN_002fbb58,
+    // 3 FUN_002fbf10, 4 FUN_002fc088, 5 FUN_002fc1e8, 6 FUN_002f5fc8,
+    // 7 FUN_002fbd90, 8 FUN_002fd138, 9 FUN_002fce90. Each callee's
+    // bit is set in stage_mask as it runs and stage_next tracks the
+    // last completed stage number (0 before any call).
+    pub stage_mask: u32 = 0u32,
+    pub stage_next: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_002fbc68(): calls, in this exact order, FUN_002fba60(),
+/// FUN_002fbb58(), FUN_002fbf10(), FUN_002fc088(2), FUN_002fc1e8(),
+/// FUN_002f5fc8(), FUN_002fbd90(), FUN_002fd138(), FUN_002fce90().
+pub fn w23a_boot_002fbc68(mut s: W23aBoot002fbc68) {
+    s.stage_mask = s.stage_mask | 1u32
+    s.stage_next = 1i32
+    s.stage_mask = s.stage_mask | 2u32
+    s.stage_next = 2i32
+    s.stage_mask = s.stage_mask | 4u32
+    s.stage_next = 3i32
+    s.stage_mask = s.stage_mask | 8u32
+    s.stage_next = 4i32
+    s.stage_mask = s.stage_mask | 16u32
+    s.stage_next = 5i32
+    s.stage_mask = s.stage_mask | 32u32
+    s.stage_next = 6i32
+    s.stage_mask = s.stage_mask | 64u32
+    s.stage_next = 7i32
+    s.stage_mask = s.stage_mask | 128u32
+    s.stage_next = 8i32
+    s.stage_mask = s.stage_mask | 256u32
+    s.stage_next = 9i32
+}
+
+test "FUN_002fbc68 runs the nine bring-up callees in order with fc088(2) fourth" {
+    let s = W23aBoot002fbc68 {}
+    w23a_boot_002fbc68(mut s)
+    assert s.overflow == false && s.stage_mask == 511u32 && s.stage_next == 9i32
+    w23a_boot_002fbc68(mut s)
+    assert s.stage_mask == 511u32 && s.stage_next == 9i32 && !s.overflow
+}

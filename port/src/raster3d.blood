@@ -1,0 +1,3180 @@
+namespace gh.r3d
+
+// Reusable software 3D rasterizer (original-Milo parity path).
+//
+// Conventions
+// -----------
+// * Right-handed world space. Cameras look down their local -Z axis,
+//   +X is right and +Y is up (the usual OpenGL view space).
+// * `Mat4` is row-major (`m[row * 4 + col]`) and multiplies a column
+//   vector: `clip = mvp * vec4(pos, 1)`. Compose as
+//   `mat4_mul(proj, mat4_mul(view, model))` (the right-hand matrix is
+//   applied to the point first).
+// * Screen space is y-down pixel coordinates: NDC (-1,-1) is the
+//   top-left of the viewport, (+1,+1) the bottom-right. Pixel centres
+//   are at integer + 0.5. `Viewport` carries only `w`/`h` (plus the
+//   near/far used to build projections by callers): framebuffers and
+//   z-buffers are slices of exactly `w * h` texels, row-major, so the
+//   same code runs on `g.fb` (960x540) and on tiny test buffers.
+// * Depth stored in the z-buffer is NDC z widened by the caller for
+//   screen-space helpers: smaller is nearer for `DEPTH_LESS` (the
+//   default), which matches perspective/ortho NDC z in [-1, 1].
+//   `ScreenVertex.depth` is that already-divided depth; it is
+//   interpolated perspective-correctly like every other attribute.
+// * Colours everywhere use the `gh.draw` packing (alpha in the top
+//   byte, then B, G, R): texel and vertex colours multiply per
+//   channel, then `Material.tint` multiplies RGB (its alpha byte is
+//   ignored, like `gh.miloart.draw_tex_tint`), then the material
+//   alpha and the blend mode decide the framebuffer write.
+//
+// Pipeline for one world-space triangle
+// ---------------------------------------
+// `draw_tri_in` transforms `Vertex.pos` by the MVP into clip space,
+// clips the triangle against the near plane (`clip.z >= -clip.w`,
+// Sutherland-Hodgman in homogeneous coordinates, attributes lerped
+// in clip space), fans the resulting polygon, maps each piece to
+// screen space and rasterizes it with edge functions + the top-left
+// fill rule (shared edges of a quad are drawn exactly once).
+// Backface culling (when `Material.cull_back`) is decided from the
+// signed screen-space area, so it agrees with the fill rule for any
+// projection with a positive determinant. UVs and Gouraud colours
+// are interpolated perspective-correctly via `1/w` attributes; a
+// flat (non-perspective, equal colour) fast path avoids the
+// per-pixel reciprocal when all three `1/w` values are equal.
+//
+// Textures
+// --------
+// `TexImage` is a borrowed view over a caller-owned byte buffer
+// (Blood views cannot escape their lender, so constructors that
+// borrow a buffer fill a caller-supplied `TexImage` with `*_into`,
+// or are built as a struct literal in the caller's scope -- see the
+// tests). Formats:
+//   * `TEX_INDEXED_RGBA` -- palette of RGBA entries
+//     (`palette_stride` bytes each, 4 for milo_art) at the start of
+//     `data`, then 8-bit indices at `pixel_offset`. Milo textures are
+//     exactly this with `pixel_offset = 1024` (see
+//     `tex_milo_in_into`); small synthetic textures can use any
+//     smaller palette.
+//   * `TEX_INDEXED_RGB` -- same but 3-byte palette entries, opaque
+//     (the `gh.visuals` layout).
+//   * `TEX_RGBA8` -- packed R,G,B,A bytes, one texel after another.
+// Sampling is nearest-neighbour by default; `FILTER_BILINEAR` blends
+// the four neighbouring texels. UV wrapping is per-material
+// (`WRAP_CLAMP` / `WRAP_REPEAT` / `WRAP_MIRROR`), applied when the
+// texel coordinate is formed so tiled Milo UVs work unchanged.
+//
+// Integration sketch (track / gems / venue / UI quads)
+// ------------------------------------------------------
+//   let zb = gh.r3d.new_game_zbuffer()   // kept by the caller/owner
+//   gh.r3d.clear_depth_in(mut zb)
+//   gh.draw.clear(mut g, bg)
+//   let vp = gh.r3d.viewport_default()
+//   let mvp = gh.r3d.mat4_mul(proj, gh.r3d.mat4_mul(view, model))
+//   gh.r3d.draw_mesh(mut g, mut zb, vp, mvp, verts, indices, mat)
+// where `mat = gh.r3d.material_textured(idx)` with `idx` from
+// `gh.miloart.tex_index("track_wood")` etc. No `gh.Game`
+// field is added: the z-buffer is an ordinary caller-owned
+// `Vec<f32>` (518400 entries for the game) passed by slice, so
+// `gh_size()` and every existing layout assertion stay intact.
+// Layered HUD/UI quads use `draw_quad_screen_in` (or a Game wrapper)
+// with `depth_test = DEPTH_NONE, depth_write = false` on top of the
+// 3D scene, or a small constant depth with `DEPTH_LEQUAL` to sit
+// just in front of nearer geometry.
+//
+// Performance notes: no allocation per triangle, pixel or frame;
+// only covered pixels are visited (one span per scanline), attributes
+// are stepped along the span (one reciprocal per fragment, depth
+// tested before texturing), and depth-too-short / invalid-texture
+// inputs are rejected up front instead of trapping mid-loop.
+
+// ---- modes ---------------------------------------------------------------
+
+pub const BLEND_OPAQUE: u32 = 0u32
+pub const BLEND_ALPHA: u32 = 1u32
+pub const BLEND_ADDITIVE: u32 = 2u32
+pub const BLEND_MASKED: u32 = 3u32
+pub const BLEND_MULTIPLY: u32 = 4u32
+/// Screen minus texture colour times alpha.
+pub const BLEND_SUBTRACT: u32 = 5u32
+
+pub const FILTER_NEAREST: u32 = 0u32
+pub const FILTER_BILINEAR: u32 = 1u32
+/// Nearest sampling with the texel RGB replaced by white before
+/// tint/vertex modulation: the black-mask material path (HUD score
+/// digits and the VU needle are black RGB shapes whose palette
+/// alpha is the coverage and whose foreground is the material tint,
+/// see docs/mesh_art_format.md). Alpha still comes from the texel.
+pub const FILTER_MASK_SOLID: u32 = 2u32
+
+pub const WRAP_CLAMP: u32 = 0u32
+pub const WRAP_REPEAT: u32 = 1u32
+pub const WRAP_MIRROR: u32 = 2u32
+
+pub const DEPTH_NONE: u32 = 0u32
+pub const DEPTH_LESS: u32 = 1u32
+pub const DEPTH_LEQUAL: u32 = 2u32
+pub const DEPTH_ALWAYS: u32 = 3u32
+pub const DEPTH_GREATER: u32 = 4u32
+pub const DEPTH_GEQUAL: u32 = 5u32
+
+pub const TEX_NONE: u32 = 0u32
+pub const TEX_INDEXED_RGBA: u32 = 1u32
+pub const TEX_INDEXED_RGB: u32 = 2u32
+pub const TEX_RGBA8: u32 = 3u32
+
+pub const DEFAULT_NEAR: f32 = 0.1
+pub const DEFAULT_FAR: f32 = 1000.0
+
+// ---- small scalar helpers ------------------------------------------------
+
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline(always)
+pub fn clamp255(v: u32) -> u32 {
+    if v > 255u32 { 255u32 } else { v }
+}
+
+pub fn deg_to_rad(deg: f32) -> f32 {
+    deg * (std.f32.PI / 180.0)
+}
+
+pub fn rad_to_deg(rad: f32) -> f32 {
+    rad * (180.0 / std.f32.PI)
+}
+
+fn floor_i32(x: f32) -> i32 {
+    std.f32.floor(x).to_i32()
+}
+
+fn ceil_i32(x: f32) -> i32 {
+    std.f32.ceil(x).to_i32()
+}
+
+@inline(always)
+fn chan_to_u32(x: f32) -> u32 {
+    if !(x > 0.0) { return 0u32 }
+    if x >= 255.0 { return 255u32 }
+    (x + 0.5).to_u32()
+}
+
+/// Unpack a gh.draw-packed colour into (r, g, b, a) bytes.
+@inline(always)
+pub fn color_channels(c: u32) -> (u32, u32, u32, u32) {
+    (c & 255u32, (c >> 8u32) & 255u32, (c >> 16u32) & 255u32, (c >> 24u32) & 255u32)
+}
+
+/// Pack RGB bytes (clamped to 255) into gh.draw order, opaque alpha.
+pub fn pack_color(r: u32, g: u32, b: u32) -> u32 {
+    gh.draw.rgb(clamp255(r), clamp255(g), clamp255(b))
+}
+
+/// Pack RGBA bytes (clamped to 255) into gh.draw order.
+@inline(always)
+pub fn pack_color_a(r: u32, g: u32, b: u32, a: u32) -> u32 {
+    (clamp255(a) << 24u32) | gh.draw.rgb(clamp255(r), clamp255(g), clamp255(b)) & 0x00ffffffu32
+}
+
+/// Multiply the RGB channels of `c` by `factor` (0..1-ish, clamped),
+/// keeping its alpha byte. Used for baked/Gouraud lighting.
+pub fn shade_color(c: u32, factor: f32) -> u32 {
+    let f = clamp_f32(factor, 0.0, 1.0)
+    let r = ((c & 255u32).to_f32() * f + 0.5).to_u32()
+    let g = (((c >> 8u32) & 255u32).to_f32() * f + 0.5).to_u32()
+    let b = ((((c >> 16u32) & 255u32).to_f32() * f) + 0.5).to_u32()
+    let a = (c >> 24u32) & 255u32
+    (a << 24u32) | (clamp255(b) << 16u32) | (clamp255(g) << 8u32) | clamp255(r)
+}
+
+// ---- Vec2 / Vec3 / Vec4 ---------------------------------------------------
+
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+}
+
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub z: f32 = 0.0,
+}
+
+@derive(Copy)
+pub struct Vec4 {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub z: f32 = 0.0,
+    pub w: f32 = 1.0,
+}
+
+pub fn vec2(x: f32, y: f32) -> Vec2 {
+    Vec2 { x: x, y: y }
+}
+
+pub fn Vec2.new(x: f32, y: f32) -> Vec2 {
+    Vec2 { x: x, y: y }
+}
+
+pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+pub fn Vec3.new(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+pub fn vec3_x() -> Vec3 { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+pub fn vec3_y() -> Vec3 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+pub fn vec3_z() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+
+pub fn vec4(x: f32, y: f32, z: f32, w: f32) -> Vec4 {
+    Vec4 { x: x, y: y, z: z, w: w }
+}
+
+pub fn Vec4.new(x: f32, y: f32, z: f32, w: f32) -> Vec4 {
+    Vec4 { x: x, y: y, z: z, w: w }
+}
+
+pub fn vec4_from_vec3(v: Vec3, w: f32) -> Vec4 {
+    Vec4 { x: v.x, y: v.y, z: v.z, w: w }
+}
+
+pub fn vec3_from_vec4(v: Vec4) -> Vec3 {
+    Vec3 { x: v.x, y: v.y, z: v.z }
+}
+
+pub fn vec2_add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+pub fn vec2_sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+pub fn vec2_scale(a: Vec2, s: f32) -> Vec2 { Vec2 { x: a.x * s, y: a.y * s } }
+pub fn vec2_dot(a: Vec2, b: Vec2) -> f32 { a.x * b.x + a.y * b.y }
+pub fn vec2_len2(a: Vec2) -> f32 { vec2_dot(a, a) }
+pub fn vec2_len(a: Vec2) -> f32 { std.f32.sqrt(vec2_len2(a)) }
+pub fn vec2_lerp(a: Vec2, b: Vec2, t: f32) -> Vec2 {
+    Vec2 { x: std.f32.lerp(a.x, b.x, t), y: std.f32.lerp(a.y, b.y, t) }
+}
+
+pub fn vec3_add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn vec3_neg(a: Vec3) -> Vec3 { Vec3 { x: -a.x, y: -a.y, z: -a.z } }
+pub fn vec3_scale(a: Vec3, s: f32) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+pub fn vec3_mul_component(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+pub fn vec3_dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+pub fn vec3_len2(a: Vec3) -> f32 { vec3_dot(a, a) }
+pub fn vec3_len(a: Vec3) -> f32 { std.f32.sqrt(vec3_len2(a)) }
+pub fn vec3_normalized(a: Vec3) -> Vec3 {
+    let l = vec3_len(a)
+    if l <= 0.000000001 || !std.f32.is_finite(l) { return Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    vec3_scale(a, 1.0 / l)
+}
+pub fn vec3_lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    Vec3 { x: std.f32.lerp(a.x, b.x, t), y: std.f32.lerp(a.y, b.y, t), z: std.f32.lerp(a.z, b.z, t) }
+}
+pub fn vec3_reflect(v: Vec3, n: Vec3) -> Vec3 {
+    // v - 2 * dot(v, n) * n (n assumed unit length by the caller).
+    vec3_sub(v, vec3_scale(n, 2.0 * vec3_dot(v, n)))
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { vec3_add(a, b) }
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { vec3_sub(a, b) }
+pub fn Vec3.scale(a: Vec3, s: f32) -> Vec3 { vec3_scale(a, s) }
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 { vec3_dot(a, b) }
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 { vec3_cross(a, b) }
+pub fn Vec3.len(a: Vec3) -> f32 { vec3_len(a) }
+pub fn Vec3.normalized(a: Vec3) -> Vec3 { vec3_normalized(a) }
+
+pub fn vec4_add(a: Vec4, b: Vec4) -> Vec4 { Vec4 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w } }
+pub fn vec4_scale(a: Vec4, s: f32) -> Vec4 { Vec4 { x: a.x * s, y: a.y * s, z: a.z * s, w: a.w * s } }
+pub fn vec4_lerp(a: Vec4, b: Vec4, t: f32) -> Vec4 {
+    Vec4 { x: std.f32.lerp(a.x, b.x, t), y: std.f32.lerp(a.y, b.y, t), z: std.f32.lerp(a.z, b.z, t), w: std.f32.lerp(a.w, b.w, t) }
+}
+
+/// Geometric normal of triangle a-b-c (unit length, zero if degenerate).
+pub fn face_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    vec3_normalized(vec3_cross(vec3_sub(b, a), vec3_sub(c, a)))
+}
+
+/// Lambert diffuse term: max(0, dot(normal, dir_to_light)).
+pub fn lambert_term(normal: Vec3, dir_to_light: Vec3) -> f32 {
+    let d = vec3_dot(vec3_normalized(normal), vec3_normalized(dir_to_light))
+    if d < 0.0 { 0.0 } else { d }
+}
+
+/// Bake a simple Lambert light into a base colour:
+/// factor = clamp(ambient + diffuse * lambert, 0, 1).
+pub fn lit_color(base: u32, normal: Vec3, dir_to_light: Vec3, ambient: f32, diffuse: f32) -> u32 {
+    let factor = clamp_f32(ambient + diffuse * lambert_term(normal, dir_to_light), 0.0, 1.0)
+    shade_color(base, factor)
+}
+
+// ---- Quat -----------------------------------------------------------------
+
+@derive(Copy)
+pub struct Quat {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub z: f32 = 0.0,
+    pub w: f32 = 1.0,
+}
+
+pub fn quat(x: f32, y: f32, z: f32, w: f32) -> Quat {
+    Quat { x: x, y: y, z: z, w: w }
+}
+
+pub fn Quat.new(x: f32, y: f32, z: f32, w: f32) -> Quat {
+    Quat { x: x, y: y, z: z, w: w }
+}
+
+pub fn quat_identity() -> Quat {
+    Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+pub fn quat_len(q: Quat) -> f32 {
+    std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+}
+
+pub fn quat_normalized(q: Quat) -> Quat {
+    let l = quat_len(q)
+    if l <= 0.000000001 || !std.f32.is_finite(l) { return quat_identity() }
+    let s = 1.0 / l
+    Quat { x: q.x * s, y: q.y * s, z: q.z * s, w: q.w * s }
+}
+
+/// Rotation of `angle_rad` about `axis` (axis need not be unit; a
+/// zero axis yields the identity).
+pub fn quat_axis_angle(axis: Vec3, angle_rad: f32) -> Quat {
+    let n = vec3_normalized(axis)
+    if vec3_len2(n) == 0.0 { return quat_identity() }
+    let half = angle_rad * 0.5
+    let s = std.f32.sin(half)
+    Quat { x: n.x * s, y: n.y * s, z: n.z * s, w: std.f32.cos(half) }
+}
+
+/// Hamilton product `a * b`: applying the result to a vector rotates
+/// by `b` first and then by `a` (column-vector convention, matching
+/// `mat4_mul(a, b)`).
+pub fn quat_mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+pub fn quat_conjugate(q: Quat) -> Quat {
+    Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+}
+
+/// Rotate `v` by `q` (q is normalised internally).
+pub fn quat_rotate(q: Quat, v: Vec3) -> Vec3 {
+    let n = quat_normalized(q)
+    let qv = Vec3 { x: n.x, y: n.y, z: n.z }
+    let t = vec3_scale(vec3_cross(qv, v), 2.0)
+    vec3_add(v, vec3_add(vec3_scale(t, n.w), vec3_cross(qv, t)))
+}
+
+/// Quaternion for Euler angles (radians), applied X first, then Y,
+/// then Z -- the same order as `mat4_rotate_euler`.
+pub fn quat_from_euler(x_rad: f32, y_rad: f32, z_rad: f32) -> Quat {
+    let qx = quat_axis_angle(vec3_x(), x_rad)
+    let qy = quat_axis_angle(vec3_y(), y_rad)
+    let qz = quat_axis_angle(vec3_z(), z_rad)
+    quat_mul(qz, quat_mul(qy, qx))
+}
+
+pub fn quat_slerp(qa: Quat, qb: Quat, t_in: f32) -> Quat {
+    let t = clamp_f32(t_in, 0.0, 1.0)
+    let a = quat_normalized(qa)
+    let b = quat_normalized(qb)
+    let dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    if dot < 0.0 {
+        b = Quat { x: -b.x, y: -b.y, z: -b.z, w: -b.w }
+        dot = -dot
+    }
+    if dot > 0.9995 {
+        return quat_normalized(Quat { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t, w: a.w + (b.w - a.w) * t })
+    }
+    let dotc = clamp_f32(dot, -1.0, 1.0)
+    let theta = std.f32.acos(dotc)
+    let sin_theta = std.f32.sin(theta)
+    if sin_theta <= 0.000001 { return a }
+    let wa = std.f32.sin((1.0 - t) * theta) / sin_theta
+    let wb = std.f32.sin(t * theta) / sin_theta
+    Quat { x: wa * a.x + wb * b.x, y: wa * a.y + wb * b.y, z: wa * a.z + wb * b.z, w: wa * a.w + wb * b.w }
+}
+
+// ---- Mat3 / Mat4 ----------------------------------------------------------
+
+@derive(Copy)
+pub struct Mat3 {
+    pub m: [f32; 9] = [0.0f32; 9],
+}
+
+@derive(Copy)
+pub struct Mat4 {
+    pub m: [f32; 16] = [0.0f32; 16],
+}
+
+pub fn mat4_from_array(a: [f32; 16]) -> Mat4 {
+    Mat4 { m: a }
+}
+
+pub fn mat4_zero() -> Mat4 {
+    Mat4 { m: [0.0f32; 16] }
+}
+
+pub fn mat3_identity() -> Mat3 {
+    Mat3 { m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+pub fn mat4_identity() -> Mat4 {
+    Mat4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+/// Row-major product `a * b` (b is applied to the vector first).
+pub fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
+    let r: [f32; 16] = [0.0f32; 16]
+    for i in 0..4u64 {
+        for j in 0..4u64 {
+            let s = a.m[i * 4u64 + 0u64] * b.m[0u64 * 4u64 + j] + a.m[i * 4u64 + 1u64] * b.m[1u64 * 4u64 + j] + a.m[i * 4u64 + 2u64] * b.m[2u64 * 4u64 + j] + a.m[i * 4u64 + 3u64] * b.m[3u64 * 4u64 + j]
+            r[i * 4u64 + j] = s
+        }
+    }
+    Mat4 { m: r }
+}
+
+pub fn mat4_transpose(a: Mat4) -> Mat4 {
+    let r: [f32; 16] = [0.0f32; 16]
+    for i in 0..4u64 {
+        for j in 0..4u64 {
+            r[i * 4u64 + j] = a.m[j * 4u64 + i]
+        }
+    }
+    Mat4 { m: r }
+}
+
+/// General 4x4 inverse (Gauss-Jordan with partial pivoting).
+/// Returns (identity, false) when the matrix is singular.
+pub fn mat4_inverse(a: Mat4) -> (Mat4, bool) {
+    let aug: [f32; 32] = [0.0f32; 32]
+    for row in 0..4u64 {
+        for col in 0..4u64 {
+            aug[row * 8u64 + col] = a.m[row * 4u64 + col]
+        }
+        aug[row * 8u64 + 4u64 + row] = 1.0
+    }
+    for col in 0..4u64 {
+        let pivot_row = col
+        let pivot_abs = std.f32.abs(aug[col * 8u64 + col])
+        for row in col + 1u64..4u64 {
+            let v = std.f32.abs(aug[row * 8u64 + col])
+            if v > pivot_abs {
+                pivot_abs = v
+                pivot_row = row
+            }
+        }
+        if pivot_abs < 0.000000000001 { return (mat4_identity(), false) }
+        if pivot_row != col {
+            for k in 0..8u64 {
+                let tmp = aug[col * 8u64 + k]
+                aug[col * 8u64 + k] = aug[pivot_row * 8u64 + k]
+                aug[pivot_row * 8u64 + k] = tmp
+            }
+        }
+        let piv = aug[col * 8u64 + col]
+        for k in 0..8u64 {
+            aug[col * 8u64 + k] = aug[col * 8u64 + k] / piv
+        }
+        for row in 0..4u64 {
+            if row == col { continue }
+            let factor = aug[row * 8u64 + col]
+            if factor != 0.0 {
+                for k in 0..8u64 {
+                    aug[row * 8u64 + k] = aug[row * 8u64 + k] - factor * aug[col * 8u64 + k]
+                }
+            }
+        }
+    }
+    let r: [f32; 16] = [0.0f32; 16]
+    for row in 0..4u64 {
+        for col in 0..4u64 {
+            r[row * 4u64 + col] = aug[row * 8u64 + 4u64 + col]
+        }
+    }
+    (Mat4 { m: r }, true)
+}
+
+pub fn mat4_transform_vec4(m: Mat4, v: Vec4) -> Vec4 {
+    Vec4 {
+        x: m.m[0] * v.x + m.m[1] * v.y + m.m[2] * v.z + m.m[3] * v.w,
+        y: m.m[4] * v.x + m.m[5] * v.y + m.m[6] * v.z + m.m[7] * v.w,
+        z: m.m[8] * v.x + m.m[9] * v.y + m.m[10] * v.z + m.m[11] * v.w,
+        w: m.m[12] * v.x + m.m[13] * v.y + m.m[14] * v.z + m.m[15] * v.w,
+    }
+}
+
+/// Affine point transform (implicit w = 1, no divide): for model and
+/// view matrices, which are affine by construction.
+pub fn mat4_transform_point(m: Mat4, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.m[0] * v.x + m.m[1] * v.y + m.m[2] * v.z + m.m[3],
+        y: m.m[4] * v.x + m.m[5] * v.y + m.m[6] * v.z + m.m[7],
+        z: m.m[8] * v.x + m.m[9] * v.y + m.m[10] * v.z + m.m[11],
+    }
+}
+
+/// Direction transform (implicit w = 0, translation dropped).
+pub fn mat4_transform_direction(m: Mat4, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.m[0] * v.x + m.m[1] * v.y + m.m[2] * v.z,
+        y: m.m[4] * v.x + m.m[5] * v.y + m.m[6] * v.z,
+        z: m.m[8] * v.x + m.m[9] * v.y + m.m[10] * v.z,
+    }
+}
+
+pub fn mat3_from_mat4(m: Mat4) -> Mat3 {
+    Mat3 { m: [m.m[0], m.m[1], m.m[2], m.m[4], m.m[5], m.m[6], m.m[8], m.m[9], m.m[10]] }
+}
+
+pub fn mat3_transform_vec3(m: Mat3, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.m[0] * v.x + m.m[1] * v.y + m.m[2] * v.z,
+        y: m.m[3] * v.x + m.m[4] * v.y + m.m[5] * v.z,
+        z: m.m[6] * v.x + m.m[7] * v.y + m.m[8] * v.z,
+    }
+}
+
+pub fn mat3_transpose(a: Mat3) -> Mat3 {
+    Mat3 { m: [a.m[0], a.m[3], a.m[6], a.m[1], a.m[4], a.m[7], a.m[2], a.m[5], a.m[8]] }
+}
+
+/// Normal matrix of a Mat4: transpose(inverse(upper 3x3)), the
+/// correct transform for normals under non-uniform scale. Falls
+/// back to the plain upper 3x3 when it is singular.
+pub fn mat3_normal_matrix(m: Mat4) -> Mat3 {
+    let a = m.m[0]
+    let b = m.m[1]
+    let c = m.m[2]
+    let d = m.m[4]
+    let e = m.m[5]
+    let f = m.m[6]
+    let g = m.m[8]
+    let h = m.m[9]
+    let i = m.m[10]
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    if std.f32.abs(det) < 0.000000000001 { return mat3_from_mat4(m) }
+    let inv_det = 1.0 / det
+    let inv = Mat3 { m: [
+        (e * i - f * h) * inv_det, (c * h - b * i) * inv_det, (b * f - c * e) * inv_det,
+        (f * g - d * i) * inv_det, (a * i - c * g) * inv_det, (c * d - a * f) * inv_det,
+        (d * h - e * g) * inv_det, (b * g - a * h) * inv_det, (a * e - b * d) * inv_det,
+    ] }
+    mat3_transpose(inv)
+}
+
+pub fn quat_to_mat4(q_in: Quat) -> Mat4 {
+    let q = quat_normalized(q_in)
+    let x = q.x
+    let y = q.y
+    let z = q.z
+    let w = q.w
+    Mat4 { m: [
+        1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w), 0.0,
+        2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w), 0.0,
+        2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y), 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+}
+
+pub fn mat4_translate_vec(v: Vec3) -> Mat4 {
+    Mat4 { m: [1.0, 0.0, 0.0, v.x, 0.0, 1.0, 0.0, v.y, 0.0, 0.0, 1.0, v.z, 0.0, 0.0, 0.0, 1.0] }
+}
+
+pub fn mat4_translate(x: f32, y: f32, z: f32) -> Mat4 {
+    mat4_translate_vec(Vec3 { x: x, y: y, z: z })
+}
+
+pub fn mat4_scale_vec(v: Vec3) -> Mat4 {
+    Mat4 { m: [v.x, 0.0, 0.0, 0.0, 0.0, v.y, 0.0, 0.0, 0.0, 0.0, v.z, 0.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+pub fn mat4_scale(x: f32, y: f32, z: f32) -> Mat4 {
+    mat4_scale_vec(Vec3 { x: x, y: y, z: z })
+}
+
+pub fn mat4_scale_uniform(s: f32) -> Mat4 {
+    mat4_scale(s, s, s)
+}
+
+pub fn mat4_rotate_x(angle_rad: f32) -> Mat4 {
+    let c = std.f32.cos(angle_rad)
+    let s = std.f32.sin(angle_rad)
+    Mat4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, c, -s, 0.0, 0.0, s, c, 0.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+pub fn mat4_rotate_y(angle_rad: f32) -> Mat4 {
+    let c = std.f32.cos(angle_rad)
+    let s = std.f32.sin(angle_rad)
+    Mat4 { m: [c, 0.0, s, 0.0, 0.0, 1.0, 0.0, 0.0, -s, 0.0, c, 0.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+pub fn mat4_rotate_z(angle_rad: f32) -> Mat4 {
+    let c = std.f32.cos(angle_rad)
+    let s = std.f32.sin(angle_rad)
+    Mat4 { m: [c, -s, 0.0, 0.0, s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+/// Rotation about an arbitrary axis (Rodrigues; the axis is
+/// normalised internally, a zero axis yields the identity).
+pub fn mat4_rotate_axis(axis: Vec3, angle_rad: f32) -> Mat4 {
+    let n = vec3_normalized(axis)
+    if vec3_len2(n) == 0.0 { return mat4_identity() }
+    let x = n.x
+    let y = n.y
+    let z = n.z
+    let c = std.f32.cos(angle_rad)
+    let s = std.f32.sin(angle_rad)
+    let t = 1.0 - c
+    Mat4 { m: [
+        t * x * x + c, t * x * y - z * s, t * x * z + y * s, 0.0,
+        t * x * y + z * s, t * y * y + c, t * y * z - x * s, 0.0,
+        t * x * z - y * s, t * y * z + x * s, t * z * z + c, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+}
+
+/// Euler rotation (radians), X applied first, then Y, then Z:
+/// `Rz * Ry * Rx` for column vectors. Matches `quat_from_euler`.
+pub fn mat4_rotate_euler(x_rad: f32, y_rad: f32, z_rad: f32) -> Mat4 {
+    mat4_mul(mat4_rotate_z(z_rad), mat4_mul(mat4_rotate_y(y_rad), mat4_rotate_x(x_rad)))
+}
+
+/// Right-handed perspective projection, OpenGL clip conventions:
+/// the camera looks down -Z, near maps to NDC z = -1 and far to +1,
+/// `clip.w = -eye.z`. `fov_y_rad` is the vertical field of view in
+/// radians. Degenerate inputs are clamped to sane values (aspect
+/// <= 0 becomes 1, near <= 0 becomes a small positive guess, and
+/// far <= near is pushed out) so callers never trap on a bad lens.
+pub fn mat4_perspective(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let asp = if aspect <= 0.0 || !std.f32.is_finite(aspect) { 1.0 } else { aspect }
+    let n = if near <= 0.0 || !std.f32.is_finite(near) { 0.0001 } else { near }
+    let f = if far <= n || !std.f32.is_finite(far) { n * 10.0 + 1.0 } else { far }
+    let fov = clamp_f32(fov_y_rad, 0.001, std.f32.PI - 0.001)
+    let focal = 1.0 / std.f32.tan(fov * 0.5)
+    let r: [f32; 16] = [0.0f32; 16]
+    r[0] = focal / asp
+    r[5] = focal
+    r[10] = (f + n) / (n - f)
+    r[11] = (2.0 * f * n) / (n - f)
+    r[14] = -1.0
+    Mat4 { m: r }
+}
+
+/// `mat4_perspective` with the vertical field of view given in degrees.
+pub fn mat4_perspective_deg(fov_y_deg: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    mat4_perspective(deg_to_rad(fov_y_deg), aspect, near, far)
+}
+
+/// Right-handed orthographic projection: box [left,right] x
+/// [bottom,top] x [-far,-near] (eye space) maps onto the NDC cube.
+pub fn mat4_ortho(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
+    let rgt = if right == left { left + 1.0 } else { right }
+    let topv = if top == bottom { bottom + 1.0 } else { top }
+    let farv = if far == near { near + 1.0 } else { far }
+    Mat4 { m: [
+        2.0 / (rgt - left), 0.0, 0.0, -(rgt + left) / (rgt - left),
+        0.0, 2.0 / (topv - bottom), 0.0, -(topv + bottom) / (topv - bottom),
+        0.0, 0.0, -2.0 / (farv - near), -(farv + near) / (farv - near),
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+}
+
+/// View matrix looking from `eye` toward `target` with the given
+/// world-space up hint (right-handed, camera looks down -Z).
+/// Degenerate inputs (eye == target, up parallel to the view
+/// direction, zero up) fall back to a -Z-facing camera at `eye`.
+pub fn mat4_look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let fwd_raw = vec3_sub(target, eye)
+    if vec3_len2(fwd_raw) <= 0.000000000001 {
+        return mat4_translate_vec(vec3_neg(eye))
+    }
+    let fwd = vec3_normalized(fwd_raw)
+    let upv = up
+    if vec3_len2(vec3_normalized(upv)) == 0.0 { upv = vec3_y() }
+    if std.f32.abs(vec3_dot(fwd, vec3_normalized(upv))) > 0.999 {
+        upv = if std.f32.abs(fwd.x) < 0.9 { vec3_x() } else { vec3_z() }
+    }
+    let zaxis = vec3_neg(fwd)
+    let xaxis = vec3_cross(upv, zaxis)
+    if vec3_len2(xaxis) <= 0.000000000001 { xaxis = vec3_x() }
+    xaxis = vec3_normalized(xaxis)
+    let yaxis = vec3_cross(zaxis, xaxis)
+    Mat4 { m: [
+        xaxis.x, xaxis.y, xaxis.z, -vec3_dot(xaxis, eye),
+        yaxis.x, yaxis.y, yaxis.z, -vec3_dot(yaxis, eye),
+        zaxis.x, zaxis.y, zaxis.z, -vec3_dot(zaxis, eye),
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+}
+
+// ---- Viewport / Camera ----------------------------------------------------
+
+@derive(Copy)
+pub struct Viewport {
+    pub w: i32 = 960,
+    pub h: i32 = 540,
+    pub near: f32 = DEFAULT_NEAR,
+    pub far: f32 = DEFAULT_FAR,
+    /// Rows [y0, y1) held by the buffers; the full height unless banded.
+    pub y0: i32 = 0,
+    pub y1: i32 = 540,
+    /// Columns [x0, x1) that may be drawn; the full width unless split.
+    pub x0: i32 = 0,
+    pub x1: i32 = 960,
+}
+
+/// `vp` narrowed to rows [y0, y1): same projection, buffers of just
+/// those rows, so bands of one frame can be drawn independently.
+pub fn viewport_band(vp: Viewport, y0: i32, y1: i32) -> Viewport {
+    Viewport { w: vp.w, h: vp.h, near: vp.near, far: vp.far, y0: y0, y1: y1, x0: vp.x0, x1: vp.x1 }
+}
+
+/// `vp` narrowed to columns [x0, x1): same projection and buffers.
+pub fn viewport_columns(vp: Viewport, x0: i32, x1: i32) -> Viewport {
+    Viewport { x0: x0, x1: x1, ..vp }
+}
+
+pub fn viewport_default() -> Viewport {
+    Viewport { w: 960, h: 540, near: DEFAULT_NEAR, far: DEFAULT_FAR, y0: 0, y1: 540, x0: 0, x1: 960 }
+}
+
+pub fn viewport_new(w: i32, h: i32) -> Viewport {
+    Viewport { w: w, h: h, near: DEFAULT_NEAR, far: DEFAULT_FAR, y0: 0, y1: h, x0: 0, x1: w }
+}
+
+pub fn viewport_for(w: i32, h: i32, near: f32, far: f32) -> Viewport {
+    Viewport { w: w, h: h, near: near, far: far, y0: 0, y1: h, x0: 0, x1: w }
+}
+
+@derive(Copy)
+pub struct Camera {
+    pub eye: Vec3,
+    pub target: Vec3,
+    pub up: Vec3,
+    pub fov_y: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+pub fn camera_new(eye: Vec3, target: Vec3, up: Vec3, fov_y_rad: f32, near: f32, far: f32) -> Camera {
+    Camera { eye: eye, target: target, up: up, fov_y: fov_y_rad, near: near, far: far }
+}
+
+/// A neutral camera at the origin looking down -Z (60 degree lens).
+pub fn camera_default() -> Camera {
+    Camera { eye: vec3(0.0, 0.0, 0.0), target: vec3(0.0, 0.0, -1.0), up: vec3_y(), fov_y: deg_to_rad(60.0), near: DEFAULT_NEAR, far: DEFAULT_FAR }
+}
+
+pub fn camera_view(cam: Camera) -> Mat4 {
+    mat4_look_at(cam.eye, cam.target, cam.up)
+}
+
+pub fn camera_proj(cam: Camera, aspect: f32) -> Mat4 {
+    mat4_perspective(cam.fov_y, aspect, cam.near, cam.far)
+}
+
+pub fn camera_view_proj(cam: Camera, aspect: f32) -> Mat4 {
+    mat4_mul(camera_proj(cam, aspect), camera_view(cam))
+}
+
+pub fn camera_view_proj_vp(cam: Camera, vp: Viewport) -> Mat4 {
+    let aspect = if vp.h > 0 { vp.w.to_f32() / vp.h.to_f32() } else { 1.0 }
+    camera_view_proj(cam, aspect)
+}
+
+/// Project a world point by `mvp` into viewport pixel coordinates.
+/// Returns (screen_x, screen_y, ndc_z, visible); `visible` is true
+/// when clip.w > 0 and the NDC point lies inside the cube.
+pub fn project_to_screen(mvp: Mat4, vp: Viewport, p: Vec3) -> (f32, f32, f32, bool) {
+    let clip = mat4_transform_vec4(mvp, Vec4 { x: p.x, y: p.y, z: p.z, w: 1.0 })
+    if clip.w == 0.0 { return (0.0, 0.0, 0.0, false) }
+    let inv_w = 1.0 / clip.w
+    let nx = clip.x * inv_w
+    let ny = clip.y * inv_w
+    let nz = clip.z * inv_w
+    let sx = (nx * 0.5 + 0.5) * vp.w.to_f32()
+    let sy = (0.5 - ny * 0.5) * vp.h.to_f32()
+    let visible = clip.w > 0.0 && nx >= -1.0 && nx <= 1.0 && ny >= -1.0 && ny <= 1.0 && nz >= -1.0 && nz <= 1.0
+    (sx, sy, nz, visible)
+}
+
+// ---- Vertices -------------------------------------------------------------
+
+@derive(Copy)
+pub struct Vertex {
+    pub pos: Vec3,
+    pub normal: Vec3,
+    pub u: f32,
+    pub v: f32,
+    pub color: u32,
+}
+
+pub fn vertex(pos: Vec3, u: f32, v: f32, color: u32) -> Vertex {
+    Vertex { pos: pos, normal: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, u: u, v: v, color: color }
+}
+
+pub fn vertex_n(pos: Vec3, normal: Vec3, u: f32, v: f32, color: u32) -> Vertex {
+    Vertex { pos: pos, normal: normal, u: u, v: v, color: color }
+}
+
+pub fn vertex_col(pos: Vec3, color: u32) -> Vertex {
+    Vertex { pos: pos, normal: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, u: 0.0, v: 0.0, color: color }
+}
+
+/// Copy of `v` with its colour Lambert-lit by a world-space normal
+/// (or `v.normal` when `normal` is the zero vector): the standard
+/// way to build Gouraud/vertex-lit meshes for this rasterizer.
+pub fn lit_vertex(v: Vertex, normal: Vec3, dir_to_light: Vec3, ambient: f32, diffuse: f32) -> Vertex {
+    let n = if vec3_len2(normal) == 0.0 { v.normal } else { normal }
+    Vertex { pos: v.pos, normal: v.normal, u: v.u, v: v.v, color: lit_color(v.color, n, dir_to_light, ambient, diffuse) }
+}
+
+pub struct Tri {
+    pub a: Vertex,
+    pub b: Vertex,
+    pub c: Vertex,
+}
+
+pub fn tri(a: Vertex, b: Vertex, c: Vertex) -> Tri {
+    Tri { a: a, b: b, c: c }
+}
+
+/// Quad corners in order: a, b, c, d (e.g. bottom-left, bottom-right,
+/// top-right, top-left in view space), split as (a,b,c) + (a,c,d).
+pub struct Quad {
+    pub a: Vertex,
+    pub b: Vertex,
+    pub c: Vertex,
+    pub d: Vertex,
+}
+
+pub fn quad(a: Vertex, b: Vertex, c: Vertex, d: Vertex) -> Quad {
+    Quad { a: a, b: b, c: c, d: d }
+}
+
+@derive(Copy)
+pub struct ScreenVertex {
+    pub x: f32,
+    pub y: f32,
+    pub depth: f32,
+    pub invw: f32 = 1.0,
+    pub u: f32 = 0.0,
+    pub v: f32 = 0.0,
+    pub color: u32 = 0xffffffffu32,
+}
+
+pub fn screen_vertex(x: f32, y: f32, depth: f32, color: u32) -> ScreenVertex {
+    ScreenVertex { x: x, y: y, depth: depth, invw: 1.0, u: 0.0, v: 0.0, color: color }
+}
+
+pub fn screen_vertex_uv(x: f32, y: f32, depth: f32, u: f32, v: f32, color: u32) -> ScreenVertex {
+    ScreenVertex { x: x, y: y, depth: depth, invw: 1.0, u: u, v: v, color: color }
+}
+
+/// Screen vertex with an explicit `1/clip.w` for perspective-correct
+/// interpolation (from `project_to_screen`-style math: `invw` is the
+/// reciprocal clip w of the source point).
+pub fn screen_vertex_persp(x: f32, y: f32, depth: f32, invw: f32, u: f32, v: f32, color: u32) -> ScreenVertex {
+    ScreenVertex { x: x, y: y, depth: depth, invw: invw, u: u, v: v, color: color }
+}
+
+/// Homogeneous clip-space vertex: position plus the attributes that
+/// near-plane clipping lerps. Colour channels are floats in 0..255.
+@derive(Copy)
+pub struct ClipVertex {
+    pub pos: Vec4,
+    pub u: f32,
+    pub v: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+pub fn clip_vertex_zero() -> ClipVertex {
+    ClipVertex { pos: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }, u: 0.0, v: 0.0, r: 0.0, g: 0.0, b: 0.0, a: 255.0 }
+}
+
+pub fn clip_vertex_from_vertex(clip_pos: Vec4, v: Vertex) -> ClipVertex {
+    let (r, g, b, a) = color_channels(v.color)
+    ClipVertex { pos: clip_pos, u: v.u, v: v.v, r: r.to_f32(), g: g.to_f32(), b: b.to_f32(), a: a.to_f32() }
+}
+
+pub fn clip_vertex_uv(clip_pos: Vec4, u: f32, v: f32, color: u32) -> ClipVertex {
+    let (r, g, b, a) = color_channels(color)
+    ClipVertex { pos: clip_pos, u: u, v: v, r: r.to_f32(), g: g.to_f32(), b: b.to_f32(), a: a.to_f32() }
+}
+
+fn clip_lerp(a: ClipVertex, b: ClipVertex, t: f32) -> ClipVertex {
+    ClipVertex {
+        pos: vec4_lerp(a.pos, b.pos, t),
+        u: std.f32.lerp(a.u, b.u, t),
+        v: std.f32.lerp(a.v, b.v, t),
+        r: std.f32.lerp(a.r, b.r, t),
+        g: std.f32.lerp(a.g, b.g, t),
+        b: std.f32.lerp(a.b, b.b, t),
+        a: std.f32.lerp(a.a, b.a, t),
+    }
+}
+
+/// Signed distance to the near plane in clip space (>= 0 is inside).
+pub fn clip_near_distance(v: ClipVertex) -> f32 {
+    v.pos.z + v.pos.w
+}
+
+fn clip_interp_t(a: ClipVertex, b: ClipVertex) -> f32 {
+    let da = clip_near_distance(a)
+    let db = clip_near_distance(b)
+    let denom = da - db
+    if denom == 0.0 { return 0.5 }
+    clamp_f32(da / denom, 0.0, 1.0)
+}
+
+/// Clip a clip-space triangle against the near plane
+/// (`z >= -w`, which every projection built here encodes). Returns
+/// the polygon (at most 4 vertices) and its vertex count: 0 when
+/// the triangle is entirely behind the near plane, 3 when untouched.
+pub fn clip_polygon_near(input: [ClipVertex; 3]) -> ([ClipVertex; 4], u32) {
+    let poly: [ClipVertex; 4] = [input[0], input[1], input[2], clip_vertex_zero()]
+    let out: [ClipVertex; 4] = [clip_vertex_zero(), clip_vertex_zero(), clip_vertex_zero(), clip_vertex_zero()]
+    let out_n = 0u64
+    for i in 0..3u64 {
+        let cur = poly[i]
+        let prev = poly[if i == 0u64 { 2u64 } else { i - 1u64 }]
+        let cur_in = clip_near_distance(cur) >= 0.0
+        let prev_in = clip_near_distance(prev) >= 0.0
+        if cur_in {
+            if !prev_in {
+                out[out_n] = clip_lerp(prev, cur, clip_interp_t(prev, cur))
+                out_n += 1u64
+            }
+            out[out_n] = cur
+            out_n += 1u64
+        } else if prev_in {
+            out[out_n] = clip_lerp(prev, cur, clip_interp_t(prev, cur))
+            out_n += 1u64
+        }
+    }
+    (out, out_n.to_u32())
+}
+
+// ---- Material / texture ---------------------------------------------------
+
+@derive(Copy)
+pub struct Material {
+    pub blend: u32 = BLEND_OPAQUE,
+    pub tex_filter: u32 = FILTER_NEAREST,
+    pub tex_wrap: u32 = WRAP_CLAMP,
+    pub depth_test: u32 = DEPTH_LESS,
+    pub depth_write: bool = true,
+    pub cull_back: bool = true,
+    pub alpha_test: u32 = 0u32,
+    pub tint: u32 = 0xffffffffu32,
+    pub alpha: u32 = 255u32,
+    pub has_texture: bool = false,
+    pub tex_id: u32 = 0u32,
+}
+
+pub fn material_default() -> Material {
+    Material {
+        blend: BLEND_OPAQUE, tex_filter: FILTER_NEAREST, tex_wrap: WRAP_CLAMP,
+        depth_test: DEPTH_LESS, depth_write: true, cull_back: true,
+        alpha_test: 0u32, tint: 0xffffffffu32, alpha: 255u32,
+        has_texture: false, tex_id: 0u32,
+    }
+}
+
+/// Untextured opaque material (colour comes from vertices * tint).
+pub fn material_opaque() -> Material {
+    material_default()
+}
+
+/// Opaque material sampling milo texture `tex_id` (Game wrappers) or
+/// the `TexImage` passed to the `_in` cores.
+pub fn material_textured(tex_id: u32) -> Material {
+    Material { has_texture: true, tex_id: tex_id, ..material_default() }
+}
+
+/// Alpha-blended material (pair with `depth_write = false` for
+/// transparents, sorted back-to-front by the caller).
+pub fn material_alpha(tex_id: u32) -> Material {
+    Material { blend: BLEND_ALPHA, depth_write: false, cull_back: false, has_texture: true, tex_id: tex_id, ..material_default() }
+}
+
+/// Additive (glow/flare) material; pass `tex_id = 0` and edit
+/// `has_texture` to false for flat-colour glows.
+pub fn material_additive(tex_id: u32) -> Material {
+    Material { blend: BLEND_ADDITIVE, depth_write: false, cull_back: false, has_texture: true, tex_id: tex_id, ..material_default() }
+}
+
+/// Cutout material: fragments below `alpha_cutoff` (0..255) are
+/// discarded, the rest write opaque. The classic foliage/gem path.
+pub fn material_masked(tex_id: u32, alpha_cutoff: u32) -> Material {
+    Material { blend: BLEND_MASKED, alpha_test: clamp255(alpha_cutoff), has_texture: true, tex_id: tex_id, ..material_default() }
+}
+
+/// Flat UI overlay material: no depth test or write, no culling,
+/// alpha blended. Draw these after the 3D scene.
+pub fn material_overlay() -> Material {
+    Material { blend: BLEND_ALPHA, depth_test: DEPTH_NONE, depth_write: false, cull_back: false, ..material_default() }
+}
+
+/// Borrowed texture view: `data` is owned by the caller (a slice of
+/// `g.milo_art`, a synthetic test buffer, ...). Build one with a
+/// `*_into` constructor in the scope that owns `data`, or as a
+/// struct literal there.
+@derive(Copy)
+pub struct TexImage {
+    pub data: [u8],
+    pub w: u32 = 0u32,
+    pub h: u32 = 0u32,
+    pub format: u32 = TEX_NONE,
+    pub pixel_offset: u64 = 0u64,
+    pub palette_stride: u32 = 4u32,
+    pub v_shift: f32 = 0.0, // scroll, applied by the mesh drawer
+}
+
+pub fn tex_none() -> TexImage {
+    let empty: [u8] = []
+    TexImage { data: empty, w: 0u32, h: 0u32, format: TEX_NONE, pixel_offset: 0u64, palette_stride: 4u32 }
+}
+
+@inline(always)
+pub fn tex_is_valid(tex: TexImage) -> bool {
+    tex.w > 0u32 && tex.h > 0u32 && tex.format != TEX_NONE && tex.data.len() > 0u64
+}
+
+/// Fill `tex` with a packed RGBA8 view over `data` (w*h*4 bytes).
+pub fn tex_rgba8_into(mut tex: TexImage, data: [u8], w: u32, h: u32) {
+    tex.data = data
+    tex.w = w
+    tex.h = h
+    tex.format = TEX_RGBA8
+    tex.pixel_offset = 0u64
+    tex.palette_stride = 4u32
+}
+
+/// Fill `tex` with an indexed view: palette at the start of `data`
+/// (`palette_stride` bytes per entry, 3 or 4), 8-bit indices at
+/// `pixel_offset`. The milo form is stride 4 / offset 1024.
+pub fn tex_indexed_into(mut tex: TexImage, data: [u8], w: u32, h: u32, pixel_offset: u64, palette_stride: u32) {
+    tex.data = data
+    tex.w = w
+    tex.h = h
+    tex.format = if palette_stride <= 3u32 { TEX_INDEXED_RGB } else { TEX_INDEXED_RGBA }
+    tex.pixel_offset = pixel_offset
+    tex.palette_stride = palette_stride
+}
+
+/// Fill `tex` with a view of milo_art texture `idx` inside `art`
+/// (a slice of `g.milo_art`, or a synthetic buffer at the real
+/// offsets). An out-of-range index, or a buffer too short for the
+/// record, leaves an invalid (empty) texture.
+pub fn tex_milo_in_into(mut tex: TexImage, art: [u8], idx: u32) {
+    tex.data = []
+    tex.w = 0u32
+    tex.h = 0u32
+    tex.format = TEX_NONE
+    tex.pixel_offset = milo_art_meta.PIXEL_OFFSET
+    tex.palette_stride = 4u32
+    if idx.to_u64() >= milo_art_meta.TEX_COUNT { return }
+    let i = idx.to_u64()
+    let rec = milo_art_meta.TEX_OFFSETS[i]
+    let stride = milo_art_meta.TEX_STRIDES[i]
+    if rec + stride > art.len() { return }
+    tex.data = art[rec..rec + stride]
+    tex.w = milo_art_meta.TEX_WIDTHS[i]
+    tex.h = milo_art_meta.TEX_HEIGHTS[i]
+    tex.format = TEX_INDEXED_RGBA
+}
+
+/// Texel (x, y) of `tex` as a gh.draw-packed colour with its own
+/// alpha; (0,0,0,0) for an invalid texture or out-of-bounds texel.
+@inline(always)
+pub fn texel_at(tex: TexImage, x: i32, y: i32) -> u32 {
+    if !tex_is_valid(tex) { return 0u32 }
+    if x < 0 || y < 0 || x >= tex.w.to_i32() || y >= tex.h.to_i32() { return 0u32 }
+    let w = tex.w.to_u64()
+    let texel_index = y.to_u64() * w + x.to_u64()
+    if tex.format == TEX_RGBA8 {
+        let base = texel_index * 4u64
+        if base + 3u64 >= tex.data.len() { return 0u32 }
+        let r = tex.data[base].to_u32()
+        let g = tex.data[base + 1u64].to_u32()
+        let b = tex.data[base + 2u64].to_u32()
+        let a = tex.data[base + 3u64].to_u32()
+        (a << 24u32) | (b << 16u32) | (g << 8u32) | r
+    } else if tex.format == TEX_INDEXED_RGBA || tex.format == TEX_INDEXED_RGB {
+        let pix_pos = tex.pixel_offset + texel_index
+        if pix_pos >= tex.data.len() { return 0u32 }
+        let pal_idx = tex.data[pix_pos].to_u64()
+        let pal = pal_idx * tex.palette_stride.to_u64()
+        let stride = tex.palette_stride.to_u64()
+        if pal + stride > tex.data.len() { return 0u32 }
+        let r = tex.data[pal].to_u32()
+        let g = tex.data[pal + 1u64].to_u32()
+        let b = tex.data[pal + 2u64].to_u32()
+        let a = if tex.format == TEX_INDEXED_RGB { 255u32 } else { tex.data[pal + 3u64].to_u32() }
+        (a << 24u32) | (b << 16u32) | (g << 8u32) | r
+    } else {
+        0u32
+    }
+}
+
+/// Wrap a UV coordinate into [0, 1] under `mode`
+/// (clamp / repeat / mirror). Unknown modes clamp.
+@inline(always)
+pub fn wrap_coord(t: f32, mode: u32) -> f32 {
+    if mode == WRAP_REPEAT {
+        t - std.f32.floor(t)
+    } else if mode == WRAP_MIRROR {
+        let p = t - std.f32.floor(t * 0.5) * 2.0
+        if p > 1.0 { 2.0 - p } else { p }
+    } else {
+        clamp_f32(t, 0.0, 1.0)
+    }
+}
+
+/// Wrap a texel index into [0, size) under `mode` (for bilinear
+/// neighbours). Returns 0 for a non-positive size.
+@inline(always)
+pub fn wrap_texel(i: i32, size: i32, mode: u32) -> i32 {
+    if size <= 0 { return 0 }
+    if size == 1 { return 0 }
+    if mode == WRAP_REPEAT {
+        let m = i % size
+        if m < 0 { m + size } else { m }
+    } else if mode == WRAP_MIRROR {
+        let period = 2 * size
+        let m0 = i % period
+        let m = if m0 < 0 { m0 + period } else { m0 }
+        if m >= size { period - 1 - m } else { m }
+    } else {
+        clamp_i32(i, 0, size - 1)
+    }
+}
+
+@inline(always)
+fn blend_channel_pair(a: u32, b: u32, f: u32) -> u32 {
+    if f == 0u32 { return a }
+    if f >= 255u32 { return b }
+    (a * (255u32 - f) + b * f) / 255u32
+}
+
+/// Sample `tex` at UV (u, v) with the given filter/wrap modes.
+/// Nearest floors the wrapped coordinate into a texel; bilinear
+/// blends around texel centres (edges stretch under clamp).
+@inline(always)
+pub fn sample_uv(tex: TexImage, u: f32, v: f32, filter: u32, wrap: u32) -> u32 {
+    if !tex_is_valid(tex) { return 0u32 }
+    let wu = wrap_coord(u, wrap)
+    let wv = wrap_coord(v, wrap)
+    if filter != FILTER_BILINEAR {
+        let tx = (wu * tex.w.to_f32()).to_i32()
+        let ty = (wv * tex.h.to_f32()).to_i32()
+        if tx < 0 { tx = 0 }
+        if ty < 0 { ty = 0 }
+        if tx >= tex.w.to_i32() { tx = tex.w.to_i32() - 1 }
+        if ty >= tex.h.to_i32() { ty = tex.h.to_i32() - 1 }
+        return texel_at(tex, tx, ty)
+    }
+    let fu = wu * tex.w.to_f32() - 0.5
+    let fv = wv * tex.h.to_f32() - 0.5
+    let x0 = std.f32.floor(fu).to_i32()
+    let y0 = std.f32.floor(fv).to_i32()
+    let fx = chan_to_u32(clamp_f32(fu - x0.to_f32(), 0.0, 1.0) * 255.0)
+    let fy = chan_to_u32(clamp_f32(fv - y0.to_f32(), 0.0, 1.0) * 255.0)
+    let xi0 = wrap_texel(x0, tex.w.to_i32(), wrap)
+    let xi1 = wrap_texel(x0 + 1, tex.w.to_i32(), wrap)
+    let yi0 = wrap_texel(y0, tex.h.to_i32(), wrap)
+    let yi1 = wrap_texel(y0 + 1, tex.h.to_i32(), wrap)
+    let c00 = texel_at(tex, xi0, yi0)
+    let c10 = texel_at(tex, xi1, yi0)
+    let c01 = texel_at(tex, xi0, yi1)
+    let c11 = texel_at(tex, xi1, yi1)
+    let (r00, g00, b00, a00) = color_channels(c00)
+    let (r10, g10, b10, a10) = color_channels(c10)
+    let (r01, g01, b01, a01) = color_channels(c01)
+    let (r11, g11, b11, a11) = color_channels(c11)
+    let top_r = blend_channel_pair(r00, r10, fx)
+    let top_g = blend_channel_pair(g00, g10, fx)
+    let top_b = blend_channel_pair(b00, b10, fx)
+    let top_a = blend_channel_pair(a00, a10, fx)
+    let bot_r = blend_channel_pair(r01, r11, fx)
+    let bot_g = blend_channel_pair(g01, g11, fx)
+    let bot_b = blend_channel_pair(b01, b11, fx)
+    let bot_a = blend_channel_pair(a01, a11, fx)
+    pack_color_a(
+        blend_channel_pair(top_r, bot_r, fy),
+        blend_channel_pair(top_g, bot_g, fy),
+        blend_channel_pair(top_b, bot_b, fy),
+        blend_channel_pair(top_a, bot_a, fy),
+    )
+}
+
+// ---- depth / clear --------------------------------------------------------
+
+/// Depth comparison for `mode`: with `DEPTH_LESS` (the default) a
+/// fragment passes when its depth is strictly nearer (smaller)
+/// than the stored one.
+@inline(always)
+pub fn depth_passes(mode: u32, depth: f32, stored: f32) -> bool {
+    if mode == DEPTH_NONE || mode == DEPTH_ALWAYS { return true }
+    if mode == DEPTH_LEQUAL { return depth <= stored }
+    if mode == DEPTH_GREATER { return depth > stored }
+    if mode == DEPTH_GEQUAL { return depth >= stored }
+    depth < stored
+}
+
+/// Z-buffer clear value matching a depth mode (far away for the
+/// less-family, near away for the greater-family).
+pub fn depth_clear_value(mode: u32) -> f32 {
+    if mode == DEPTH_GREATER || mode == DEPTH_GEQUAL { return -std.f32.MAX }
+    std.f32.MAX
+}
+
+/// Fresh z-buffer slice contents for a w*h viewport.
+pub fn new_zbuffer(w: i32, h: i32) -> Vec<f32> {
+    if w <= 0 || h <= 0 { return Vec.filled<f32>(0u64, 0.0) }
+    Vec.filled<f32>((w * h).to_u64(), std.f32.MAX)
+}
+
+/// The game's 960x540 z-buffer (caller-owned; kept across frames).
+pub fn new_game_zbuffer() -> Vec<f32> {
+    new_zbuffer(960, 540)
+}
+
+pub fn clear_depth_value_in(mut zb: [f32], v: f32) {
+    for i in 0..zb.len() {
+        zb[i] = v
+    }
+}
+
+/// Clear `zb` so every `DEPTH_LESS` fragment passes (the common case).
+pub fn clear_depth_in(mut zb: [f32]) {
+    clear_depth_value_in(mut zb, std.f32.MAX)
+}
+
+/// Clear `zb` for the given depth mode.
+pub fn clear_depth_for_in(mut zb: [f32], mode: u32) {
+    clear_depth_value_in(mut zb, depth_clear_value(mode))
+}
+
+/// Fill every framebuffer texel with `c`.
+pub fn clear_color_in(mut fb: [u32], c: u32) {
+    for i in 0..fb.len() {
+        fb[i] = c
+    }
+}
+
+/// Fill `fb` with `c` and clear `zb` for `depth_mode`.
+pub fn clear_all_in(mut fb: [u32], mut zb: [f32], c: u32, depth_mode: u32) {
+    clear_color_in(mut fb, c)
+    clear_depth_for_in(mut zb, depth_mode)
+}
+
+/// Fill `g.fb` with `c`.
+pub fn clear_color(mut g: gh.Game, c: u32) {
+    clear_color_in(mut g.fb, c)
+}
+
+// ---- screen-space rasterizer ----------------------------------------------
+
+fn screen_attrs(v: ScreenVertex) -> [f32; 8] {
+    let (r, g, b, a) = color_channels(v.color)
+    let iw = v.invw
+    [iw, v.u * iw, v.v * iw, r.to_f32() * iw, g.to_f32() * iw, b.to_f32() * iw, a.to_f32() * iw, v.depth]
+}
+
+fn screen_finite(v: ScreenVertex) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.depth) && std.f32.is_finite(v.invw) && std.f32.is_finite(v.u) && std.f32.is_finite(v.v)
+}
+
+fn is_top_left(dx: f32, dy: f32) -> bool {
+    // In y-down screen space with the (post-swap) positive winding
+    // used below, a top edge runs left-to-right (dy == 0, dx > 0)
+    // and a left edge runs bottom-to-top (dy < 0); both own their
+    // boundary pixels, all other edges exclude theirs.
+    dy < 0.0 || (dy == 0.0 && dx > 0.0)
+}
+
+@inline(always)
+fn apply_blend(dst: u32, r: u32, g: u32, b: u32, alpha: u32, blend: u32) -> u32 {
+    if blend == BLEND_ALPHA {
+        return gh.draw.blend_px(dst, gh.draw.rgb(r, g, b), alpha)
+    }
+    if blend == BLEND_ADDITIVE {
+        let dr = clamp255((dst & 255u32) + (r * alpha) / 255u32)
+        let dg = clamp255((((dst >> 8u32) & 255u32) + (g * alpha) / 255u32))
+        let db = clamp255((((dst >> 16u32) & 255u32) + (b * alpha) / 255u32))
+        return 0xff000000u32 | (db << 16u32) | (dg << 8u32) | dr
+    }
+    if blend == BLEND_MULTIPLY {
+        let pr = ((dst & 255u32) * r) / 255u32
+        let pg = (((dst >> 8u32) & 255u32) * g) / 255u32
+        let pb = (((dst >> 16u32) & 255u32) * b) / 255u32
+        return gh.draw.blend_px(dst, gh.draw.rgb(pr, pg, pb), alpha)
+    }
+    if blend == BLEND_SUBTRACT {
+        let dr = dst & 255u32
+        let dg = (dst >> 8u32) & 255u32
+        let db = (dst >> 16u32) & 255u32
+        return gh.draw.rgb(dr - std.num.min(dr, r * alpha / 255u32), dg - std.num.min(dg, g * alpha / 255u32), db - std.num.min(db, b * alpha / 255u32))
+    }
+    // OPAQUE and MASKED (after the alpha test) plus unknown modes.
+    gh.draw.rgb(r, g, b)
+}
+
+// Coverage is solved per scanline: each edge function is linear in x,
+// so every row's covered pixels form one span `[lo, hi)` whose ends are
+// estimated by division and then fixed up with the edge test itself, so
+// the top-left rule decides exactly which pixels belong to it. Edge
+// values are f64 (exact for f32 vertices in any sane range), which
+// keeps shared edges watertight. Per-pixel state is chosen once per
+// triangle: indexed textures with the usual depth modes run a
+// specialised loop, everything else runs `fill_generic`.
+
+struct RasterSetup {
+    x_start: i32,
+    x_end: i32,
+    y_start: i32,
+    y_end: i32,
+    /// Edge values (ab, bc, ca) at the first bbox pixel centre.
+    edge0: [f64; 3],
+    edge_dx: [f64; 3],
+    edge_dy: [f64; 3],
+    /// -1 / edge_dx (0 when the edge is horizontal).
+    edge_inv: [f64; 3],
+    top_left: [bool; 3],
+    /// invw, u/w, v/w, r/w, g/w, b/w, a/w, depth (already straight in
+    /// screen space) at the first pixel.
+    attr0: [f32; 8],
+    attr_dx: [f32; 8],
+    attr_dy: [f32; 8],
+}
+
+/// Per-triangle shading constants shared by the pixel loops.
+@derive(Copy)
+struct ShadeState {
+    width: i32,
+    /// Screen row of the first buffer row.
+    row0: i32,
+    persp: bool,
+    rw_const: f32,
+    flat_color: bool,
+    col_r: u32,
+    col_g: u32,
+    col_b: u32,
+    col_a: u32,
+    tint_r: u32,
+    tint_g: u32,
+    tint_b: u32,
+    mat_alpha: u32,
+    cutoff: u32,
+    blend: u32,
+    depth_test: u32,
+    z_write: bool,
+}
+
+@inline(always)
+fn edge_inside(e: f64, top_left: bool) -> bool {
+    e > 0.0f64 || (e == 0.0f64 && top_left)
+}
+
+/// Covered pixel offsets `[lo, hi)` (relative to `x_start`) on the row
+/// `row` rows below `y_start`; `lo >= hi` when the row is empty.
+@inline(always)
+fn row_span(s: RasterSetup, row: f64) -> (i32, i32) {
+    let n = s.x_end - s.x_start
+    let lo = 0i32
+    let hi = n
+    for k in 0..3u64 {
+        let e = s.edge0[k] + s.edge_dy[k] * row
+        let step = s.edge_dx[k]
+        let tl = s.top_left[k]
+        if step == 0.0f64 {
+            if !edge_inside(e, tl) { return (0, 0) }
+        } else {
+            // Crossing point in pixel offsets; to_i32 saturates.
+            let x = e * s.edge_inv[k]
+            let i = if x > 0.0f64 { x.to_i32() } else { 0i32 }
+            if i > n { i = n }
+            if step > 0.0f64 {
+                // Rising edge: find the first inside pixel.
+                while i > 0 && edge_inside(e + step * (i - 1).to_f64(), tl) { i -= 1 }
+                while i < n && !edge_inside(e + step * i.to_f64(), tl) { i += 1 }
+                if i > lo { lo = i }
+            } else {
+                // Falling edge: find the first outside pixel.
+                while i > 0 && !edge_inside(e + step * (i - 1).to_f64(), tl) { i -= 1 }
+                while i < n && edge_inside(e + step * i.to_f64(), tl) { i += 1 }
+                if i < hi { hi = i }
+            }
+        }
+    }
+    (lo, hi)
+}
+
+/// Same rounding as `chan_to_u32` (to_u32 saturates, NaN gives 0).
+@inline(always)
+fn chan_fast(x: f32) -> u32 {
+    let v = (x + 0.5).to_u32()
+    if v > 255u32 { 255u32 } else { v }
+}
+
+/// Spread a packed colour into four 16-bit lanes (r, b, g, a).
+@inline(always)
+@overflow(wrap)
+fn spread_lanes(c: u32) -> u64 {
+    let x = c.to_u64()
+    (x & 0x00ff00ffu64) | ((x & 0xff00ff00u64) << 24u64)
+}
+
+/// Per lane `(a * (255 - f) + b * f) / 255`, truncating, exactly as
+/// `blend_channel_pair`; `(x + 1 + (x >> 8)) >> 8 == x / 255` for every
+/// x <= 255 * 255.
+@inline(always)
+@overflow(wrap)
+fn lerp_lanes(a: u64, b: u64, f: u64) -> u64 {
+    let x = a * (255u64 - f) + b * f
+    ((x + 0x0001000100010001u64 + ((x >> 8u64) & 0x00ff00ff00ff00ffu64)) >> 8u64) & 0x00ff00ff00ff00ffu64
+}
+
+@inline(always)
+@overflow(wrap)
+fn pack_lanes(x: u64) -> u32 {
+    ((x & 0x00ff00ffu64) | ((x >> 24u64) & 0xff00ff00u64)).to_u32()
+}
+
+/// Palette entry `idx` of an RGBA (`rgb3` false) or RGB palette.
+@inline(always)
+@overflow(wrap)
+fn pal_entry(pal: [u8], idx: u8, rgb3: bool) -> u32 {
+    if rgb3 {
+        let o = idx.to_u64() * 3u64
+        pal[o].to_u32() | (pal[o + 1u64].to_u32() << 8u32) | (pal[o + 2u64].to_u32() << 16u32) | 0xff000000u32
+    } else {
+        let o = idx.to_u64() * 4u64
+        let e = pal[o..o + 4u64]
+        e[0u64].to_u32() | (e[1u64].to_u32() << 8u32) | (e[2u64].to_u32() << 16u32) | (e[3u64].to_u32() << 24u32)
+    }
+}
+
+/// Texel pair for a bilinear tap whose left neighbour is `i0`
+/// (in [-1, size - 1], since the coordinate is already wrapped).
+@inline(always)
+@overflow(wrap)
+fn bilinear_pair(i0: i32, size: i32, wrap: u32) -> (i32, i32) {
+    let i1 = i0 + 1
+    if i0 >= 0 && i1 < size {
+        (i0, i1)
+    } else {
+        (wrap_texel(i0, size, wrap), wrap_texel(i1, size, wrap))
+    }
+}
+
+/// Pixels between exact perspective divides in `fill_indexed`; texture
+/// coordinates and colours run straight in between.
+const PERSP_STEP: u64 = 8u64
+
+/// Linear blend of four lanes, `f` in 0..256.
+@inline(always)
+@overflow(wrap)
+fn mix_lanes(a: u64, b: u64, f: u64) -> u64 {
+    ((a * (256u64 - f) + b * f) >> 8u64) & 0x00ff00ff00ff00ffu64
+}
+
+/// Texture coordinates (16.16 texels) and colour factors (16.16, 256 = 1)
+/// at one point of a span.
+@derive(Copy)
+struct SpanPoint {
+    u: i64,
+    v: i64,
+    r: i32,
+    g: i32,
+    b: i32,
+    a: i32,
+}
+
+/// Per-triangle scale from interpolated attributes to `SpanPoint` units.
+@derive(Copy)
+struct SpanScale {
+    u: f32,
+    v: f32,
+    bias: i64,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+@inline(always)
+fn factor_fixed(x: f32) -> i32 {
+    std.f32.clamp(x, 0.0, 16777216.0).to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+fn span_point(s: RasterSetup, row: [f32; 8], k: SpanScale, x: f32, persp: bool, rw_const: f32, flat: bool) -> SpanPoint {
+    let rw = if persp { 1.0 / std.f32.max(row[0] + s.attr_dx[0] * x, 0.0000001) } else { rw_const }
+    let p = SpanPoint {
+        u: ((row[1] + s.attr_dx[1] * x) * rw * k.u).to_i64() - k.bias,
+        v: ((row[2] + s.attr_dx[2] * x) * rw * k.v).to_i64() - k.bias,
+        r: 0, g: 0, b: 0, a: 0
+    }
+    if !flat {
+        p.r = factor_fixed((row[3] + s.attr_dx[3] * x) * rw * k.r)
+        p.g = factor_fixed((row[4] + s.attr_dx[4] * x) * rw * k.g)
+        p.b = factor_fixed((row[5] + s.attr_dx[5] * x) * rw * k.b)
+        p.a = factor_fixed((row[6] + s.attr_dx[6] * x) * rw * k.a)
+    }
+    p
+}
+
+/// Textured pixel loop for indexed textures. Same coverage and depth as
+/// `fill_generic`; texture coordinates are exact every `PERSP_STEP`
+/// pixels. `texels` holds exactly `tw * th` indices and `pal` 256
+/// entries. Always inlined so each caller's constant `bilinear` /
+/// `opaque` / `rgb3` specialise it.
+@inline(always)
+@overflow(wrap)
+fn fill_indexed(mut fb: [u32], mut zb: [f32], s: RasterSetup, sh: ShadeState, texels: [u8], pal: [u8], tw: i32, th: i32, wrap: u32, bilinear: bool, opaque: bool, rgb3: bool, mask_solid: bool, decoded: bool, wide: [u64; 256]) {
+    let z_test = sh.depth_test != DEPTH_NONE
+    let lequal = sh.depth_test == DEPTH_LEQUAL
+    let z_write = sh.z_write
+    let persp = sh.persp
+    let flat = sh.flat_color
+    // Power-of-two repeat (every PS2 texture) wraps by mask.
+    let mask_wrap = wrap == WRAP_REPEAT && (tw & (tw - 1)) == 0 && (th & (th - 1)) == 0
+    let xmask = tw - 1
+    let ymask = th - 1
+    // Alpha blending with no depth write: alpha 0 changes nothing.
+    let alpha_blend = !opaque && sh.blend == BLEND_ALPHA
+    let skip_clear = alpha_blend && !z_write
+    // Vertex colour and tint become one 0..256 factor per channel.
+    let unit = 65536.0f32 * 256.0 / 255.0
+    let scale = SpanScale {
+        u: tw.to_f32() * 65536.0, v: th.to_f32() * 65536.0
+        bias: if bilinear { 32768i64 } else { 0i64 }
+        r: sh.tint_r.to_f32() / 255.0 * unit, g: sh.tint_g.to_f32() / 255.0 * unit, b: sh.tint_b.to_f32() / 255.0 * unit
+        a: sh.mat_alpha.to_f32() / 255.0 * unit
+    }
+    let fr = ((sh.col_r.to_f32() * scale.r).to_u32() + 32768u32) >> 16u32
+    let fg = ((sh.col_g.to_f32() * scale.g).to_u32() + 32768u32) >> 16u32
+    let fb_ = ((sh.col_b.to_f32() * scale.b).to_u32() + 32768u32) >> 16u32
+    let fa = ((sh.col_a.to_f32() * scale.a).to_u32() + 32768u32) >> 16u32
+    let dz = s.attr_dx[7]
+    let rows = s.y_end - s.y_start
+    for j in 0..rows {
+        let (lo, hi) = row_span(s, j.to_f64())
+        if lo >= hi { continue }
+        let jf = j.to_f32()
+        let row: [f32; 8] = [0.0f32; 8]
+        for k in 0..8u64 { row[k] = s.attr0[k] + s.attr_dy[k] * jf }
+        let start = ((s.y_start - sh.row0 + j) * sh.width + s.x_start).to_u64()
+        let end = hi.to_u64()
+        let z0 = row[7]
+        let at = lo.to_u64()
+        let known = std.u64.MAX
+        let p = SpanPoint { u: 0i64, v: 0i64, r: 0, g: 0, b: 0, a: 0 }
+        while at < end {
+            let stop = if at + PERSP_STEP < end { at + PERSP_STEP } else { end }
+            // Skip to the first visible pixel before any divide.
+            let n = at
+            if z_test {
+                let xf = n.to_f32()
+                while n < stop {
+                    let depth = z0 + dz * xf
+                    let stored = zb[start + n]
+                    if depth < stored || (lequal && depth == stored) { break }
+                    n += 1u64
+                    xf += 1.0
+                }
+                if n == stop {
+                    at = stop
+                    continue
+                }
+            }
+            if known != at { p = span_point(s, row, scale, at.to_f32(), persp, sh.rw_const, flat) }
+            // The far end is the next block's start, or the last pixel.
+            let far = if stop < end { stop } else { end - 1u64 }
+            let q = if far > at { span_point(s, row, scale, far.to_f32(), persp, sh.rw_const, flat) } else { p }
+            let len = if far > at { (far - at).to_i64() } else { 1i64 }
+            let full = len == 8i64
+            let du = if full { (q.u - p.u) >> 3i64 } else { (q.u - p.u) / len }
+            let dv = if full { (q.v - p.v) >> 3i64 } else { (q.v - p.v) / len }
+            let len32 = len.to_i32()
+            let dr = 0i32
+            let dg = 0i32
+            let db = 0i32
+            let da = 0i32
+            if !flat {
+                dr = (q.r - p.r) / len32
+                dg = (q.g - p.g) / len32
+                db = (q.b - p.b) / len32
+                da = (q.a - p.a) / len32
+            }
+            let skipped = (n - at).to_i64()
+            let u = p.u + du * skipped
+            let v = p.v + dv * skipped
+            let r = p.r + dr * skipped.to_i32()
+            let g = p.g + dg * skipped.to_i32()
+            let b = p.b + db * skipped.to_i32()
+            let a = p.a + da * skipped.to_i32()
+            let xf = n.to_f32()
+            while n < stop {
+                let i = start + n
+                let depth = z0 + dz * xf
+                let pass = if z_test {
+                    let stored = zb[i]
+                    depth < stored || (lequal && depth == stored)
+                } else {
+                    true
+                }
+                if pass {
+                    let x0 = (u >> 16i64).to_i32()
+                    let y0 = (v >> 16i64).to_i32()
+                    let xa = x0 & xmask
+                    let ya = y0 & ymask
+                    if !mask_wrap {
+                        xa = wrap_texel(x0, tw, wrap)
+                        ya = wrap_texel(y0, th, wrap)
+                    }
+                    let texel = if bilinear {
+                        let xb = (x0 + 1) & xmask
+                        let yb = (y0 + 1) & ymask
+                        if !mask_wrap {
+                            xb = wrap_texel(x0 + 1, tw, wrap)
+                            yb = wrap_texel(y0 + 1, th, wrap)
+                        }
+                        let fx = ((u >> 8i64) & 255i64).to_u64()
+                        let fy = ((v >> 8i64) & 255i64).to_u64()
+                        let row0 = ya * tw
+                        let row1 = yb * tw
+                        let i00 = texels[(row0 + xa).to_u64()]
+                        let i10 = texels[(row0 + xb).to_u64()]
+                        let i01 = texels[(row1 + xa).to_u64()]
+                        let i11 = texels[(row1 + xb).to_u64()]
+                        if decoded {
+                            mix_lanes(mix_lanes(wide[i00.to_u64()], wide[i10.to_u64()], fx), mix_lanes(wide[i01.to_u64()], wide[i11.to_u64()], fx), fy)
+                        } else {
+                            mix_lanes(mix_lanes(spread_lanes(pal_entry(pal, i00, rgb3)), spread_lanes(pal_entry(pal, i10, rgb3)), fx), mix_lanes(spread_lanes(pal_entry(pal, i01, rgb3)), spread_lanes(pal_entry(pal, i11, rgb3)), fx), fy)
+                        }
+                    } else {
+                        spread_lanes(pal_entry(pal, texels[(ya * tw + xa).to_u64()], rgb3))
+                    }
+                    // Lanes are r, b, g, a from the bottom.
+                    let mr = fr
+                    let mg = fg
+                    let mb = fb_
+                    let ma = fa
+                    if !flat {
+                        mr = (r >> 16i32).to_u32()
+                        mg = (g >> 16i32).to_u32()
+                        mb = (b >> 16i32).to_u32()
+                        ma = (a >> 16i32).to_u32()
+                    }
+                    let alpha = ((texel >> 48u64).to_u32() * ma) >> 8u32
+                    if !(sh.cutoff > 0u32 && alpha < sh.cutoff) && !(skip_clear && alpha == 0u32) {
+                        let solid = if mask_solid { 0x00ff00ff00ffu64 } else { texel }
+                        let cr = ((solid & 255u64).to_u32() * mr) >> 8u32
+                        let cb = (((solid >> 16u64) & 255u64).to_u32() * mb) >> 8u32
+                        let cg = (((solid >> 32u64) & 255u64).to_u32() * mg) >> 8u32
+                        fb[i] = if opaque {
+                            0xff000000u32 | (cb << 16u32) | (cg << 8u32) | cr
+                        } else if alpha_blend {
+                            let src = cr.to_u64() | (cb.to_u64() << 16u64) | (cg.to_u64() << 32u64)
+                            pack_lanes(mix_lanes(spread_lanes(fb[i]), src, (alpha + (alpha >> 7u32)).to_u64())) | 0xff000000u32
+                        } else {
+                            apply_blend(fb[i], cr, cg, cb, alpha, sh.blend)
+                        }
+                        if z_write { zb[i] = depth }
+                    }
+                }
+                n += 1u64
+                xf += 1.0
+                u += du
+                v += dv
+                if !flat {
+                    r += dr
+                    g += dg
+                    b += db
+                    a += da
+                }
+            }
+            p = q
+            known = far
+            at = stop
+        }
+    }
+}
+
+/// Bilinear fill; large triangles (bbox of 1024 px or more) decode the
+/// palette once so each of the four taps is a single table load.
+@inline(always)
+fn fill_bilinear(mut fb: [u32], mut zb: [f32], s: RasterSetup, sh: ShadeState, texels: [u8], pal: [u8], tw: i32, th: i32, wrap: u32, opaque: bool) {
+    let decoded = (s.x_end - s.x_start) * (s.y_end - s.y_start) >= 1024
+    let wide: [u64; 256] = [0u64; 256]
+    if decoded {
+        for i in 0..256u64 {
+            wide[i] = spread_lanes(pal_entry(pal, i.to_u8(), false))
+        }
+        fill_indexed(mut fb, mut zb, s, sh, texels, pal, tw, th, wrap, true, opaque, false, false, true, wide)
+    } else {
+        fill_indexed(mut fb, mut zb, s, sh, texels, pal, tw, th, wrap, true, opaque, false, false, false, wide)
+    }
+}
+
+@inline(never)
+fn fill_bilinear_opaque(mut fb: [u32], mut zb: [f32], s: RasterSetup, sh: ShadeState, texels: [u8], pal: [u8], tw: i32, th: i32, wrap: u32) {
+    fill_bilinear(mut fb, mut zb, s, sh, texels, pal, tw, th, wrap, true)
+}
+
+@inline(never)
+fn fill_bilinear_blended(mut fb: [u32], mut zb: [f32], s: RasterSetup, sh: ShadeState, texels: [u8], pal: [u8], tw: i32, th: i32, wrap: u32) {
+    fill_bilinear(mut fb, mut zb, s, sh, texels, pal, tw, th, wrap, false)
+}
+
+@inline(never)
+fn fill_nearest_opaque(mut fb: [u32], mut zb: [f32], s: RasterSetup, sh: ShadeState, texels: [u8], pal: [u8], tw: i32, th: i32, wrap: u32) {
+    fill_indexed(mut fb, mut zb, s, sh, texels, pal, tw, th, wrap, false, true, false, false, false, [0u64; 256])
+}
+
+@inline(never)
+fn fill_nearest_blended(mut fb: [u32], mut zb: [f32], s: RasterSetup, sh: ShadeState, texels: [u8], pal: [u8], tw: i32, th: i32, wrap: u32, mask_solid: bool) {
+    fill_indexed(mut fb, mut zb, s, sh, texels, pal, tw, th, wrap, false, false, false, mask_solid, false, [0u64; 256])
+}
+
+/// RGB-palette textures (the outfit fretboard surfaces).
+@inline(never)
+fn fill_rgb_palette(mut fb: [u32], mut zb: [f32], s: RasterSetup, sh: ShadeState, texels: [u8], pal: [u8], tw: i32, th: i32, wrap: u32, bilinear: bool) {
+    if bilinear {
+        fill_indexed(mut fb, mut zb, s, sh, texels, pal, tw, th, wrap, true, false, true, false, false, [0u64; 256])
+    } else {
+        fill_indexed(mut fb, mut zb, s, sh, texels, pal, tw, th, wrap, false, false, true, false, false, [0u64; 256])
+    }
+}
+
+/// Reference pixel loop: any texture format, filter, depth or blend
+/// mode, and untextured fills.
+fn fill_generic(mut fb: [u32], mut zb: [f32], s: RasterSetup, sh: ShadeState, tex: TexImage, tex_on: bool, filter: u32, wrap: u32) {
+    let rows = s.y_end - s.y_start
+    for j in 0..rows {
+        let (lo, hi) = row_span(s, j.to_f64())
+        if lo >= hi { continue }
+        let jf = j.to_f32()
+        let lf = lo.to_f32()
+        let cur: [f32; 8] = [0.0f32; 8]
+        for k in 0..8u64 {
+            cur[k] = s.attr0[k] + s.attr_dy[k] * jf + s.attr_dx[k] * lf
+        }
+        let z_row = s.attr0[7] + s.attr_dy[7] * jf
+        let start = ((s.y_start - sh.row0 + j) * sh.width + s.x_start + lo).to_u64()
+        let count = (hi - lo).to_u64()
+        for n in 0..count {
+            let invw_cur = cur[0]
+            if invw_cur > 0.0 {
+                let rw = if sh.persp { 1.0 / invw_cur } else { sh.rw_const }
+                let depth = z_row + s.attr_dx[7] * (lo.to_u64() + n).to_f32()
+                let idx = start + n
+                let stored = 0.0f32
+                if sh.depth_test != DEPTH_NONE { stored = zb[idx] }
+                if depth_passes(sh.depth_test, depth, stored) {
+                    let tex_r = 255u32
+                    let tex_g = 255u32
+                    let tex_b = 255u32
+                    let tex_a = 255u32
+                    if tex_on {
+                        let sampled = sample_uv(tex, cur[1] * rw, cur[2] * rw, filter, wrap)
+                        let (sr, sg, sb, sa) = color_channels(sampled)
+                        tex_r = sr
+                        tex_g = sg
+                        tex_b = sb
+                        tex_a = sa
+                        if filter == FILTER_MASK_SOLID {
+                            // Black-mask texel: RGB carries no colour
+                            // (black shape / white matte), the tint * vertex
+                            // colour is the foreground, alpha is coverage.
+                            tex_r = 255u32
+                            tex_g = 255u32
+                            tex_b = 255u32
+                        }
+                    }
+                    let vr = sh.col_r
+                    let vg = sh.col_g
+                    let vb = sh.col_b
+                    let va = sh.col_a
+                    if !sh.flat_color {
+                        vr = chan_to_u32(cur[3] * rw)
+                        vg = chan_to_u32(cur[4] * rw)
+                        vb = chan_to_u32(cur[5] * rw)
+                        va = chan_to_u32(cur[6] * rw)
+                    }
+                    let alpha_eff = (((tex_a * va) / 255u32) * sh.mat_alpha) / 255u32
+                    if !(sh.cutoff > 0u32 && alpha_eff < sh.cutoff) {
+                        let sr2 = (((tex_r * vr) / 255u32) * sh.tint_r) / 255u32
+                        let sg2 = (((tex_g * vg) / 255u32) * sh.tint_g) / 255u32
+                        let sb2 = (((tex_b * vb) / 255u32) * sh.tint_b) / 255u32
+                        fb[idx] = apply_blend(fb[idx], sr2, sg2, sb2, alpha_eff, sh.blend)
+                        if sh.z_write { zb[idx] = depth }
+                    }
+                }
+            }
+            for k in 0..8u64 {
+                cur[k] = cur[k] + s.attr_dx[k]
+            }
+        }
+    }
+}
+
+/// Whether `tex` satisfies `fill_indexed`'s layout: a full 256-entry
+/// palette before the indices and every index in bounds.
+fn tex_fast_layout(tex: TexImage) -> bool {
+    let stride = tex.palette_stride
+    let indexed = (tex.format == TEX_INDEXED_RGBA && stride == 4u32) || (tex.format == TEX_INDEXED_RGB && stride == 3u32)
+    if !indexed || tex.w > 4096u32 || tex.h > 4096u32 { return false }
+    let texels = tex.w.to_u64() * tex.h.to_u64()
+    let len = tex.data.len()
+    tex.pixel_offset >= stride.to_u64() * 256u64 && tex.pixel_offset <= len && texels <= len - tex.pixel_offset
+}
+
+/// Rasterize one screen-space triangle into `fb`/`zb` (each exactly
+/// `vp.w * (vp.y1 - vp.y0)` long; `zb` may be empty only when the material
+/// uses `DEPTH_NONE`). Vertices are pixel coordinates (y down);
+/// `depth` is already-divided depth (smaller = nearer), `invw` is
+/// `1/clip.w` of the source point (1.0 for ortho/UI). Returns 1
+/// when the triangle reached the rasterizer (not culled, not
+/// degenerate, intersects the viewport), else 0.
+pub fn draw_tri_screen_in(mut fb: [u32], mut zb: [f32], vp: Viewport, a_in: ScreenVertex, b_in: ScreenVertex, c_in: ScreenVertex, mat: Material, tex: TexImage) -> u32 {
+    raster_tri_in(mut fb, mut zb, vp, a_in, b_in, c_in, mat, tex, false)
+}
+
+/// `draw_tri_screen_in`; `reference` forces `fill_generic` so tests
+/// can compare the specialised loops against it.
+fn raster_tri_in(mut fb: [u32], mut zb: [f32], vp: Viewport, a_in: ScreenVertex, b_in: ScreenVertex, c_in: ScreenVertex, mat: Material, tex: TexImage, reference: bool) -> u32 {
+    if vp.w <= 0 || vp.y0 < 0 || vp.y1 <= vp.y0 { return 0u32 }
+    let need_i = vp.w.to_i64() * (vp.y1 - vp.y0).to_i64()
+    if need_i <= 0i64 || need_i > fb.len().to_i64() { return 0u32 }
+    if mat.depth_test != DEPTH_NONE && zb.len() < need_i.to_u64() { return 0u32 }
+    // A textured draw with an invalid texture falls back to flat
+    // vertex colour below (`tex_on` is false): callers can pass
+    // tex_none() whenever the texture is unavailable instead of
+    // painting black/alpha-0 surprises over the scene.
+    let a = a_in
+    let b = b_in
+    let c = c_in
+    if !screen_finite(a) || !screen_finite(b) || !screen_finite(c) { return 0u32 }
+    if a.invw <= 0.0 || b.invw <= 0.0 || c.invw <= 0.0 { return 0u32 }
+    let area0 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if area0 == 0.0 || !std.f32.is_finite(area0) { return 0u32 }
+    // Front faces (right-handed projection, y-down screen) have a
+    // negative signed area; normalise to positive for the fill rule.
+    if mat.cull_back && area0 > 0.0 { return 0u32 }
+    if area0 < 0.0 {
+        let tmp = b
+        b = c
+        c = tmp
+    }
+    let area2 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if area2 == 0.0 { return 0u32 }
+    let min_x = std.f32.min(a.x, std.f32.min(b.x, c.x))
+    let max_x = std.f32.max(a.x, std.f32.max(b.x, c.x))
+    let min_y = std.f32.min(a.y, std.f32.min(b.y, c.y))
+    let max_y = std.f32.max(a.y, std.f32.max(b.y, c.y))
+    let x_start = floor_i32(min_x)
+    if x_start < vp.x0 { x_start = vp.x0 }
+    let x_end = ceil_i32(max_x)
+    if x_end > vp.x1 { x_end = vp.x1 }
+    let y_start = floor_i32(min_y)
+    if y_start < vp.y0 { y_start = vp.y0 }
+    let y_end = ceil_i32(max_y)
+    if y_end > vp.y1 { y_end = vp.y1 }
+    if x_start >= x_end || y_start >= y_end { return 0u32 }
+    let abx = b.x - a.x
+    let aby = b.y - a.y
+    let bcx = c.x - b.x
+    let bcy = c.y - b.y
+    let cax = a.x - c.x
+    let cay = a.y - c.y
+    // Edges in f64: differences of f32 coordinates and their
+    // products are exact, so shared edges never gap or overlap.
+    let px = x_start.to_f64() + 0.5f64
+    let py = y_start.to_f64() + 0.5f64
+    let dabx = b.x.to_f64() - a.x.to_f64()
+    let daby = b.y.to_f64() - a.y.to_f64()
+    let dbcx = c.x.to_f64() - b.x.to_f64()
+    let dbcy = c.y.to_f64() - b.y.to_f64()
+    let dcax = a.x.to_f64() - c.x.to_f64()
+    let dcay = a.y.to_f64() - c.y.to_f64()
+    let eab0 = dabx * (py - a.y.to_f64()) - daby * (px - a.x.to_f64())
+    let ebc0 = dbcx * (py - b.y.to_f64()) - dbcy * (px - b.x.to_f64())
+    let eca0 = dcax * (py - c.y.to_f64()) - dcay * (px - c.x.to_f64())
+    let aa = screen_attrs(a)
+    let bb = screen_attrs(b)
+    let cc = screen_attrs(c)
+    // Per-attribute screen-space steps: attr is the barycentric
+    // blend (e_bc*A + e_ca*B + e_ab*C) / area2, edges step by
+    // -dy per +x and +dx per +y.
+    let attr_dx: [f32; 8] = [0.0f32; 8]
+    let attr_dy: [f32; 8] = [0.0f32; 8]
+    let attr0: [f32; 8] = [0.0f32; 8]
+    let inv_area = 1.0 / area2
+    let fab = eab0.to_f32()
+    let fbc = ebc0.to_f32()
+    let fca = eca0.to_f32()
+    for k in 0..8u64 {
+        attr_dx[k] = ((-bcy) * aa[k] + (-cay) * bb[k] + (-aby) * cc[k]) * inv_area
+        attr_dy[k] = (bcx * aa[k] + cax * bb[k] + abx * cc[k]) * inv_area
+        attr0[k] = (fbc * aa[k] + fca * bb[k] + fab * cc[k]) * inv_area
+    }
+    let s = RasterSetup {
+        x_start: x_start,
+        x_end: x_end,
+        y_start: y_start,
+        y_end: y_end,
+        edge0: [eab0, ebc0, eca0],
+        edge_dx: [-daby, -dbcy, -dcay],
+        edge_dy: [dabx, dbcx, dcax],
+        edge_inv: [edge_inverse(daby), edge_inverse(dbcy), edge_inverse(dcay)],
+        top_left: [is_top_left(abx, aby), is_top_left(bcx, bcy), is_top_left(cax, cay)],
+        attr0: attr0,
+        attr_dx: attr_dx,
+        attr_dy: attr_dy,
+    }
+    let (col_r, col_g, col_b, col_a) = color_channels(a.color)
+    let (tint_r, tint_g, tint_b, _tint_a) = color_channels(mat.tint)
+    let cutoff = if mat.blend == BLEND_MASKED {
+        if mat.alpha_test > 0u32 { clamp255(mat.alpha_test) } else { 128u32 }
+    } else {
+        clamp255(mat.alpha_test)
+    }
+    let sh = ShadeState {
+        width: vp.w,
+        row0: vp.y0,
+        persp: !(a.invw == b.invw && b.invw == c.invw),
+        rw_const: 1.0 / a.invw,
+        flat_color: a.color == b.color && b.color == c.color,
+        col_r: col_r,
+        col_g: col_g,
+        col_b: col_b,
+        col_a: col_a,
+        tint_r: clamp255(tint_r),
+        tint_g: clamp255(tint_g),
+        tint_b: clamp255(tint_b),
+        mat_alpha: clamp255(mat.alpha),
+        cutoff: cutoff,
+        blend: mat.blend,
+        depth_test: mat.depth_test,
+        z_write: mat.depth_write && mat.depth_test != DEPTH_NONE,
+    }
+    let tex_on = mat.has_texture && tex_is_valid(tex)
+    let depth_fast = mat.depth_test == DEPTH_LESS || mat.depth_test == DEPTH_LEQUAL || mat.depth_test == DEPTH_NONE
+    if !reference && tex_on && depth_fast && tex_fast_layout(tex) {
+        let tw = tex.w.to_i32()
+        let th = tex.h.to_i32()
+        let texels = tex.data[tex.pixel_offset..tex.pixel_offset + tex.w.to_u64() * tex.h.to_u64()]
+        let bilinear = mat.tex_filter == FILTER_BILINEAR
+        let mask_solid = mat.tex_filter == FILTER_MASK_SOLID
+        // OPAQUE, MASKED and unknown modes replace the pixel.
+        let opaque = mat.blend != BLEND_ALPHA && mat.blend != BLEND_ADDITIVE && mat.blend != BLEND_MULTIPLY && mat.blend != BLEND_SUBTRACT
+        if tex.format == TEX_INDEXED_RGB {
+            if !mask_solid {
+                fill_rgb_palette(mut fb, mut zb, s, sh, texels, tex.data[0u64..768u64], tw, th, mat.tex_wrap, bilinear)
+                return 1u32
+            }
+        } else {
+            let pal = tex.data[0u64..1024u64]
+            if bilinear {
+                if opaque {
+                    fill_bilinear_opaque(mut fb, mut zb, s, sh, texels, pal, tw, th, mat.tex_wrap)
+                } else {
+                    fill_bilinear_blended(mut fb, mut zb, s, sh, texels, pal, tw, th, mat.tex_wrap)
+                }
+            } else if opaque && !mask_solid {
+                fill_nearest_opaque(mut fb, mut zb, s, sh, texels, pal, tw, th, mat.tex_wrap)
+            } else {
+                fill_nearest_blended(mut fb, mut zb, s, sh, texels, pal, tw, th, mat.tex_wrap, mask_solid)
+            }
+            return 1u32
+        }
+    }
+    fill_generic(mut fb, mut zb, s, sh, tex, tex_on, mat.tex_filter, mat.tex_wrap)
+    1u32
+}
+
+/// `-1 / edge_dx` for an edge whose `edge_dx` is `-dy`.
+fn edge_inverse(dy: f64) -> f64 {
+    if dy == 0.0f64 { 0.0f64 } else { 1.0f64 / dy }
+}
+
+fn screen_from_clip(cv: ClipVertex, vp: Viewport) -> ScreenVertex {
+    let invw = if cv.pos.w != 0.0 { 1.0 / cv.pos.w } else { 0.0 }
+    let nx = cv.pos.x * invw
+    let ny = cv.pos.y * invw
+    let nz = cv.pos.z * invw
+    let sx = (nx * 0.5 + 0.5) * vp.w.to_f32()
+    let sy = (0.5 - ny * 0.5) * vp.h.to_f32()
+    let color = pack_color_a(chan_to_u32(cv.r), chan_to_u32(cv.g), chan_to_u32(cv.b), chan_to_u32(cv.a))
+    ScreenVertex { x: sx, y: sy, depth: nz, invw: invw, u: cv.u, v: cv.v, color: color }
+}
+
+fn draw_clip_piece_in(mut fb: [u32], mut zb: [f32], vp: Viewport, a: ClipVertex, b: ClipVertex, c: ClipVertex, mat: Material, tex: TexImage) -> u32 {
+    draw_tri_screen_in(mut fb, mut zb, vp, screen_from_clip(a, vp), screen_from_clip(b, vp), screen_from_clip(c, vp), mat, tex)
+}
+
+/// Transform a world triangle by `mvp`, near-clip it, and rasterize
+/// the pieces. Returns how many fan pieces reached the rasterizer.
+pub fn draw_tri_in(mut fb: [u32], mut zb: [f32], vp: Viewport, mvp: Mat4, a: Vertex, b: Vertex, c: Vertex, mat: Material, tex: TexImage) -> u32 {
+    let ca = clip_vertex_from_vertex(mat4_transform_vec4(mvp, Vec4 { x: a.pos.x, y: a.pos.y, z: a.pos.z, w: 1.0 }), a)
+    let cb = clip_vertex_from_vertex(mat4_transform_vec4(mvp, Vec4 { x: b.pos.x, y: b.pos.y, z: b.pos.z, w: 1.0 }), b)
+    let cc = clip_vertex_from_vertex(mat4_transform_vec4(mvp, Vec4 { x: c.pos.x, y: c.pos.y, z: c.pos.z, w: 1.0 }), c)
+    // Wholly above or below the rows being drawn: nothing to clip.
+    let top = 1.0 - 2.0 * vp.y0.to_f32() / vp.h.to_f32()
+    let bottom = 1.0 - 2.0 * vp.y1.to_f32() / vp.h.to_f32()
+    if ca.pos.y > top * ca.pos.w && cb.pos.y > top * cb.pos.w && cc.pos.y > top * cc.pos.w { return 0u32 }
+    if ca.pos.y < bottom * ca.pos.w && cb.pos.y < bottom * cb.pos.w && cc.pos.y < bottom * cc.pos.w { return 0u32 }
+    let (poly, count) = clip_polygon_near([ca, cb, cc])
+    if count < 3u32 { return 0u32 }
+    let drawn = 0u32
+    let i = 1u64
+    while i + 1u64 < count.to_u64() {
+        drawn += draw_clip_piece_in(mut fb, mut zb, vp, poly[0], poly[i], poly[i + 1u64], mat, tex)
+        i += 1u64
+    }
+    drawn
+}
+
+/// `draw_tri_in` with a `Tri` struct.
+pub fn draw_tri_struct_in(mut fb: [u32], mut zb: [f32], vp: Viewport, mvp: Mat4, t: Tri, mat: Material, tex: TexImage) -> u32 {
+    draw_tri_in(mut fb, mut zb, vp, mvp, t.a, t.b, t.c, mat, tex)
+}
+
+/// Two triangles (a,b,c) + (a,c,d).
+pub fn draw_quad_in(mut fb: [u32], mut zb: [f32], vp: Viewport, mvp: Mat4, a: Vertex, b: Vertex, c: Vertex, d: Vertex, mat: Material, tex: TexImage) -> u32 {
+    draw_tri_in(mut fb, mut zb, vp, mvp, a, b, c, mat, tex) + draw_tri_in(mut fb, mut zb, vp, mvp, a, c, d, mat, tex)
+}
+
+/// `draw_quad_in` with a `Quad` struct.
+pub fn draw_quad_struct_in(mut fb: [u32], mut zb: [f32], vp: Viewport, mvp: Mat4, q: Quad, mat: Material, tex: TexImage) -> u32 {
+    draw_quad_in(mut fb, mut zb, vp, mvp, q.a, q.b, q.c, q.d, mat, tex)
+}
+
+/// Screen-space quad (two triangles, shared diagonal edge drawn
+/// once thanks to the top-left rule). Ideal for HUD/UI panels that
+/// still want perspective-correct or mirrored mapping.
+pub fn draw_quad_screen_in(mut fb: [u32], mut zb: [f32], vp: Viewport, a: ScreenVertex, b: ScreenVertex, c: ScreenVertex, d: ScreenVertex, mat: Material, tex: TexImage) -> u32 {
+    draw_tri_screen_in(mut fb, mut zb, vp, a, b, c, mat, tex) + draw_tri_screen_in(mut fb, mut zb, vp, a, c, d, mat, tex)
+}
+
+/// Indexed mesh draw: `indices` are triples into `verts` (bad
+/// indices are skipped, not trapped). Returns the number of fan
+/// pieces that reached the rasterizer.
+pub fn draw_mesh_in(mut fb: [u32], mut zb: [f32], vp: Viewport, mvp: Mat4, verts: [Vertex], indices: [u32], mat: Material, tex: TexImage) -> u32 {
+    let drawn = 0u32
+    let i = 0u64
+    while i + 2u64 < indices.len() {
+        let ia = indices[i].to_u64()
+        let ib = indices[i + 1u64].to_u64()
+        let ic = indices[i + 2u64].to_u64()
+        if ia < verts.len() && ib < verts.len() && ic < verts.len() {
+            drawn += draw_tri_in(mut fb, mut zb, vp, mvp, verts[ia], verts[ib], verts[ic], mat, tex)
+        }
+        i += 3u64
+    }
+    drawn
+}
+
+/// Non-indexed mesh draw: `verts` is a flat triangle soup.
+pub fn draw_mesh_nonindexed_in(mut fb: [u32], mut zb: [f32], vp: Viewport, mvp: Mat4, verts: [Vertex], mat: Material, tex: TexImage) -> u32 {
+    let drawn = 0u32
+    let i = 0u64
+    while i + 2u64 < verts.len() {
+        drawn += draw_tri_in(mut fb, mut zb, vp, mvp, verts[i], verts[i + 1u64], verts[i + 2u64], mat, tex)
+        i += 3u64
+    }
+    drawn
+}
+
+fn box_vertex(p: Vec3, u: f32, v: f32) -> Vertex {
+    vertex(p, u, v, 0xffffffffu32)
+}
+
+/// Axis-aligned box (centre/half-extents in local space) drawn
+/// through `mvp`, 24 corner vertices with per-face UVs 0..1 and
+/// white vertex colour (shade via `Material.tint`). Faces are
+/// wound outward, so the default backface culling works.
+pub fn draw_box_in(mut fb: [u32], mut zb: [f32], vp: Viewport, mvp: Mat4, center: Vec3, half: Vec3, mat: Material, tex: TexImage) -> u32 {
+    let hx = std.f32.abs(half.x)
+    let hy = std.f32.abs(half.y)
+    let hz = std.f32.abs(half.z)
+    if hx == 0.0 || hy == 0.0 || hz == 0.0 { return 0u32 }
+    let cx = center.x
+    let cy = center.y
+    let cz = center.z
+    let nnn = vec3(cx - hx, cy - hy, cz - hz)
+    let nnp = vec3(cx - hx, cy - hy, cz + hz)
+    let npn = vec3(cx - hx, cy + hy, cz - hz)
+    let npp = vec3(cx - hx, cy + hy, cz + hz)
+    let pnn = vec3(cx + hx, cy - hy, cz - hz)
+    let pnp = vec3(cx + hx, cy - hy, cz + hz)
+    let ppn = vec3(cx + hx, cy + hy, cz - hz)
+    let ppp = vec3(cx + hx, cy + hy, cz + hz)
+    let drawn = 0u32
+    // +Z face
+    drawn += draw_quad_in(mut fb, mut zb, vp, mvp, box_vertex(nnp, 0.0, 1.0), box_vertex(pnp, 1.0, 1.0), box_vertex(ppp, 1.0, 0.0), box_vertex(npp, 0.0, 0.0), mat, tex)
+    // -Z face
+    drawn += draw_quad_in(mut fb, mut zb, vp, mvp, box_vertex(pnn, 0.0, 1.0), box_vertex(nnn, 1.0, 1.0), box_vertex(npn, 1.0, 0.0), box_vertex(ppn, 0.0, 0.0), mat, tex)
+    // +X face
+    drawn += draw_quad_in(mut fb, mut zb, vp, mvp, box_vertex(pnp, 0.0, 1.0), box_vertex(pnn, 1.0, 1.0), box_vertex(ppn, 1.0, 0.0), box_vertex(ppp, 0.0, 0.0), mat, tex)
+    // -X face
+    drawn += draw_quad_in(mut fb, mut zb, vp, mvp, box_vertex(nnn, 0.0, 1.0), box_vertex(nnp, 1.0, 1.0), box_vertex(npp, 1.0, 0.0), box_vertex(npn, 0.0, 0.0), mat, tex)
+    // +Y face
+    drawn += draw_quad_in(mut fb, mut zb, vp, mvp, box_vertex(npp, 0.0, 1.0), box_vertex(ppp, 1.0, 1.0), box_vertex(ppn, 1.0, 0.0), box_vertex(npn, 0.0, 0.0), mat, tex)
+    // -Y face
+    drawn += draw_quad_in(mut fb, mut zb, vp, mvp, box_vertex(nnn, 0.0, 1.0), box_vertex(pnn, 1.0, 1.0), box_vertex(pnp, 1.0, 0.0), box_vertex(nnp, 0.0, 0.0), mat, tex)
+    drawn
+}
+
+// ---- Game wrappers (milo texture selected by Material.tex_id) -------------
+
+fn milo_tex_into(mut tex: TexImage, art: [u8], mat: Material) {
+    if mat.has_texture {
+        tex_milo_in_into(mut tex, art, mat.tex_id)
+    }
+}
+
+pub fn draw_tri_screen(mut g: gh.Game, mut zb: [f32], vp: Viewport, a: ScreenVertex, b: ScreenVertex, c: ScreenVertex, mat: Material) -> u32 {
+    let tex = tex_none()
+    milo_tex_into(mut tex, g.milo_art, mat)
+    draw_tri_screen_in(mut g.fb, mut zb, vp, a, b, c, mat, tex)
+}
+
+pub fn draw_tri(mut g: gh.Game, mut zb: [f32], vp: Viewport, mvp: Mat4, a: Vertex, b: Vertex, c: Vertex, mat: Material) -> u32 {
+    let tex = tex_none()
+    milo_tex_into(mut tex, g.milo_art, mat)
+    draw_tri_in(mut g.fb, mut zb, vp, mvp, a, b, c, mat, tex)
+}
+
+pub fn draw_quad(mut g: gh.Game, mut zb: [f32], vp: Viewport, mvp: Mat4, a: Vertex, b: Vertex, c: Vertex, d: Vertex, mat: Material) -> u32 {
+    let tex = tex_none()
+    milo_tex_into(mut tex, g.milo_art, mat)
+    draw_quad_in(mut g.fb, mut zb, vp, mvp, a, b, c, d, mat, tex)
+}
+
+pub fn draw_quad_screen(mut g: gh.Game, mut zb: [f32], vp: Viewport, a: ScreenVertex, b: ScreenVertex, c: ScreenVertex, d: ScreenVertex, mat: Material) -> u32 {
+    let tex = tex_none()
+    milo_tex_into(mut tex, g.milo_art, mat)
+    draw_quad_screen_in(mut g.fb, mut zb, vp, a, b, c, d, mat, tex)
+}
+
+pub fn draw_mesh(mut g: gh.Game, mut zb: [f32], vp: Viewport, mvp: Mat4, verts: [Vertex], indices: [u32], mat: Material) -> u32 {
+    let tex = tex_none()
+    milo_tex_into(mut tex, g.milo_art, mat)
+    draw_mesh_in(mut g.fb, mut zb, vp, mvp, verts, indices, mat, tex)
+}
+
+pub fn draw_mesh_nonindexed(mut g: gh.Game, mut zb: [f32], vp: Viewport, mvp: Mat4, verts: [Vertex], mat: Material) -> u32 {
+    let tex = tex_none()
+    milo_tex_into(mut tex, g.milo_art, mat)
+    draw_mesh_nonindexed_in(mut g.fb, mut zb, vp, mvp, verts, mat, tex)
+}
+
+pub fn draw_box(mut g: gh.Game, mut zb: [f32], vp: Viewport, mvp: Mat4, center: Vec3, half: Vec3, mat: Material) -> u32 {
+    let tex = tex_none()
+    milo_tex_into(mut tex, g.milo_art, mat)
+    draw_box_in(mut g.fb, mut zb, vp, mvp, center, half, mat, tex)
+}
+
+// ---- tests ----------------------------------------------------------------
+
+fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+fn vec3_approx(a: Vec3, b: Vec3, eps: f32) -> bool {
+    approx(a.x, b.x, eps) && approx(a.y, b.y, eps) && approx(a.z, b.z, eps)
+}
+
+fn small_fb_at(fb: [u32], w: i32, x: i32, y: i32) -> u32 {
+    fb[(y * w + x).to_u64()]
+}
+
+fn fill_small(mut fb: [u32], c: u32) {
+    for i in 0..fb.len() {
+        fb[i] = c
+    }
+}
+
+fn fill_small_z(mut zb: [f32]) {
+    clear_depth_in(mut zb)
+}
+
+fn count_color_small(fb: [u32], c: u32) -> u32 {
+    let n = 0u32
+    for i in 0..fb.len() {
+        if fb[i] == c { n += 1u32 }
+    }
+    n
+}
+
+test "r3d vec3 and quat math" {
+    let a = vec3(1.0, 2.0, 3.0)
+    let b = vec3(-4.0, 5.0, 2.0)
+    assert vec3_approx(vec3_add(a, b), vec3(-3.0, 7.0, 5.0), 0.0001)
+    assert vec3_approx(vec3_sub(a, b), vec3(5.0, -3.0, 1.0), 0.0001)
+    assert approx(vec3_dot(a, b), 12.0, 0.0001)
+    assert vec3_approx(vec3_cross(vec3_x(), vec3_y()), vec3_z(), 0.0001)
+    assert vec3_approx(vec3_cross(vec3_y(), vec3_z()), vec3_x(), 0.0001)
+    assert approx(vec3_len(vec3(3.0, 4.0, 0.0)), 5.0, 0.0001)
+    assert vec3_approx(vec3_normalized(vec3(0.0, 3.0, 0.0)), vec3_y(), 0.0001)
+    assert vec3_approx(vec3_normalized(vec3(0.0, 0.0, 0.0)), vec3(0.0, 0.0, 0.0), 0.0001)
+    assert vec3_approx(vec3_lerp(a, b, 0.5), vec3(-1.5, 3.5, 2.5), 0.0001)
+    assert approx(vec2_dot(vec2(1.0, 2.0), vec2(3.0, -1.0)), 1.0, 0.0001)
+    assert vec3_approx(face_normal(vec3(0.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)), vec3_z(), 0.0001)
+    assert vec3_approx(face_normal(vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0)), vec3_neg(vec3_z()), 0.0001)
+    // Methods agree with the free functions.
+    assert vec3_approx(a.add(b), vec3_add(a, b), 0.0001)
+    assert approx(a.dot(b), 12.0, 0.0001)
+    // Quaternion rotations about the principal axes.
+    let qz90 = quat_axis_angle(vec3_z(), std.f32.PI * 0.5)
+    assert vec3_approx(quat_rotate(qz90, vec3_x()), vec3_y(), 0.0001)
+    let qx90 = quat_axis_angle(vec3_x(), std.f32.PI * 0.5)
+    assert vec3_approx(quat_rotate(qx90, vec3_y()), vec3_z(), 0.0001)
+    assert vec3_approx(quat_rotate(quat_identity(), a), a, 0.0001)
+    assert vec3_approx(quat_rotate(quat_axis_angle(vec3(0.0, 0.0, 0.0), 1.0), a), a, 0.0001)
+    // quat_mul(a, b) applies b first: Rz90 * Rx90 sends +Z to +X.
+    let qmul = quat_mul(qz90, qx90)
+    assert vec3_approx(quat_rotate(qmul, vec3_z()), vec3_x(), 0.001)
+    // Euler quat matches the Euler matrix, vector for vector.
+    let qe = quat_from_euler(0.3, -0.7, 1.1)
+    let me = mat4_rotate_euler(0.3, -0.7, 1.1)
+    let probe = vec3(0.25, -1.5, 2.0)
+    assert vec3_approx(quat_rotate(qe, probe), mat4_transform_direction(me, probe), 0.001)
+    assert vec3_approx(mat4_transform_direction(quat_to_mat4(qe), probe), quat_rotate(qe, probe), 0.001)
+    // Slerp halfway between identity and 90 degrees about Z is the
+    // 45-degree rotation: +X maps to (cos45, sin45, 0). (A 180-degree
+    // endpoint has two equally short arcs; the positive-dot arc is
+    // taken, per quat_slerp.)
+    let qhalf = quat_slerp(quat_identity(), quat_axis_angle(vec3_z(), std.f32.PI * 0.5), 0.5)
+    assert vec3_approx(quat_rotate(qhalf, vec3_x()), vec3(0.7071068, 0.7071068, 0.0), 0.001)
+    assert vec3_approx(quat_rotate(quat_slerp(quat_identity(), qz90, 0.0), vec3_x()), vec3_x(), 0.001)
+    assert vec3_approx(quat_rotate(quat_slerp(quat_identity(), qz90, 1.0), vec3_x()), vec3_y(), 0.001)
+    // Lambert shading.
+    assert approx(lambert_term(vec3_z(), vec3_z()), 1.0, 0.0001)
+    assert lambert_term(vec3_z(), vec3_neg(vec3_z())) == 0.0
+    assert lit_color(0xffffffffu32, vec3_z(), vec3_z(), 0.25, 0.5) == pack_color(191u32, 191u32, 191u32)
+}
+
+test "r3d mat4 transforms composition rotation and inverse" {
+    let ident = mat4_identity()
+    assert vec3_approx(mat4_transform_point(ident, vec3(1.0, 2.0, 3.0)), vec3(1.0, 2.0, 3.0), 0.0001)
+    // mat4_mul(T, S) applies S first.
+    let ts = mat4_mul(mat4_translate(10.0, 0.0, 0.0), mat4_scale_uniform(2.0))
+    assert vec3_approx(mat4_transform_point(ts, vec3(1.0, 0.0, 0.0)), vec3(12.0, 0.0, 0.0), 0.0001)
+    let st = mat4_mul(mat4_scale_uniform(2.0), mat4_translate(10.0, 0.0, 0.0))
+    assert vec3_approx(mat4_transform_point(st, vec3(1.0, 0.0, 0.0)), vec3(22.0, 0.0, 0.0), 0.0001)
+    // Directions ignore translation, points do not.
+    assert vec3_approx(mat4_transform_direction(ts, vec3(1.0, 0.0, 0.0)), vec3(2.0, 0.0, 0.0), 0.0001)
+    // Axis rotations (right-handed).
+    let half_pi = std.f32.PI * 0.5
+    assert vec3_approx(mat4_transform_direction(mat4_rotate_z(half_pi), vec3_x()), vec3_y(), 0.0001)
+    assert vec3_approx(mat4_transform_direction(mat4_rotate_x(half_pi), vec3_y()), vec3_z(), 0.0001)
+    assert vec3_approx(mat4_transform_direction(mat4_rotate_y(half_pi), vec3_z()), vec3_x(), 0.0001)
+    assert vec3_approx(mat4_transform_direction(mat4_rotate_axis(vec3(0.0, 0.0, 5.0), half_pi), vec3_x()), vec3_y(), 0.0001)
+    assert vec3_approx(mat4_transform_direction(mat4_rotate_axis(vec3_x(), std.f32.PI), vec3_y()), vec3_neg(vec3_y()), 0.001)
+    // Euler order X, then Y, then Z == Rz*Ry*Rx.
+    let e = mat4_rotate_euler(0.0, 0.0, half_pi)
+    assert vec3_approx(mat4_transform_direction(e, vec3_x()), vec3_y(), 0.0001)
+    // Transpose moves the translation column (indices 3,7,11)
+    // into the bottom row (indices 12,13,14).
+    let tr = mat4_transpose(mat4_translate(1.0, 2.0, 3.0))
+    assert approx(tr.m[12], 1.0, 0.0001)
+    assert approx(tr.m[13], 2.0, 0.0001)
+    assert approx(tr.m[14], 3.0, 0.0001)
+    // Inverse round-trips an affine M = T * Rz * S.
+    let m = mat4_mul(mat4_translate(3.0, -2.0, 5.0), mat4_mul(mat4_rotate_z(0.7), mat4_scale(2.0, 0.5, 3.0)))
+    let (inv, ok) = mat4_inverse(m)
+    assert ok
+    let p = vec3(0.4, -1.2, 2.5)
+    assert vec3_approx(mat4_transform_point(inv, mat4_transform_point(m, p)), p, 0.001)
+    // m * inv == identity.
+    let prod = mat4_mul(m, inv)
+    assert approx(prod.m[0], 1.0, 0.001) && approx(prod.m[5], 1.0, 0.001) && approx(prod.m[10], 1.0, 0.001) && approx(prod.m[15], 1.0, 0.001)
+    // A zero-scale matrix is singular.
+    let (_bad, bad_ok) = mat4_inverse(mat4_scale(0.0, 1.0, 1.0))
+    assert !bad_ok
+    // Normal matrix under non-uniform scale halves the x component.
+    let nm = mat3_normal_matrix(mat4_scale(2.0, 1.0, 1.0))
+    let n = mat3_transform_vec3(nm, vec3(0.7071068, 0.7071068, 0.0))
+    assert approx(n.x, 0.3535534, 0.001) && approx(n.y, 0.7071068, 0.001)
+}
+
+test "r3d perspective ortho lookat and camera projection" {
+    let vp = viewport_new(100, 100)
+    let proj = mat4_perspective_deg(90.0, 1.0, 0.1, 100.0)
+    // Centre stays centred; near/far map to NDC -1/+1 (depth output).
+    let (sx, sy, nz, vis) = project_to_screen(proj, vp, vec3(0.0, 0.0, -0.1))
+    assert approx(sx, 50.0, 0.001) && approx(sy, 50.0, 0.001) && approx(nz, -1.0, 0.001) && vis
+    let (_sx2, _sy2, nz_far, vis_far) = project_to_screen(proj, vp, vec3(0.0, 0.0, -100.0))
+    assert approx(nz_far, 1.0, 0.001) && vis_far
+    // Half-way to the right edge at the near plane: x = near/2 -> 75px.
+    let (sx3, _sy3, _nz3, vis3) = project_to_screen(proj, vp, vec3(0.05, 0.0, -0.1))
+    assert approx(sx3, 75.0, 0.01) && vis3
+    // Behind the camera is not visible.
+    let (_sx4, _sy4, _nz4, vis4) = project_to_screen(proj, vp, vec3(0.0, 0.0, 1.0))
+    assert !vis4
+    // Guard rails: a zero lens never traps (near/far pushed sane,
+    // so the usable range is roughly z in [-1.001, -0.0001]).
+    let bad = mat4_perspective_deg(90.0, 0.0, 0.0, -5.0)
+    let (_bsx, _bsy, _bnz, bvis) = project_to_screen(bad, vp, vec3(0.0, 0.0, -0.5))
+    assert bvis
+    // Ortho: left/bottom corner, centre, and depth endpoints.
+    let ortho = mat4_ortho(-2.0, 2.0, -1.0, 1.0, 0.5, 10.0)
+    let (ox, oy, oz, ovis) = project_to_screen(ortho, vp, vec3(-2.0, -1.0, -0.5))
+    assert approx(ox, 0.0, 0.001) && approx(oy, 100.0, 0.001) && approx(oz, -1.0, 0.001) && ovis
+    let (ox2, oy2, oz2, _ovis2) = project_to_screen(ortho, vp, vec3(2.0, 1.0, -10.0))
+    assert approx(ox2, 100.0, 0.001) && approx(oy2, 0.0, 0.001) && approx(oz2, 1.0, 0.001)
+    // Degenerate ortho box does not divide by zero.
+    let deg = mat4_ortho(1.0, 1.0, 0.0, 0.0, 2.0, 2.0)
+    let (_dx, _dy, _dz, _dvis) = project_to_screen(deg, vp, vec3(1.0, 0.0, -2.0))
+    // Look-at: identity orientation from the origin down -Z.
+    let view = mat4_look_at(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, -1.0), vec3_y())
+    assert vec3_approx(mat4_transform_point(view, vec3(1.0, 2.0, -3.0)), vec3(1.0, 2.0, -3.0), 0.0001)
+    // Eye at z=+5 looking at the origin puts the origin 5 units ahead.
+    let view2 = mat4_look_at(vec3(0.0, 0.0, 5.0), vec3(0.0, 0.0, 0.0), vec3_y())
+    assert vec3_approx(mat4_transform_point(view2, vec3(0.0, 0.0, 0.0)), vec3(0.0, 0.0, -5.0), 0.0001)
+    assert vec3_approx(mat4_transform_point(view2, vec3(1.0, 0.0, 0.0)), vec3(1.0, 0.0, -5.0), 0.0001)
+    // Looking down +X: a point further along +X is ahead (-Z view).
+    let view3 = mat4_look_at(vec3(0.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), vec3_y())
+    assert vec3_approx(mat4_transform_direction(view3, vec3_x()), vec3(0.0, 0.0, -1.0), 0.0001)
+    // Degenerate up (parallel to view) still yields a usable matrix.
+    let view4 = mat4_look_at(vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3_y())
+    assert vec3_approx(mat4_transform_direction(view4, vec3_y()), vec3(0.0, 0.0, -1.0), 0.001)
+    // Eye == target: pure translation, no NaNs.
+    let view5 = mat4_look_at(vec3(1.0, 2.0, 3.0), vec3(1.0, 2.0, 3.0), vec3_y())
+    assert vec3_approx(mat4_transform_point(view5, vec3(1.0, 2.0, 3.0)), vec3(0.0, 0.0, 0.0), 0.0001)
+    // Camera struct: view*proj of the default camera centres the
+    // point straight ahead.
+    let cam = camera_new(vec3(0.0, 0.0, 3.0), vec3(0.0, 0.0, 0.0), vec3_y(), deg_to_rad(60.0), 0.1, 100.0)
+    let mvp = camera_view_proj_vp(cam, vp)
+    let (csx, csy, _cnz, cvis) = project_to_screen(mvp, vp, vec3(0.0, 0.0, 0.0))
+    assert approx(csx, 50.0, 0.01) && approx(csy, 50.0, 0.01) && cvis
+}
+
+test "r3d near-plane clipping in clip space" {
+    // z >= -w is inside. A(-1,-1,0,1) and B(1,-1,0,1) are inside
+    // (distance 1); C behind (0,0,-2,1) has distance -1.
+    let a = clip_vertex_uv(vec4(-1.0, -1.0, 0.0, 1.0), 0.0, 0.0, 0xff000000u32 | 255u32)
+    let b = clip_vertex_uv(vec4(1.0, -1.0, 0.0, 1.0), 1.0, 0.0, 0xff000000u32 | 255u32)
+    let c = clip_vertex_uv(vec4(0.0, 1.0, -2.0, 1.0), 0.5, 1.0, 0xff000000u32 | 255u32)
+    let (poly, count) = clip_polygon_near([a, b, c])
+    assert count == 4u32
+    // Two of the emitted vertices lie exactly on the near plane,
+    // with attributes lerped at t = 0.5 along B->C and C->A.
+    let on_plane = 0u32
+    let seen_uv = 0u32
+    for i in 0..count.to_u64() {
+        let v = poly[i]
+        if approx(clip_near_distance(v), 0.0, 0.0001) {
+            on_plane += 1u32
+            if approx(v.u, 0.75, 0.001) && approx(v.v, 0.5, 0.001) { seen_uv += 1u32 }
+            if approx(v.u, 0.25, 0.001) && approx(v.v, 0.5, 0.001) { seen_uv += 1u32 }
+        }
+    }
+    assert on_plane == 2u32
+    assert seen_uv == 2u32
+    // Touching or crossing vertices keep their clip positions.
+    let kept_a = false
+    for i in 0..count.to_u64() {
+        if approx(poly[i].pos.x, -1.0, 0.0001) && approx(poly[i].pos.y, -1.0, 0.0001) { kept_a = true }
+    }
+    assert kept_a
+    // Fully inside: unchanged triangle.
+    let d = clip_vertex_uv(vec4(0.0, 0.5, 0.0, 1.0), 0.5, 0.5, 0xffffffffu32)
+    let (_poly2, count2) = clip_polygon_near([a, b, d])
+    assert count2 == 3u32
+    // Fully behind: nothing survives.
+    let behind = clip_vertex_uv(vec4(0.0, 0.0, -3.0, 1.0), 0.0, 0.0, 0xffffffffu32)
+    let (_poly3, count3) = clip_polygon_near([behind, behind, behind])
+    assert count3 == 0u32
+    // A vertex exactly on the plane counts as inside.
+    let on = clip_vertex_uv(vec4(0.0, 0.0, -1.0, 1.0), 0.25, 0.25, 0xffffffffu32)
+    let (_poly4, count4) = clip_polygon_near([on, a, b])
+    assert count4 == 3u32
+}
+
+test "r3d screen triangle coverage top-left rule culling degenerates" {
+    let w = 16
+    let fb = Vec.filled<u32>(256u64, 0u32)
+    let zb = Vec.filled<f32>(256u64, 0.0)
+    let sentinel = gh.draw.rgb(255u32, 0u32, 255u32)
+    let white = 0xffffffffu32
+    let mat = Material { depth_test: DEPTH_NONE, depth_write: false, tint: 0xffffffffu32, alpha: 255u32, blend: BLEND_OPAQUE, tex_filter: FILTER_NEAREST, tex_wrap: WRAP_CLAMP, cull_back: true, alpha_test: 0u32, has_texture: false, tex_id: 0u32 }
+    let a = screen_vertex(2.5, 2.5, 0.0, white)
+    let b = screen_vertex(2.5, 13.5, 0.0, white)
+    let c = screen_vertex(13.5, 2.5, 0.0, white)
+    fill_small(mut fb, sentinel)
+    fill_small_z(mut zb)
+    assert draw_tri_screen_in(mut fb, mut zb, viewport_new(w, w), a, b, c, mat, tex_none()) == 1u32
+    // Rows y=2..12 hold 11,10,...,1 covered pixels = 66; the top
+    // and left boundaries (through pixel centres) are included,
+    // the hypotenuse boundary is excluded.
+    assert count_color_small(fb, white) == 66u32
+    assert small_fb_at(fb, w, 2, 2) == white
+    assert small_fb_at(fb, w, 12, 2) == white
+    assert small_fb_at(fb, w, 13, 2) == sentinel
+    assert small_fb_at(fb, w, 2, 12) == white
+    assert small_fb_at(fb, w, 2, 13) == sentinel
+    assert small_fb_at(fb, w, 1, 2) == sentinel
+    assert small_fb_at(fb, w, 0, 0) == sentinel
+    // Reversed winding is backface-culled by default...
+    fill_small(mut fb, sentinel)
+    assert draw_tri_screen_in(mut fb, mut zb, viewport_new(w, w), a, c, b, mat, tex_none()) == 0u32
+    assert count_color_small(fb, white) == 0u32
+    // ...and drawn identically with culling off.
+    let no_cull = Material { cull_back: false, ..mat }
+    assert draw_tri_screen_in(mut fb, mut zb, viewport_new(w, w), a, c, b, no_cull, tex_none()) == 1u32
+    assert count_color_small(fb, white) == 66u32
+    // Degenerate (collinear / duplicate points) and off-screen
+    // triangles draw nothing and never trap.
+    fill_small(mut fb, sentinel)
+    let d1 = screen_vertex(3.5, 3.5, 0.0, white)
+    let d2 = screen_vertex(7.5, 7.5, 0.0, white)
+    let d3 = screen_vertex(11.5, 11.5, 0.0, white)
+    assert draw_tri_screen_in(mut fb, mut zb, viewport_new(w, w), d1, d2, d3, no_cull, tex_none()) == 0u32
+    let far1 = screen_vertex(-100.0, -100.0, 0.0, white)
+    let far2 = screen_vertex(-100.0, -90.0, 0.0, white)
+    let far3 = screen_vertex(-90.0, -100.0, 0.0, white)
+    assert draw_tri_screen_in(mut fb, mut zb, viewport_new(w, w), far1, far2, far3, no_cull, tex_none()) == 0u32
+    let bad_w = screen_vertex_persp(2.5, 2.5, 0.0, 0.0, 0.0, 0.0, white)
+    assert draw_tri_screen_in(mut fb, mut zb, viewport_new(w, w), bad_w, b, c, no_cull, tex_none()) == 0u32
+    assert count_color_small(fb, white) == 0u32
+    // Guard: a depth-tested draw with a too-short z-buffer draws nothing.
+    let short_zb = Vec.filled<f32>(4u64, 0.0)
+    let depth_mat = Material { depth_test: DEPTH_LESS, depth_write: true, ..mat }
+    assert draw_tri_screen_in(mut fb, mut short_zb, viewport_new(w, w), a, b, c, depth_mat, tex_none()) == 0u32
+    assert count_color_small(fb, white) == 0u32
+}
+
+test "r3d quad shared edge is drawn exactly once (top-left)" {
+    let w = 16
+    let fb = Vec.filled<u32>(256u64, 0u32)
+    let zb = Vec.filled<f32>(0u64, 0.0)
+    let black = gh.draw.rgb(0u32, 0u32, 0u32)
+    let white = 0xffffffffu32
+    fill_small(mut fb, black)
+    // Alpha-blended quad: a double-drawn diagonal pixel would show
+    // up brighter than the single-blend colour.
+    let mat = Material { blend: BLEND_ALPHA, depth_test: DEPTH_NONE, depth_write: false, cull_back: true, tint: 0xffffffffu32, alpha: 128u32, tex_filter: FILTER_NEAREST, tex_wrap: WRAP_CLAMP, alpha_test: 0u32, has_texture: false, tex_id: 0u32 }
+    let tl = screen_vertex(2.5, 2.5, 0.0, white)
+    let bl = screen_vertex(2.5, 13.5, 0.0, white)
+    let br = screen_vertex(13.5, 13.5, 0.0, white)
+    let tr = screen_vertex(13.5, 2.5, 0.0, white)
+    // Winding (tl, bl, br) / (tl, br, tr) is front-facing here.
+    let drawn = draw_quad_screen_in(mut fb, mut zb, viewport_new(w, w), tl, bl, br, tr, mat, tex_none())
+    assert drawn == 2u32
+    let blended = gh.draw.blend_px(black, white, 128u32)
+    // The rectangle covers pixel centres x,y in 2..12 (11x11 = 121):
+    // top/left boundaries included, bottom/right excluded.
+    let covered = 0u32
+    for y in 0i32..16i32 {
+        for x in 0i32..16i32 {
+            if small_fb_at(fb, w, x, y) == blended { covered += 1u32 }
+        }
+    }
+    assert covered == 121u32
+    // Diagonal pixel, and a doubly-blended colour must not appear.
+    assert small_fb_at(fb, w, 5, 5) == blended
+    assert small_fb_at(fb, w, 12, 12) == blended
+    let double_blended = gh.draw.blend_px(blended, white, 128u32)
+    assert count_color_small(fb, double_blended) == 0u32
+    assert small_fb_at(fb, w, 2, 2) == blended
+    assert small_fb_at(fb, w, 13, 13) == black
+}
+
+test "r3d spans match the edge test and shared edges are watertight" {
+    let w = 64
+    let fb = Vec.filled<u32>(4096u64, 0u32)
+    let zb = Vec.filled<f32>(0u64, 0.0)
+    let mat = Material { depth_test: DEPTH_NONE, depth_write: false, cull_back: false, blend: BLEND_ADDITIVE, ..material_default() }
+    let one = 0xff000001u32
+    let seed = 12345u64
+    let tested = 0u32
+    for _trial in 0..200u64 {
+        // A convex quad split on its diagonal, on a quarter-pixel
+        // grid so centres often land exactly on edges.
+        let px: [f32; 4] = [0.0f32; 4]
+        let py: [f32; 4] = [0.0f32; 4]
+        for i in 0..4u64 {
+            seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+            let dx = ((seed >> 8u64) % 112u64).to_f32() * 0.25
+            seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+            let dy = ((seed >> 8u64) % 112u64).to_f32() * 0.25
+            px[i] = if i == 1u64 || i == 2u64 { 33.0 + dx } else { dx }
+            py[i] = if i >= 2u64 { 33.0 + dy } else { dy }
+        }
+        fill_small(mut fb, 0xff000000u32)
+        let v0 = screen_vertex(px[0], py[0], 0.0, one)
+        let v1 = screen_vertex(px[1], py[1], 0.0, one)
+        let v2 = screen_vertex(px[2], py[2], 0.0, one)
+        let v3 = screen_vertex(px[3], py[3], 0.0, one)
+        // Half-plane membership below needs a convex quad: every
+        // corner turns the same way.
+        let turns: [f32; 4] = [0.0f32; 4]
+        for i in 0..4u64 {
+            let n = (i + 1u64) % 4u64
+            let m = (i + 2u64) % 4u64
+            turns[i] = (px[n] - px[i]) * (py[m] - py[i]) - (py[n] - py[i]) * (px[m] - px[i])
+        }
+        let s1 = turns[0]
+        let convex = (turns[0] > 0.0 && turns[1] > 0.0 && turns[2] > 0.0 && turns[3] > 0.0) || (turns[0] < 0.0 && turns[1] < 0.0 && turns[2] < 0.0 && turns[3] < 0.0)
+        if !convex { continue }
+        tested += 1u32
+        draw_quad_screen_in(mut fb, mut zb, viewport_new(w, w), v0, v1, v2, v3, mat, tex_none())
+        for y in 0i32..w {
+            for x in 0i32..w {
+                let cx = x.to_f32() + 0.5
+                let cy = y.to_f32() + 0.5
+                // Never drawn twice; strictly inside pixels drawn once.
+                let got = small_fb_at(fb, w, x, y)
+                assert got == 0xff000000u32 || got == one
+                let inside = true
+                let outside = false
+                for i in 0..4u64 {
+                    let n = (i + 1u64) % 4u64
+                    let e = (px[n] - px[i]) * (cy - py[i]) - (py[n] - py[i]) * (cx - px[i])
+                    let f = if s1 > 0.0 { e } else { -e }
+                    if f <= 0.0 { inside = false }
+                    if f < 0.0 { outside = true }
+                }
+                if inside { assert got == one }
+                if outside { assert got == 0xff000000u32 }
+            }
+        }
+    }
+    assert tested > 100u32
+}
+
+/// Largest channel difference between two packed colours.
+fn color_gap(a: u32, b: u32) -> u32 {
+    let gap = 0u32
+    for k in 0..4u32 {
+        let x = (a >> (k * 8u32)) & 255u32
+        let y = (b >> (k * 8u32)) & 255u32
+        gap = std.num.max(gap, if x > y { x - y } else { y - x })
+    }
+    gap
+}
+
+test "r3d specialised textured loops match the reference loop" {
+    let w = 48
+    let n = 2304u64
+    let fb = Vec.filled<u32>(n, 0u32)
+    let want = Vec.filled<u32>(n, 0u32)
+    let zb = Vec.filled<f32>(n, 0.0)
+    let zwant = Vec.filled<f32>(n, 0.0)
+    let data = Vec.filled<u8>(1024u64 + 256u64, 0u8)
+    let seed = 99u64
+    for i in 0..data.len() {
+        seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+        data[i] = ((seed >> 8u64) % 256u64).to_u8()
+        // Plenty of fully transparent palette entries.
+        if i < 1024u64 && i % 4u64 == 3u64 && i % 32u64 < 16u64 { data[i] = 0u8 }
+    }
+    let painted = 0u32
+    let off = 0u32
+    let blends: [u32; 4] = [BLEND_OPAQUE, BLEND_ALPHA, BLEND_ADDITIVE, BLEND_MASKED]
+    for trial in 0..240u64 {
+        let v: [ScreenVertex; 3] = [screen_vertex(0.0, 0.0, 0.0, 0u32); 3]
+        for i in 0..3u64 {
+            let r: [u64; 8] = [0u64; 8]
+            for k in 0..8u64 {
+                seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+                r[k] = seed >> 7u64
+            }
+            let color = if trial % 3u64 == 0u64 { 0xffc0e0ffu32 } else { r[7].to_u32() | 0x40000000u32 }
+            // One triangle in four has perspective, gentle enough for
+            // straight 8-pixel runs to stay close to the exact divide.
+            let invw = if trial % 4u64 == 3u64 { 0.98 + (r[3] % 100u64).to_f32() * 0.0004 } else { 1.0 }
+            v[i] = screen_vertex_persp((r[0] % 640u64).to_f32() * 0.1 - 8.0, (r[1] % 640u64).to_f32() * 0.1 - 8.0, (r[2] % 100u64).to_f32() * 0.01, invw, (r[4] % 800u64).to_f32() * 0.01 - 4.0, (r[5] % 800u64).to_f32() * 0.01 - 4.0, color)
+        }
+        // 16x16 (mask wrap) and 16x12 (general wrap), RGBA palette.
+        let tex = tex_none()
+        tex_indexed_into(mut tex, data, 16u32, if trial % 2u64 == 0u64 { 16u32 } else { 12u32 }, 1024u64, 4u32)
+        assert tex_fast_layout(tex)
+        let mat = Material {
+            blend: blends[(trial / 2u64) % 4u64],
+            tex_filter: ((trial / 8u64) % 3u64).to_u32(),
+            tex_wrap: ((trial / 24u64) % 3u64).to_u32(),
+            depth_test: if trial % 5u64 == 0u64 { DEPTH_LEQUAL } else { DEPTH_LESS },
+            depth_write: trial % 7u64 != 0u64,
+            cull_back: false,
+            tint: 0xfff0ff80u32,
+            alpha: if trial % 4u64 == 0u64 { 255u32 } else { 200u32 },
+            has_texture: true,
+            alpha_test: 0u32,
+            tex_id: 0u32,
+        }
+        for i in 0..n {
+            fb[i] = 0xff336699u32
+            want[i] = 0xff336699u32
+            zb[i] = 0.5
+            zwant[i] = 0.5
+        }
+        raster_tri_in(mut fb, mut zb, viewport_new(w, w), v[0], v[1], v[2], mat, tex, false)
+        raster_tri_in(mut want, mut zwant, viewport_new(w, w), v[0], v[1], v[2], mat, tex, true)
+        for i in 0..n {
+            // Depth is exact. Colours are fixed point: a step of rounding,
+            // and now and then a neighbouring texel at an edge.
+            if zb[i] != zwant[i] { off += 1u32 }
+            if want[i] != 0xff336699u32 { painted += 1u32 }
+            if color_gap(fb[i], want[i]) > 6u32 { off += 1u32 }
+        }
+    }
+    assert painted > 10000u32
+    assert off * 100u32 < painted
+}
+
+test "r3d z-buffer ordering and depth modes" {
+    assert depth_passes(DEPTH_LESS, 0.4, 0.5)
+    assert !depth_passes(DEPTH_LESS, 0.5, 0.5)
+    assert depth_passes(DEPTH_LEQUAL, 0.5, 0.5)
+    assert depth_passes(DEPTH_GREATER, 0.6, 0.5)
+    assert !depth_passes(DEPTH_GREATER, 0.4, 0.5)
+    assert depth_passes(DEPTH_GEQUAL, 0.5, 0.5)
+    assert depth_passes(DEPTH_ALWAYS, 99.0, -99.0)
+    assert depth_passes(DEPTH_NONE, 99.0, -99.0)
+    assert depth_clear_value(DEPTH_LESS) == std.f32.MAX
+    assert depth_clear_value(DEPTH_GREATER) == -std.f32.MAX
+    let w = 16
+    let fb = Vec.filled<u32>(256u64, 0u32)
+    let zb = Vec.filled<f32>(256u64, 0.0)
+    let sentinel = gh.draw.rgb(255u32, 0u32, 255u32)
+    let red = gh.draw.rgb(255u32, 0u32, 0u32)
+    let blue = gh.draw.rgb(0u32, 0u32, 255u32)
+    let mat = Material { blend: BLEND_OPAQUE, depth_test: DEPTH_LESS, depth_write: true, cull_back: false, tint: 0xffffffffu32, alpha: 255u32, tex_filter: FILTER_NEAREST, tex_wrap: WRAP_CLAMP, alpha_test: 0u32, has_texture: false, tex_id: 0u32 }
+    let near_a = screen_vertex(2.5, 2.5, 0.0, red)
+    let near_b = screen_vertex(2.5, 13.5, 0.0, red)
+    let near_c = screen_vertex(13.5, 2.5, 0.0, red)
+    let far_a = screen_vertex(2.5, 2.5, 0.5, blue)
+    let far_b = screen_vertex(2.5, 13.5, 0.5, blue)
+    let far_c = screen_vertex(13.5, 2.5, 0.5, blue)
+    // Far first, then near: near wins where they overlap.
+    fill_small(mut fb, sentinel)
+    fill_small_z(mut zb)
+    draw_tri_screen_in(mut fb, mut zb, viewport_new(w, w), far_a, far_b, far_c, mat, tex_none())
+    draw_tri_screen_in(mut fb, mut zb, viewport_new(w, w), near_a, near_b, near_c, mat, tex_none())
+    assert small_fb_at(fb, w, 4, 4) == red
+    // Near first, then far: far still loses (depth test, not order).
+    fill_small(mut fb, sentinel)
+    fill_small_z(mut zb)
+    draw_tri_screen_in(mut fb, mut zb, viewport_new(w, w), near_a, near_b, near_c, mat, tex_none())
+    draw_tri_screen_in(mut fb, mut zb, viewport_new(w, w), far_a, far_b, far_c, mat, tex_none())
+    assert small_fb_at(fb, w, 4, 4) == red
+    assert zb[(4 * w + 4).to_u64()] == 0.0
+    // DEPTH_NONE (layered UI): the later draw always wins, and a
+    // nonsensical "far" depth is ignored.
+    let ui_mat = Material { depth_test: DEPTH_NONE, depth_write: false, ..mat }
+    let ui_far = screen_vertex(2.5, 2.5, 999.0, blue)
+    let ui_far_b = screen_vertex(2.5, 13.5, 999.0, blue)
+    let ui_far_c = screen_vertex(13.5, 2.5, 999.0, blue)
+    draw_tri_screen_in(mut fb, mut zb, viewport_new(w, w), ui_far, ui_far_b, ui_far_c, ui_mat, tex_none())
+    assert small_fb_at(fb, w, 4, 4) == blue
+    // Reversed (GREATER) depth with a matching clear: the farther
+    // fragment wins.
+    fill_small(mut fb, sentinel)
+    clear_depth_for_in(mut zb, DEPTH_GREATER)
+    let greater_mat = Material { depth_test: DEPTH_GREATER, ..mat }
+    draw_tri_screen_in(mut fb, mut zb, viewport_new(w, w), near_a, near_b, near_c, greater_mat, tex_none())
+    draw_tri_screen_in(mut fb, mut zb, viewport_new(w, w), far_a, far_b, far_c, greater_mat, tex_none())
+    assert small_fb_at(fb, w, 4, 4) == blue
+    // depth_write = false: a nearer transparent pass must not block
+    // a later opaque pass at a greater depth.
+    fill_small(mut fb, sentinel)
+    fill_small_z(mut zb)
+    let no_write = Material { depth_write: false, ..mat }
+    draw_tri_screen_in(mut fb, mut zb, viewport_new(w, w), near_a, near_b, near_c, no_write, tex_none())
+    draw_tri_screen_in(mut fb, mut zb, viewport_new(w, w), far_a, far_b, far_c, mat, tex_none())
+    assert small_fb_at(fb, w, 4, 4) == blue
+}
+
+test "r3d texture sampling nearest bilinear wrap and texel guards" {
+    // 2x2 RGBA8: TL red, TR green, BL blue, BR white-ish (200s).
+    let teximg = Vec.filled<u8>(16u64, 0u8)
+    teximg[0] = 255u8
+    teximg[3] = 255u8
+    teximg[4] = 0u8
+    teximg[5] = 255u8
+    teximg[7] = 255u8
+    teximg[8] = 0u8
+    teximg[10] = 255u8
+    teximg[11] = 255u8
+    teximg[12] = 200u8
+    teximg[13] = 210u8
+    teximg[14] = 220u8
+    teximg[15] = 255u8
+    let tex = tex_none()
+    tex_rgba8_into(mut tex, teximg, 2u32, 2u32)
+    assert tex_is_valid(tex)
+    assert texel_at(tex, 0, 0) == gh.draw.rgb(255u32, 0u32, 0u32)
+    assert texel_at(tex, 1, 0) == gh.draw.rgb(0u32, 255u32, 0u32)
+    assert texel_at(tex, 0, 1) == gh.draw.rgb(0u32, 0u32, 255u32)
+    // Nearest: quadrant UVs, clamped edges.
+    assert sample_uv(tex, 0.1, 0.1, FILTER_NEAREST, WRAP_CLAMP) == gh.draw.rgb(255u32, 0u32, 0u32)
+    assert sample_uv(tex, 0.9, 0.1, FILTER_NEAREST, WRAP_CLAMP) == gh.draw.rgb(0u32, 255u32, 0u32)
+    assert sample_uv(tex, 0.1, 0.9, FILTER_NEAREST, WRAP_CLAMP) == gh.draw.rgb(0u32, 0u32, 255u32)
+    assert sample_uv(tex, 1.0, 1.0, FILTER_NEAREST, WRAP_CLAMP) == texel_at(tex, 1, 1)
+    assert sample_uv(tex, 5.0, -5.0, FILTER_NEAREST, WRAP_CLAMP) == gh.draw.rgb(0u32, 255u32, 0u32)
+    // Repeat wraps in both directions; mirror folds.
+    assert sample_uv(tex, 1.25, 0.1, FILTER_NEAREST, WRAP_REPEAT) == gh.draw.rgb(255u32, 0u32, 0u32)
+    assert sample_uv(tex, -0.25, 0.1, FILTER_NEAREST, WRAP_REPEAT) == gh.draw.rgb(0u32, 255u32, 0u32)
+    assert sample_uv(tex, 1.25, 0.1, FILTER_NEAREST, WRAP_MIRROR) == gh.draw.rgb(0u32, 255u32, 0u32)
+    assert sample_uv(tex, 1.75, 0.1, FILTER_NEAREST, WRAP_MIRROR) == gh.draw.rgb(255u32, 0u32, 0u32)
+    assert approx(wrap_coord(2.25, WRAP_REPEAT), 0.25, 0.0001)
+    assert approx(wrap_coord(-0.25, WRAP_REPEAT), 0.75, 0.0001)
+    assert approx(wrap_coord(1.25, WRAP_MIRROR), 0.75, 0.0001)
+    assert approx(wrap_coord(1.75, WRAP_MIRROR), 0.25, 0.0001)
+    assert approx(wrap_coord(-0.25, WRAP_MIRROR), 0.25, 0.0001)
+    assert approx(wrap_coord(9.0, WRAP_CLAMP), 1.0, 0.0001)
+    assert wrap_texel(-1, 4, WRAP_REPEAT) == 3
+    assert wrap_texel(-5, 4, WRAP_REPEAT) == 3
+    assert wrap_texel(4, 4, WRAP_REPEAT) == 0
+    assert wrap_texel(99, 4, WRAP_CLAMP) == 3
+    assert wrap_texel(-99, 4, WRAP_CLAMP) == 0
+    assert wrap_texel(4, 4, WRAP_MIRROR) == 3
+    assert wrap_texel(5, 4, WRAP_MIRROR) == 2
+    assert wrap_texel(-1, 4, WRAP_MIRROR) == 0
+    assert wrap_texel(3, 0, WRAP_REPEAT) == 0
+    // Bilinear at the centre averages all four texels.
+    let centre = sample_uv(tex, 0.5, 0.5, FILTER_BILINEAR, WRAP_CLAMP)
+    let (cr, cg, cb, ca) = color_channels(centre)
+    assert cr >= 110u32 && cr <= 125u32
+    assert cg >= 115u32 && cg <= 130u32
+    assert cb >= 115u32 && cb <= 130u32
+    assert ca == 255u32
+    // Bilinear at a texel centre returns that texel exactly.
+    assert sample_uv(tex, 0.25, 0.25, FILTER_BILINEAR, WRAP_CLAMP) == gh.draw.rgb(255u32, 0u32, 0u32)
+    // Guards: invalid texture and out-of-bounds texels read as 0.
+    assert texel_at(tex_none(), 0, 0) == 0u32
+    assert texel_at(tex, 2, 0) == 0u32
+    assert texel_at(tex, 0, -1) == 0u32
+    assert sample_uv(tex_none(), 0.5, 0.5, FILTER_NEAREST, WRAP_CLAMP) == 0u32
+    // Indexed palette texture with a tiny palette (the milo core):
+    // entry 0 = (10,20,30,255), entry 1 = (200,100,50,128).
+    let pal = Vec.filled<u8>(8u64, 0u8)
+    pal[0] = 10u8
+    pal[1] = 20u8
+    pal[2] = 30u8
+    pal[3] = 255u8
+    pal[4] = 200u8
+    pal[5] = 100u8
+    pal[6] = 50u8
+    pal[7] = 128u8
+    let idxdata = Vec.filled<u8>(12u64, 0u8)
+    for i in 0..8u64 {
+        idxdata[i] = pal[i]
+    }
+    idxdata[8] = 0u8
+    idxdata[9] = 1u8
+    idxdata[10] = 1u8
+    idxdata[11] = 0u8
+    let itex = tex_none()
+    tex_indexed_into(mut itex, idxdata, 2u32, 2u32, 8u64, 4u32)
+    assert itex.format == TEX_INDEXED_RGBA
+    assert texel_at(itex, 0, 0) == (255u32 << 24u32) | gh.draw.rgb(10u32, 20u32, 30u32) & 0x00ffffffu32
+    assert texel_at(itex, 1, 0) == (128u32 << 24u32) | gh.draw.rgb(200u32, 100u32, 50u32) & 0x00ffffffu32
+    assert sample_uv(itex, 0.9, 0.9, FILTER_NEAREST, WRAP_CLAMP) == texel_at(itex, 0, 0)
+    // RGB palette stride form is opaque.
+    let rgbdata = Vec.filled<u8>(7u64, 0u8)
+    rgbdata[0] = 1u8
+    rgbdata[1] = 2u8
+    rgbdata[2] = 3u8
+    rgbdata[3] = 0u8
+    rgbdata[4] = 9u8
+    rgbdata[5] = 9u8
+    rgbdata[6] = 9u8
+    let rtex = tex_none()
+    tex_indexed_into(mut rtex, rgbdata, 2u32, 2u32, 3u64, 3u32)
+    assert rtex.format == TEX_INDEXED_RGB
+    assert texel_at(rtex, 3, 3) == 0u32
+    assert texel_at(rtex, 0, 0) == gh.draw.rgb(1u32, 2u32, 3u32)
+}
+
+test "r3d milo texture view from a synthetic record buffer" {
+    // Real record 0 at its real offset (0), in a buffer sized to
+    // exactly that record -- no full milo_art needed.
+    let stride = milo_art_meta.TEX_STRIDES[0u64]
+    let art = Vec.filled<u8>(stride, 0u8)
+    let w = milo_art_meta.TEX_WIDTHS[0u64].to_u64()
+    // Palette 1 = opaque (10,20,30); palette 2 = half alpha.
+    art[4] = 10u8
+    art[5] = 20u8
+    art[6] = 30u8
+    art[7] = 255u8
+    art[8] = 200u8
+    art[9] = 100u8
+    art[10] = 50u8
+    art[11] = 128u8
+    for i in 0..(stride - 1024u64) {
+        art[1024u64 + i] = 1u8
+    }
+    art[1024u64 + (w - 1u64)] = 2u8
+    let tex = tex_none()
+    tex_milo_in_into(mut tex, art, 0u32)
+    assert tex_is_valid(tex)
+    assert tex.w == milo_art_meta.TEX_WIDTHS[0u64]
+    assert tex.format == TEX_INDEXED_RGBA
+    assert texel_at(tex, 0, 0) == (255u32 << 24u32) | gh.draw.rgb(10u32, 20u32, 30u32) & 0x00ffffffu32
+    assert texel_at(tex, tex.w.to_i32() - 1, 0) == (128u32 << 24u32) | gh.draw.rgb(200u32, 100u32, 50u32) & 0x00ffffffu32
+    // Bad index / short buffer leave an invalid texture.
+    let bad = tex_none()
+    tex_milo_in_into(mut bad, art, 9999u32)
+    assert !tex_is_valid(bad)
+    let short_art = Vec.filled<u8>(64u64, 0u8)
+    let short_tex = tex_none()
+    tex_milo_in_into(mut short_tex, short_art, 0u32)
+    assert !tex_is_valid(short_tex)
+}
+
+test "r3d perspective-correct UV interpolation on a screen triangle" {
+    // 8x1 texture whose red channel encodes the texel column.
+    let teximg = Vec.filled<u8>(32u64, 0u8)
+    for x in 0..8u64 {
+        teximg[x * 4u64] = (x * 30u64).to_u8()
+        teximg[x * 4u64 + 3u64] = 255u8
+    }
+    let tex = tex_none()
+    tex_rgba8_into(mut tex, teximg, 8u32, 1u32)
+    let w = 32
+    let fb = Vec.filled<u32>(512u64, 0u32)
+    let zb = Vec.filled<f32>(0u64, 0.0)
+    let sentinel = gh.draw.rgb(255u32, 0u32, 255u32)
+    fill_small(mut fb, sentinel)
+    let mat = Material { blend: BLEND_OPAQUE, depth_test: DEPTH_NONE, depth_write: false, cull_back: true, tint: 0xffffffffu32, alpha: 255u32, tex_filter: FILTER_NEAREST, tex_wrap: WRAP_CLAMP, alpha_test: 0u32, has_texture: true, tex_id: 0u32 }
+    // P0 near (invw 1) uv(0,0); P1 bottom-left far (invw 0.25)
+    // uv(0,1); P2 near uv(1,0). At pixel (10,5) the screen-space
+    // barycentric weights are ~(0.328, 0.344, 0.328): linear u is
+    // 0.328 (texel 2), perspective-correct u is 0.442 (texel 3).
+    let p0 = screen_vertex_persp(0.5, 0.5, -0.5, 1.0, 0.0, 0.0, 0xffffffffu32)
+    let p1 = screen_vertex_persp(0.5, 15.5, 0.5, 0.25, 0.0, 1.0, 0xffffffffu32)
+    let p2 = screen_vertex_persp(31.5, 0.5, -0.5, 1.0, 1.0, 0.0, 0xffffffffu32)
+    assert draw_tri_screen_in(mut fb, mut zb, viewport_new(w, 16), p0, p1, p2, mat, tex) == 1u32
+    let centre = small_fb_at(fb, w, 10, 5)
+    assert (centre & 255u32) == 90u32
+    // Near the top edge (mostly P0/P2, both near) u is ~x/32 here.
+    let (top_r, _top_g, _top_b, _top_a) = color_channels(small_fb_at(fb, w, 20, 0))
+    assert top_r == 150u32 || top_r == 180u32
+}
+
+test "r3d blend modes alpha additive masked multiply and tint" {
+    let w = 16
+    let fb = Vec.filled<u32>(256u64, 0u32)
+    let zb = Vec.filled<f32>(0u64, 0.0)
+    let sentinel = gh.draw.rgb(255u32, 0u32, 255u32)
+    let red = pack_color_a(255u32, 0u32, 0u32, 255u32)
+    let red_half = pack_color_a(255u32, 0u32, 0u32, 100u32)
+    let white = 0xffffffffu32
+    let vp = viewport_new(w, w)
+    let a = screen_vertex(2.5, 2.5, 0.0, red)
+    let b = screen_vertex(2.5, 13.5, 0.0, red)
+    let c = screen_vertex(13.5, 2.5, 0.0, red)
+    let base = Material { blend: BLEND_OPAQUE, depth_test: DEPTH_NONE, depth_write: false, cull_back: false, tint: 0xffffffffu32, alpha: 255u32, tex_filter: FILTER_NEAREST, tex_wrap: WRAP_CLAMP, alpha_test: 0u32, has_texture: false, tex_id: 0u32 }
+    // Material constructors carry the documented defaults.
+    assert material_textured(7u32).has_texture && material_textured(7u32).tex_id == 7u32 && material_textured(7u32).blend == BLEND_OPAQUE
+    assert material_alpha(3u32).blend == BLEND_ALPHA && !material_alpha(3u32).depth_write && !material_alpha(3u32).cull_back
+    assert material_additive(3u32).blend == BLEND_ADDITIVE && !material_additive(3u32).depth_write
+    assert material_masked(3u32, 200u32).blend == BLEND_MASKED && material_masked(3u32, 200u32).alpha_test == 200u32
+    assert material_masked(3u32, 999u32).alpha_test == 255u32
+    assert material_overlay().depth_test == DEPTH_NONE && !material_overlay().depth_write && material_overlay().blend == BLEND_ALPHA
+    assert material_opaque().tint == 0xffffffffu32 && material_opaque().depth_test == DEPTH_LESS && material_opaque().cull_back
+    // Alpha blend at material alpha 128 over the sentinel.
+    fill_small(mut fb, sentinel)
+    let alpha_mat = Material { blend: BLEND_ALPHA, alpha: 128u32, ..base }
+    draw_tri_screen_in(mut fb, mut zb, vp, a, b, c, alpha_mat, tex_none())
+    assert small_fb_at(fb, w, 4, 4) == gh.draw.blend_px(sentinel, gh.draw.rgb(255u32, 0u32, 0u32), 128u32)
+    assert small_fb_at(fb, w, 15, 15) == sentinel
+    // Additive saturation over mid-grey.
+    let grey = gh.draw.rgb(100u32, 100u32, 100u32)
+    fill_small(mut fb, grey)
+    let add_mat = Material { blend: BLEND_ADDITIVE, ..base }
+    draw_tri_screen_in(mut fb, mut zb, vp, a, b, c, add_mat, tex_none())
+    assert small_fb_at(fb, w, 4, 4) == gh.draw.rgb(255u32, 100u32, 100u32)
+    // Masked: vertex alpha 100 < cutoff 128 discards; the same tri
+    // with opaque blend ignores alpha entirely (unlit colour path).
+    let a_half = screen_vertex(2.5, 2.5, 0.0, red_half)
+    let b_half = screen_vertex(2.5, 13.5, 0.0, red_half)
+    let c_half = screen_vertex(13.5, 2.5, 0.0, red_half)
+    fill_small(mut fb, sentinel)
+    let masked = Material { blend: BLEND_MASKED, alpha_test: 128u32, ..base }
+    draw_tri_screen_in(mut fb, mut zb, vp, a_half, b_half, c_half, masked, tex_none())
+    assert small_fb_at(fb, w, 4, 4) == sentinel
+    let masked_default = Material { blend: BLEND_MASKED, ..base }
+    draw_tri_screen_in(mut fb, mut zb, vp, a_half, b_half, c_half, masked_default, tex_none())
+    assert small_fb_at(fb, w, 4, 4) == sentinel
+    fill_small(mut fb, sentinel)
+    draw_tri_screen_in(mut fb, mut zb, vp, a_half, b_half, c_half, base, tex_none())
+    assert small_fb_at(fb, w, 4, 4) == gh.draw.rgb(255u32, 0u32, 0u32)
+    // Alpha-test on an otherwise opaque material behaves as cutout.
+    fill_small(mut fb, sentinel)
+    let cutout = Material { alpha_test: 128u32, ..base }
+    draw_tri_screen_in(mut fb, mut zb, vp, a_half, b_half, c_half, cutout, tex_none())
+    assert small_fb_at(fb, w, 4, 4) == sentinel
+    draw_tri_screen_in(mut fb, mut zb, vp, a, b, c, cutout, tex_none())
+    assert small_fb_at(fb, w, 4, 4) == gh.draw.rgb(255u32, 0u32, 0u32)
+    // Multiply blend: grey 128 over white sentinel halves it.
+    fill_small(mut fb, white)
+    let mul_mat = Material { blend: BLEND_MULTIPLY, ..base }
+    let half_grey = screen_vertex(2.5, 2.5, 0.0, pack_color_a(128u32, 128u32, 128u32, 255u32))
+    let half_grey_b = screen_vertex(2.5, 13.5, 0.0, pack_color_a(128u32, 128u32, 128u32, 255u32))
+    let half_grey_c = screen_vertex(13.5, 2.5, 0.0, pack_color_a(128u32, 128u32, 128u32, 255u32))
+    draw_tri_screen_in(mut fb, mut zb, vp, half_grey, half_grey_b, half_grey_c, mul_mat, tex_none())
+    assert small_fb_at(fb, w, 4, 4) == gh.draw.rgb(128u32, 128u32, 128u32)
+    // Tint multiply on textured white: red tint keeps only red,
+    // and a green vertex colour over the same white texel is green.
+    let whiteraw = Vec.filled<u8>(4u64, 0u8)
+    whiteraw[0] = 255u8
+    whiteraw[1] = 255u8
+    whiteraw[2] = 255u8
+    whiteraw[3] = 255u8
+    let wtex = tex_none()
+    tex_rgba8_into(mut wtex, whiteraw, 1u32, 1u32)
+    fill_small(mut fb, sentinel)
+    let tinted = Material { tint: gh.draw.rgb(255u32, 0u32, 0u32), has_texture: true, ..base }
+    let wa = screen_vertex_uv(2.5, 2.5, 0.0, 0.5, 0.5, white)
+    let wb = screen_vertex_uv(2.5, 13.5, 0.0, 0.5, 0.5, white)
+    let wc = screen_vertex_uv(13.5, 2.5, 0.0, 0.5, 0.5, white)
+    draw_tri_screen_in(mut fb, mut zb, vp, wa, wb, wc, tinted, wtex)
+    assert small_fb_at(fb, w, 4, 4) == gh.draw.rgb(255u32, 0u32, 0u32)
+    fill_small(mut fb, sentinel)
+    let green = pack_color_a(0u32, 255u32, 0u32, 255u32)
+    let ga = screen_vertex_uv(2.5, 2.5, 0.0, 0.5, 0.5, green)
+    let gb = screen_vertex_uv(2.5, 13.5, 0.0, 0.5, 0.5, green)
+    let gc = screen_vertex_uv(13.5, 2.5, 0.0, 0.5, 0.5, green)
+    draw_tri_screen_in(mut fb, mut zb, vp, ga, gb, gc, base_textured(), wtex)
+    assert small_fb_at(fb, w, 4, 4) == gh.draw.rgb(0u32, 255u32, 0u32)
+}
+
+test "r3d mask-solid filter tints black-mask texels by material tint" {
+    // Black RGB texel with alpha 128: FILTER_MASK_SOLID replaces the RGB
+    // with white so tint*vertex (here cyan tint, white vertex) becomes the
+    // foreground at half coverage; plain nearest keeps the black texel.
+    let w = 16
+    let fb = Vec.filled<u32>(256u64, 0u32)
+    let zb = Vec.filled<f32>(0u64, 0.0)
+    let sentinel = gh.draw.rgb(255u32, 0u32, 255u32)
+    let raw = Vec.filled<u8>(4u64, 0u8)
+    raw[3] = 128u8
+    let tex = tex_none()
+    tex_rgba8_into(mut tex, raw, 1u32, 1u32)
+    let vp = viewport_new(w, w)
+    let a = screen_vertex_uv(2.5, 2.5, 0.0, 0.5, 0.5, 0xffffffffu32)
+    let b = screen_vertex_uv(2.5, 13.5, 0.0, 0.5, 0.5, 0xffffffffu32)
+    let c = screen_vertex_uv(13.5, 2.5, 0.0, 0.5, 0.5, 0xffffffffu32)
+    let cyan = gh.draw.rgb(0u32, 191u32, 255u32)
+    let base = Material { blend: BLEND_ALPHA, depth_test: DEPTH_NONE, depth_write: false, cull_back: false, tint: cyan, alpha: 255u32, tex_filter: FILTER_NEAREST, tex_wrap: WRAP_CLAMP, alpha_test: 0u32, has_texture: true, tex_id: 0u32 }
+    fill_small(mut fb, sentinel)
+    draw_tri_screen_in(mut fb, mut zb, vp, a, b, c, base, tex)
+    assert small_fb_at(fb, w, 4, 4) == gh.draw.blend_px(sentinel, gh.draw.rgb(0u32, 0u32, 0u32), 128u32)
+    fill_small(mut fb, sentinel)
+    let masked = Material { tex_filter: FILTER_MASK_SOLID, ..base }
+    draw_tri_screen_in(mut fb, mut zb, vp, a, b, c, masked, tex)
+    assert small_fb_at(fb, w, 4, 4) == gh.draw.blend_px(sentinel, cyan, 128u32)
+    assert FILTER_MASK_SOLID != FILTER_NEAREST && FILTER_MASK_SOLID != FILTER_BILINEAR
+    // sample_uv still treats the mask filter as nearest sampling.
+    assert sample_uv(tex, 0.5, 0.5, FILTER_MASK_SOLID, WRAP_CLAMP) == texel_at(tex, 0, 0)
+}
+
+fn base_textured() -> Material {
+    Material { blend: BLEND_OPAQUE, depth_test: DEPTH_NONE, depth_write: false, cull_back: false, tint: 0xffffffffu32, alpha: 255u32, tex_filter: FILTER_NEAREST, tex_wrap: WRAP_CLAMP, alpha_test: 0u32, has_texture: true, tex_id: 0u32 }
+}
+
+test "r3d gouraud vertex colour interpolation" {
+    let w = 16
+    let fb = Vec.filled<u32>(256u64, 0u32)
+    let zb = Vec.filled<f32>(0u64, 0.0)
+    let sentinel = gh.draw.rgb(255u32, 0u32, 255u32)
+    fill_small(mut fb, sentinel)
+    let mat = Material { blend: BLEND_OPAQUE, depth_test: DEPTH_NONE, depth_write: false, cull_back: true, tint: 0xffffffffu32, alpha: 255u32, tex_filter: FILTER_NEAREST, tex_wrap: WRAP_CLAMP, alpha_test: 0u32, has_texture: false, tex_id: 0u32 }
+    let red = pack_color_a(255u32, 0u32, 0u32, 255u32)
+    let green = pack_color_a(0u32, 255u32, 0u32, 255u32)
+    let blue = pack_color_a(0u32, 0u32, 255u32, 255u32)
+    let a = screen_vertex(2.5, 2.5, 0.0, red)
+    let b = screen_vertex(2.5, 13.5, 0.0, green)
+    let c = screen_vertex(13.5, 2.5, 0.0, blue)
+    draw_tri_screen_in(mut fb, mut zb, viewport_new(w, w), a, b, c, mat, tex_none())
+    // Near the centroid (6.17, 6.17) all three weights are ~1/3.
+    let (r, g, bl, _a) = color_channels(small_fb_at(fb, w, 6, 6))
+    assert r >= 70u32 && r <= 100u32
+    assert g >= 70u32 && g <= 100u32
+    assert bl >= 70u32 && bl <= 100u32
+    // Lit-vertex helper bakes the same idea into a Vertex colour.
+    let v = lit_vertex(vertex_col(vec3(0.0, 0.0, 0.0), 0xffffffffu32), vec3_z(), vec3_z(), 0.0, 1.0)
+    assert v.color == 0xffffffffu32
+    let v2 = lit_vertex(vertex_col(vec3(0.0, 0.0, 0.0), 0xffffffffu32), vec3_neg(vec3_z()), vec3_z(), 0.25, 1.0)
+    assert v2.color == pack_color(64u32, 64u32, 64u32)
+}
+
+test "r3d world triangle quad mesh and box draws (proof render)" {
+    let w = 32
+    let fb = Vec.filled<u32>(1024u64, 0u32)
+    let zb = Vec.filled<f32>(1024u64, 0.0)
+    let sentinel = gh.draw.rgb(255u32, 0u32, 255u32)
+    let red = gh.draw.rgb(255u32, 0u32, 0u32)
+    let vp = viewport_new(w, w)
+    let mat = Material { blend: BLEND_OPAQUE, depth_test: DEPTH_LESS, depth_write: true, cull_back: true, tint: 0xffffffffu32, alpha: 255u32, tex_filter: FILTER_NEAREST, tex_wrap: WRAP_CLAMP, alpha_test: 0u32, has_texture: false, tex_id: 0u32 }
+    // Identity MVP: NDC triangle covers the centre, not the corners.
+    fill_small(mut fb, sentinel)
+    fill_small_z(mut zb)
+    let va = vertex_col(vec3(-0.5, -0.5, 0.0), pack_color_a(255u32, 0u32, 0u32, 255u32))
+    let vb = vertex_col(vec3(0.5, -0.5, 0.0), pack_color_a(255u32, 0u32, 0u32, 255u32))
+    let vc = vertex_col(vec3(0.0, 0.5, 0.0), pack_color_a(255u32, 0u32, 0u32, 255u32))
+    assert draw_tri_in(mut fb, mut zb, vp, mat4_identity(), va, vb, vc, mat, tex_none()) == 1u32
+    assert small_fb_at(fb, w, 16, 20) == red
+    assert small_fb_at(fb, w, 1, 1) == sentinel
+    assert small_fb_at(fb, w, 30, 30) == sentinel
+    // Indexed quad mesh through the identity MVP.
+    fill_small(mut fb, sentinel)
+    fill_small_z(mut zb)
+    let verts: [Vertex; 4] = [
+        vertex(vec3(-0.5, -0.5, 0.0), 0.0, 1.0, 0xffffffffu32),
+        vertex(vec3(0.5, -0.5, 0.0), 1.0, 1.0, 0xffffffffu32),
+        vertex(vec3(0.5, 0.5, 0.0), 1.0, 0.0, 0xffffffffu32),
+        vertex(vec3(-0.5, 0.5, 0.0), 0.0, 0.0, 0xffffffffu32),
+    ]
+    let indices: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    assert draw_mesh_in(mut fb, mut zb, vp, mat4_identity(), verts, indices, mat, tex_none()) == 2u32
+    assert small_fb_at(fb, w, 16, 16) == pack_color(255u32, 255u32, 255u32)
+    assert small_fb_at(fb, w, 2, 2) == sentinel
+    // A bad index is skipped, the good triangle still draws.
+    fill_small(mut fb, sentinel)
+    fill_small_z(mut zb)
+    let bad_indices: [u32; 6] = [9u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    assert draw_mesh_in(mut fb, mut zb, vp, mat4_identity(), verts, bad_indices, mat, tex_none()) == 1u32
+    // Non-indexed soup of the same quad.
+    fill_small(mut fb, sentinel)
+    fill_small_z(mut zb)
+    let soup: [Vertex; 6] = [verts[0], verts[1], verts[2], verts[0], verts[2], verts[3]]
+    assert draw_mesh_nonindexed_in(mut fb, mut zb, vp, mat4_identity(), soup, mat, tex_none()) == 2u32
+    assert small_fb_at(fb, w, 16, 16) == pack_color(255u32, 255u32, 255u32)
+    // Struct forms.
+    fill_small(mut fb, sentinel)
+    fill_small_z(mut zb)
+    assert draw_tri_struct_in(mut fb, mut zb, vp, mat4_identity(), tri(verts[0], verts[1], verts[2]), mat, tex_none()) == 1u32
+    assert draw_quad_struct_in(mut fb, mut zb, vp, mat4_identity(), quad(verts[0], verts[1], verts[2], verts[3]), mat, tex_none()) == 2u32
+    // Perspective textured quad ("proof render"): 2x2 texture
+    // TL red / TR green / BL blue / BR pale, quad at z=-2 seen by a
+    // 90-degree lens on a 32x32 viewport (edges land at 8 and 24).
+    let teximg = Vec.filled<u8>(16u64, 0u8)
+    teximg[0] = 255u8
+    teximg[3] = 255u8
+    teximg[5] = 255u8
+    teximg[7] = 255u8
+    teximg[10] = 255u8
+    teximg[11] = 255u8
+    teximg[12] = 200u8
+    teximg[13] = 200u8
+    teximg[14] = 200u8
+    teximg[15] = 255u8
+    let tex = tex_none()
+    tex_rgba8_into(mut tex, teximg, 2u32, 2u32)
+    let tex_mat = Material { has_texture: true, ..mat }
+    fill_small(mut fb, sentinel)
+    fill_small_z(mut zb)
+    let cam = camera_default()
+    let cam2 = Camera { fov_y: deg_to_rad(90.0), ..cam }
+    let mvp = camera_view_proj_vp(cam2, vp)
+    let qa = vertex(vec3(-1.0, -1.0, -2.0), 0.0, 1.0, 0xffffffffu32)
+    let qb = vertex(vec3(1.0, -1.0, -2.0), 1.0, 1.0, 0xffffffffu32)
+    let qc = vertex(vec3(1.0, 1.0, -2.0), 1.0, 0.0, 0xffffffffu32)
+    let qd = vertex(vec3(-1.0, 1.0, -2.0), 0.0, 0.0, 0xffffffffu32)
+    assert draw_quad_in(mut fb, mut zb, vp, mvp, qa, qb, qc, qd, tex_mat, tex) == 2u32
+    assert small_fb_at(fb, w, 10, 10) == gh.draw.rgb(255u32, 0u32, 0u32)
+    assert small_fb_at(fb, w, 21, 10) == gh.draw.rgb(0u32, 255u32, 0u32)
+    assert small_fb_at(fb, w, 10, 21) == gh.draw.rgb(0u32, 0u32, 255u32)
+    assert small_fb_at(fb, w, 21, 21) == gh.draw.rgb(200u32, 200u32, 200u32)
+    assert small_fb_at(fb, w, 2, 2) == sentinel
+    // Box through an ortho MVP: the front face fills the centre.
+    fill_small(mut fb, sentinel)
+    fill_small_z(mut zb)
+    let ortho = mat4_ortho(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0)
+    let view = mat4_translate(0.0, 0.0, -2.0)
+    let bomvp = mat4_mul(ortho, view)
+    let green_mat = Material { tint: gh.draw.rgb(0u32, 255u32, 0u32), ..mat }
+    let box_drawn = draw_box_in(mut fb, mut zb, vp, bomvp, vec3(0.0, 0.0, 0.0), vec3(0.5, 0.5, 0.5), green_mat, tex_none())
+    assert box_drawn >= 2u32
+    assert small_fb_at(fb, w, 16, 16) == gh.draw.rgb(0u32, 255u32, 0u32)
+    assert small_fb_at(fb, w, 2, 2) == sentinel
+    // A degenerate (zero-extent) box draws nothing.
+    assert draw_box_in(mut fb, mut zb, vp, bomvp, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.5, 0.5), green_mat, tex_none()) == 0u32
+}
+
+test "r3d world near clipping integration" {
+    let w = 32
+    let fb = Vec.filled<u32>(1024u64, 0u32)
+    let zb = Vec.filled<f32>(1024u64, 0.0)
+    let sentinel = gh.draw.rgb(255u32, 0u32, 255u32)
+    let red = gh.draw.rgb(255u32, 0u32, 0u32)
+    let vp = viewport_new(w, w)
+    let cam = Camera { fov_y: deg_to_rad(90.0), ..camera_default() }
+    let mvp = camera_view_proj_vp(cam, vp)
+    let mat = Material { blend: BLEND_OPAQUE, depth_test: DEPTH_LESS, depth_write: true, cull_back: false, tint: 0xffffffffu32, alpha: 255u32, tex_filter: FILTER_NEAREST, tex_wrap: WRAP_CLAMP, alpha_test: 0u32, has_texture: false, tex_id: 0u32 }
+    let red_v = pack_color_a(255u32, 0u32, 0u32, 255u32)
+    // One vertex behind the camera (z = +1), two in front: the
+    // clipped polygon still renders its front part.
+    fill_small(mut fb, sentinel)
+    fill_small_z(mut zb)
+    let a = vertex_col(vec3(-3.0, -3.0, -2.0), red_v)
+    let b = vertex_col(vec3(3.0, -3.0, -2.0), red_v)
+    let c = vertex_col(vec3(0.0, 3.0, 1.0), red_v)
+    let drawn = draw_tri_in(mut fb, mut zb, vp, mvp, a, b, c, mat, tex_none())
+    assert drawn >= 1u32
+    assert small_fb_at(fb, w, 16, 28) == red
+    // Entirely behind the camera: nothing drawn.
+    fill_small(mut fb, sentinel)
+    fill_small_z(mut zb)
+    let ba = vertex_col(vec3(-1.0, -1.0, 2.0), red_v)
+    let bb = vertex_col(vec3(1.0, -1.0, 2.0), red_v)
+    let bc = vertex_col(vec3(0.0, 1.0, 2.0), red_v)
+    assert draw_tri_in(mut fb, mut zb, vp, mvp, ba, bb, bc, mat, tex_none()) == 0u32
+    assert small_fb_at(fb, w, 16, 16) == sentinel
+}
+
+test "r3d clear helpers and zbuffer allocation" {
+    let fb = Vec.filled<u32>(16u64, 7u32)
+    clear_color_in(mut fb, 42u32)
+    assert fb[0] == 42u32 && fb[15] == 42u32
+    let zb = new_zbuffer(4, 4)
+    assert zb.len() == 16u64
+    assert zb[3u64] == std.f32.MAX
+    clear_depth_value_in(mut zb, -1.5)
+    assert zb[0] == -1.5
+    clear_depth_for_in(mut zb, DEPTH_GREATER)
+    assert zb[0] == -std.f32.MAX
+    clear_all_in(mut fb, mut zb, 9u32, DEPTH_LESS)
+    assert fb[5] == 9u32
+    assert zb[5] == std.f32.MAX
+    let empty = new_zbuffer(0, 10)
+    assert empty.len() == 0u64
+    let game_zb = new_game_zbuffer()
+    assert game_zb.len() == 518400u64
+}

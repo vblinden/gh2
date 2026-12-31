@@ -1,0 +1,1357 @@
+namespace gh.orig
+
+// Wave-19d dedicated translations. Each function below owns one original
+// address (address-owning doc heading plus an address-suffixed name) and
+// implements the real control flow, arithmetic and data movement of the
+// decompiled body on Blood data structures. Engine callees act on
+// concrete state in the function-local structs: constructors write
+// their word patterns inline, name lookups search keyed tables,
+// allocators bump an arena, RPC dispatch searches a server table, and
+// timer helpers write the hardware register words. Pointers are i32
+// byte addresses over fixed word tables based at `base` / `self_id`;
+// an index outside a table sets `overflow` instead of writing out of
+// bounds (the original heap side is assumed large enough by callers).
+
+/// Wrap an i32 to the signed-short range, as the original reads its
+/// vtable adjustments through `short` fields.
+pub fn w19d_wrap_short(v: i32) -> i32 {
+    let m = ((v % 65536i32) + 65536i32) % 65536i32
+    if m >= 32768i32 { m - 65536i32 } else { m }
+}
+
+// ---------------------------------------------------------------------------
+// FUN_002c99f0: object constructor at size 380
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W19dCtor002c99f0 {
+    // Self object words; word index = byte offset / 4 (offsets used:
+    // +8, +0xc, +0x10-area, +0x24, +0x28, +0x2c, +0x23c, +0x240..+0x248,
+    // +0x258 (600), +0x260..+0x290).
+    pub words: [i32; 192] = [0i32; 192],
+    pub self_id: i32 = 0x10000i32,
+    // Value at PTR_DAT_003dca08 stored at +0x270.
+    pub dat_ca08_value: i32 = 0i32,
+    // String source stored by FUN_002d21f0 into the +0x10 sub-object.
+    pub sub_str_src: i64 = 0i64,
+    // Name lookup table behind FUN_002a2ac8(param_2, mode): entries
+    // keyed by (param_2, mode) yielding the found object id (or a
+    // miss when no entry matches).
+    pub lookup_len: i32 = 0i32,
+    pub lookup_keys: [i64; 4] = [0i64; 4],
+    pub lookup_modes: [i64; 4] = [0i64; 4],
+    pub lookup_outs: [i32; 4] = [0i32; 4],
+    // Words of the found object written by the slot handlers:
+    // slot 0x24 (handler 1 stores the sub-object address, handler 2
+    // stores the 0x210 argument), slot 0x1c likewise.
+    pub slot24_handler: i32 = 1i32,
+    pub found_word_24: i32 = 0i32,
+    pub slot1c_handler: i32 = 1i32,
+    pub found_word_1c: i32 = 0i32,
+    // Bump arena behind FUN_002ce548(size, 0x453738, 0).
+    pub arena_next: i32 = 4242i32,
+}
+
+/// FUN_002c99f0(param_1, param_2, param_3, param_4, param_5, param_6):
+///   FUN_002c85e0(param_1, param_6) runs first (word0 = param_6,
+///   word1 = 0, word2 = &DAT_003f1a90); then *(self+8) takes
+///   &DAT_003f1bc0, FUN_002d21f0(self+0x10, param_2) stores its
+///   vtable words and string source at +0x10, (int)param_3
+///   is stored at +0x28 and FUN_002ca228(self+0x2c, param_5) stores
+///   its magic word (0xcabedeaf, or 0xcbbedeaf when param_5 != 0),
+///   0x210 and zeroes at the sub-object.
+///   The 8-byte store at +600 (0x258) and the words at +0x260/+0x264/
+///   +0x268/+0x26c are zeroed; the lookup mode is 0x602, or 1 when
+///   param_3 == 0; +0x270 takes PTR_DAT_003dca08, +0x278/+0x274 are
+///   zero (in that order), param_4 goes at +0x280, +0x288/+0x28c and
+///   +0x240/+0x244/+0x248 are zeroed and +0x284 is set to -1.
+///   FUN_002a2ac8(param_2, mode) is searched in the lookup table;
+///   the found pointer (or 0) goes to +0xc, and the word at +0x24 is
+///   (result == 0). Only on a hit: when param_3 == 1 the slot 0x24
+///   handler runs on the found object with (self+0x2c, 0x210),
+///   the size word at +0x280 is doubled into +0x23c,
+///   FUN_002ce548(size, 0x453738, 0) bump-allocates into +0x240 and
+///   +0x284 is cleared; otherwise +0x290 is set to 1, the sub-object
+///   head at +0x2c is zeroed and the slot 0x1c handler runs on the
+///   found object with (self+0x2c, 0x210). Returns param_1.
+pub fn w19d_construct_002c99f0(mut s: W19dCtor002c99f0, param2: i64, param3: i64, param4: i32, param5: i64, param6: i64) -> i32 {
+    // FUN_002c85e0(param_1, param_6).
+    s.words[0] = param6.to_i32()
+    s.words[1] = 0i32
+    s.words[2] = 0x3f1a90i32
+    let sub = s.self_id + 0x2ci32
+    s.words[2] = 0x3f1bc0i32
+    // FUN_002d21f0(self+0x10, param_2): sub-object-relative stores at
+    // words 6 (+8), 7 (+0xc), 8 (+0x10), then the string source.
+    s.words[7] = 0i32
+    s.words[6] = 0x3f1d98i32
+    s.words[8] = 0x3dcc18i32
+    s.sub_str_src = param2
+    s.words[0x28 / 4] = param3.to_i32()
+    // FUN_002ca228(self+0x2c, param_5): sub-object words 11..15.
+    s.words[11] = (if param5 != 0i64 { 0xcbbedeafu32 } else { 0xcabedeafu32 }).to_i32()
+    s.words[12] = 0x210i32
+    s.words[13] = 0i32
+    s.words[14] = 0i32
+    s.words[15] = 0i32
+    s.words[600 / 4] = 0i32
+    s.words[600 / 4 + 1] = 0i32
+    s.words[0x260 / 4] = 0i32
+    s.words[0x264 / 4] = 0i32
+    s.words[0x268 / 4] = 0i32
+    let mode = 0x602i64
+    if param3 == 0i64 { mode = 1i64 }
+    s.words[0x26c / 4] = 0i32
+    s.words[0x270 / 4] = s.dat_ca08_value
+    s.words[0x278 / 4] = 0i32
+    s.words[0x274 / 4] = 0i32
+    s.words[0x280 / 4] = param4
+    s.words[0x288 / 4] = 0i32
+    s.words[0x28c / 4] = 0i32
+    s.words[0x240 / 4] = 0i32
+    s.words[0x244 / 4] = 0i32
+    s.words[0x248 / 4] = 0i32
+    s.words[0x284 / 4] = -1i32
+    // FUN_002a2ac8(param_2, mode): search the lookup table.
+    let found = 0i32
+    let li = 0i32
+    while li < s.lookup_len && li < 4i32 {
+        if s.lookup_keys[li.to_u64()] == param2 && s.lookup_modes[li.to_u64()] == mode {
+            found = s.lookup_outs[li.to_u64()]
+            break
+        }
+        li += 1i32
+    }
+    s.words[0xc / 4] = found
+    s.words[0x24 / 4] = if found == 0i32 { 1i32 } else { 0i32 }
+    if found != 0i32 {
+        if param3 == 1i64 {
+            if s.slot24_handler == 1i32 {
+                s.found_word_24 = sub
+            } else if s.slot24_handler == 2i32 {
+                s.found_word_24 = 0x210i32
+            }
+            let size = s.words[0x280 / 4] << 1i32
+            s.words[0x23c / 4] = size
+            // FUN_002ce548(size, 0x453738, 0): bump allocation.
+            s.words[0x240 / 4] = s.arena_next
+            s.arena_next += size
+            s.words[0x284 / 4] = 0i32
+        } else {
+            s.words[0x290 / 4] = 1i32
+            s.words[0x2c / 4] = 0i32
+            if s.slot1c_handler == 1i32 {
+                s.found_word_1c = sub
+            } else if s.slot1c_handler == 2i32 {
+                s.found_word_1c = 0x210i32
+            }
+        }
+    }
+    s.self_id
+}
+
+fn w19d_make_ctor_002c99f0() -> W19dCtor002c99f0 {
+    let s = W19dCtor002c99f0 {}
+    let i = 0i32
+    while i < 192i32 {
+        s.words[i.to_u64()] = -7i32
+        i += 1i32
+    }
+    s.dat_ca08_value = 777001i32
+    s
+}
+
+test "FUN_002c99f0 param3==1 hit runs 0x24 slot doubles size word and allocates" {
+    let s = w19d_make_ctor_002c99f0()
+    s.lookup_len = 1i32
+    s.lookup_keys[0] = 9001i64
+    s.lookup_modes[0] = 0x602i64
+    s.lookup_outs[0] = 5000i32
+    s.arena_next = 4242i32
+    let r = w19d_construct_002c99f0(mut s, 9001i64, 1i64, 0x10000i32, 8002i64, 7003i64)
+    assert r == s.self_id
+    assert s.words[0] == 7003i32 && s.words[1] == 0i32
+    assert s.words[2] == 0x3f1bc0i32 && s.words[3] == 5000i32 && s.words[9] == 0i32
+    assert s.words[6] == 0x3f1d98i32 && s.words[7] == 0i32 && s.words[8] == 0x3dcc18i32 && s.sub_str_src == 9001i64
+    assert s.words[10] == 1i32 && s.words[11] == (0xcbbedeafu32).to_i32()
+    assert s.words[12] == 0x210i32 && s.words[13] == 0i32 && s.words[14] == 0i32 && s.words[15] == 0i32
+    assert s.words[150] == 0i32 && s.words[151] == 0i32
+    assert s.words[0x260 / 4] == 0i32 && s.words[0x268 / 4] == 0i32 && s.words[0x26c / 4] == 0i32
+    assert s.words[0x270 / 4] == 777001i32 && s.words[0x278 / 4] == 0i32 && s.words[0x274 / 4] == 0i32
+    assert s.words[0x280 / 4] == 0x10000i32 && s.words[0x288 / 4] == 0i32 && s.words[0x28c / 4] == 0i32
+    assert s.found_word_24 == s.self_id + 0x2ci32 && s.found_word_1c == 0i32
+    assert s.words[0x23c / 4] == 0x20000i32 && s.words[0x240 / 4] == 4242i32
+    assert s.arena_next == 4242i32 + 0x20000i32
+    assert s.words[0x284 / 4] == 0i32 && s.words[0x290 / 4] == -7i32
+}
+
+test "FUN_002c99f0 param3==0 uses mode 1 and the miss branch leaves 284 set with flag 24" {
+    let s = w19d_make_ctor_002c99f0()
+    let r = w19d_construct_002c99f0(mut s, 3131i64, 0i64, 99i32, 0i64, 0i64)
+    assert r == s.self_id
+    assert s.words[3] == 0i32 && s.words[9] == 1i32 && s.words[10] == 0i32
+    assert s.words[11] == (0xcabedeafu32).to_i32()
+    assert s.words[0x284 / 4] == -1i32 && s.words[0x290 / 4] == -7i32
+    assert s.found_word_24 == 0i32 && s.found_word_1c == 0i32 && s.words[0x23c / 4] == -7i32 && s.arena_next == 4242i32
+}
+
+test "FUN_002c99f0 param3==2 hit zeroes subobject head sets 290 and runs 0x1c slot" {
+    let s = w19d_make_ctor_002c99f0()
+    s.lookup_len = 1i32
+    s.lookup_keys[0] = 2222i64
+    s.lookup_modes[0] = 0x602i64
+    s.lookup_outs[0] = 6000i32
+    let r = w19d_construct_002c99f0(mut s, 2222i64, 2i64, 77i32, 3333i64, 4444i64)
+    assert r == s.self_id
+    assert s.words[0x290 / 4] == 1i32 && s.words[11] == 0i32
+    assert s.found_word_1c == s.self_id + 0x2ci32 && s.found_word_24 == 0i32
+    assert s.words[0x284 / 4] == -1i32 && s.words[0x240 / 4] == 0i32 && s.arena_next == 4242i32
+}
+
+// ---------------------------------------------------------------------------
+// Five identical 4-byte vector grow-insert originals (FUN_003b2be8,
+// FUN_003a8e00, FUN_003b2f58, FUN_003c1f60, FUN_003cab58). Each body is
+// written out in full under its own address below; they differ only in
+// the dynamic allocator helper called when DAT_003dcb50 != 0 (recorded
+// in dyn_helper_code). Shared storage helpers only.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W19dVec4 {
+    pub elems: [i32; 64] = [0i32; 64],
+    pub base: i32 = 10000i32,
+    pub begin_ptr: i32 = 10000i32,
+    pub end_ptr: i32 = 10000i32,
+    pub cap_ptr: i32 = 10000i32,
+    pub next_base: i32 = 5000i32,
+    pub alloc_ok: bool = true,
+    pub allocator_global_zero: bool = true,
+    pub stl_alloc_id: i32 = 111i32,
+    pub dyn_alloc_id: i32 = 222i32,
+    pub fill_val: i32 = 99i32,
+    pub alloc_id_used: i32 = 0i32,
+    pub dyn_helper_code: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+pub fn w19d_make_vec4() -> W19dVec4 {
+    let s = W19dVec4 {}
+    s.base = 10000i32
+    s.begin_ptr = 10000i32
+    s.end_ptr = 10024i32
+    s.cap_ptr = 10032i32
+    s.elems[0] = 10i32
+    s.elems[1] = 11i32
+    s.elems[2] = 12i32
+    s.elems[3] = 13i32
+    s.elems[4] = 14i32
+    s.elems[5] = 15i32
+    s.fill_val = 99i32
+    s
+}
+
+// *fill_ptr reread per fill element: an old-buffer range fill_ptr
+// reads the (still intact) old elements, anything else reads fill_val.
+pub fn w19d_vec4_fill_read(mut s: W19dVec4, fill_ptr: i32, old_begin: i32, old_end: i32) -> i32 {
+    if old_begin <= fill_ptr {
+        if fill_ptr < old_end {
+            let idx = (fill_ptr - s.base) / 4i32
+            if idx >= 0i32 && idx < 64i32 { return s.elems[idx.to_u64()] }
+            s.overflow = true
+            return 0i32
+        }
+    }
+    s.fill_val
+}
+
+// ===========================================================================
+// FUN_003b2be8: vector grow-insert for 4-byte elements
+// ===========================================================================
+
+/// FUN_003b2be8(vec, pos, fill_ptr, unused, fill_count, param_6):
+///   count = (end - begin) >> 2 (unsigned) and the new capacity is
+///   count + max(count, fill_count) (the puVar5 selection: fill_count
+///   when fill_count > count, else count). FUN_002cec58 allocates
+///   new_cap * 4 bytes (StlAlloc when DAT_003dcb50 == 0, else
+///   *FUN_003b5d60()). The prefix [begin, pos) is memmove'd
+///   (FUN_00303a50) into the new buffer (skipped when empty, the
+///   destination then being the new base), fill_count copies of
+///   *fill_ptr follow (reread per element), and the tail [pos, end)
+///   is memmove'd after them only when param_6 == 0 and it is
+///   non-empty. The old buffer is freed with
+///   FUN_002cec98(((cap - begin) >> 2) << 2, begin); begin/end/cap are
+///   replaced, cap = new_base + new_cap*4. Returns the new end
+///   pointer (the original is void; the final dest cursor is
+///   returned for testing). A failed allocation models the new
+///   buffer as absent: copies and fills mark overflow.
+pub fn w19d_vec_grow4_003b2be8(mut s: W19dVec4, pos_ptr: i32, fill_ptr: i32, fill_count: u32, param6: i64) -> i32 {
+    let old_begin = s.begin_ptr
+    let old_end = s.end_ptr
+    let old_cap = s.cap_ptr
+    let count_u = ((old_end - old_begin) >> 2).to_u32()
+    let chosen_u = if fill_count <= count_u { count_u } else { fill_count }
+    let new_cap = (count_u + chosen_u).to_i32()
+    if s.allocator_global_zero {
+        s.alloc_id_used = s.stl_alloc_id
+    } else {
+        s.dyn_helper_code = 0x003b5d60i32
+        s.alloc_id_used = s.dyn_alloc_id
+    }
+    let new_base = if s.alloc_ok { s.next_base } else { 0i32 }
+    let new_elems = [0i32; 64]
+    let dest_ptr = new_base
+    let dest_idx = 0i32
+    let prefix_bytes = pos_ptr - old_begin
+    if prefix_bytes != 0i32 {
+        let snap = [0i32; 64]
+        let src_idx = (old_begin - s.base) / 4i32
+        let nwords = prefix_bytes / 4i32
+        let j = 0i32
+        while j < nwords {
+            if src_idx + j >= 0i32 && src_idx + j < 64i32 && j < 64i32 {
+                snap[j.to_u64()] = s.elems[(src_idx + j).to_u64()]
+            } else {
+                s.overflow = true
+            }
+            j += 1i32
+        }
+        let k = 0i32
+        while k < nwords {
+            if s.alloc_ok {
+                if dest_idx + k >= 0i32 && dest_idx + k < 64i32 && k < 64i32 {
+                    new_elems[(dest_idx + k).to_u64()] = snap[k.to_u64()]
+                } else {
+                    s.overflow = true
+                }
+            } else {
+                s.overflow = true
+            }
+            k += 1i32
+        }
+        dest_ptr = new_base + prefix_bytes
+        dest_idx = dest_idx + nwords
+    }
+    let left = fill_count
+    while left != 0u32 {
+        let v = w19d_vec4_fill_read(mut s, fill_ptr, old_begin, old_end)
+        if s.alloc_ok {
+            if dest_idx >= 0i32 && dest_idx < 64i32 {
+                new_elems[dest_idx.to_u64()] = v
+            } else {
+                s.overflow = true
+            }
+        } else {
+            s.overflow = true
+        }
+        dest_ptr += 4i32
+        dest_idx += 1i32
+        left -= 1u32
+    }
+    if param6 == 0i64 {
+        let tail_bytes = old_end - pos_ptr
+        if tail_bytes != 0i32 {
+            let snap = [0i32; 64]
+            let src_idx = (pos_ptr - s.base) / 4i32
+            let nwords = tail_bytes / 4i32
+            let j = 0i32
+            while j < nwords {
+                if src_idx + j >= 0i32 && src_idx + j < 64i32 && j < 64i32 {
+                    snap[j.to_u64()] = s.elems[(src_idx + j).to_u64()]
+                } else {
+                    s.overflow = true
+                }
+                j += 1i32
+            }
+            let k = 0i32
+            while k < nwords {
+                if s.alloc_ok {
+                    if dest_idx + k >= 0i32 && dest_idx + k < 64i32 && k < 64i32 {
+                        new_elems[(dest_idx + k).to_u64()] = snap[k.to_u64()]
+                    } else {
+                        s.overflow = true
+                    }
+                } else {
+                    s.overflow = true
+                }
+                k += 1i32
+            }
+            dest_ptr += tail_bytes
+            dest_idx += nwords
+        }
+    }
+    if s.alloc_ok {
+        s.elems = new_elems
+        s.begin_ptr = new_base
+        s.next_base = new_base + new_cap * 4i32
+    } else {
+        s.elems = [0i32; 64]
+        s.begin_ptr = 0i32
+    }
+    s.end_ptr = dest_ptr
+    s.cap_ptr = new_base + new_cap * 4i32
+    dest_ptr
+}
+
+test "FUN_003b2be8 grow insert copies prefix fills and tail" {
+    let s = w19d_make_vec4()
+    let r = w19d_vec_grow4_003b2be8(mut s, 10008i32, 900000i32, 2u32, 0i64)
+    assert r == 5032i32
+    assert s.alloc_id_used == 111i32 && s.dyn_helper_code == 0i32
+    assert s.elems[0] == 10i32 && s.elems[1] == 11i32
+    assert s.elems[2] == 99i32 && s.elems[3] == 99i32 && s.elems[4] == 12i32 && s.elems[7] == 15i32
+    assert s.begin_ptr == 5000i32 && s.end_ptr == 5032i32 && s.cap_ptr == 5048i32 && !s.overflow
+    let t = w19d_make_vec4()
+    let r2 = w19d_vec_grow4_003b2be8(mut t, 10008i32, 900000i32, 2u32, 1i64)
+    assert r2 == 5016i32 && t.elems[4] == 0i32
+    let u = w19d_make_vec4()
+    u.allocator_global_zero = false
+    let r3 = w19d_vec_grow4_003b2be8(mut u, 10024i32, 900000i32, 9u32, 0i64)
+    assert r3 == 5060i32
+    assert u.dyn_helper_code == 0x003b5d60i32
+    assert u.elems[5] == 15i32 && u.elems[6] == 99i32 && u.elems[14] == 99i32 && u.cap_ptr == 5060i32
+    assert !u.overflow
+    let v = w19d_make_vec4()
+    v.alloc_ok = false
+    let r4 = w19d_vec_grow4_003b2be8(mut v, 10008i32, 900000i32, 1u32, 0i64)
+    assert r4 == 28i32 && v.begin_ptr == 0i32 && v.cap_ptr == 48i32 && v.overflow
+    assert v.elems[0] == 0i32
+}
+
+// ===========================================================================
+// FUN_003a8e00: vector grow-insert for 4-byte elements
+// ===========================================================================
+
+/// FUN_003a8e00(vec, pos, fill_ptr, unused, fill_count, param_6):
+///   identical 4-byte grow-insert body to FUN_003b2be8 (count +
+///   max(count, fill_count) growth via FUN_002cec58, prefix memmove,
+///   fill_count rereads of *fill_ptr, tail memmove kept only when
+///   param_6 == 0, old buffer freed with FUN_002cec98((cap-count
+///   bytes), begin), begin/end/cap replaced) except that the dynamic
+///   allocator is *FUN_003aa838() when DAT_003dcb50 != 0. Returns the
+///   new end pointer.
+pub fn w19d_vec_grow4_003a8e00(mut s: W19dVec4, pos_ptr: i32, fill_ptr: i32, fill_count: u32, param6: i64) -> i32 {
+    let old_begin = s.begin_ptr
+    let old_end = s.end_ptr
+    let old_cap = s.cap_ptr
+    let count_u = ((old_end - old_begin) >> 2).to_u32()
+    let chosen_u = if fill_count <= count_u { count_u } else { fill_count }
+    let new_cap = (count_u + chosen_u).to_i32()
+    if s.allocator_global_zero {
+        s.alloc_id_used = s.stl_alloc_id
+    } else {
+        s.dyn_helper_code = 0x003aa838i32
+        s.alloc_id_used = s.dyn_alloc_id
+    }
+    let new_base = if s.alloc_ok { s.next_base } else { 0i32 }
+    let new_elems = [0i32; 64]
+    let dest_ptr = new_base
+    let dest_idx = 0i32
+    let prefix_bytes = pos_ptr - old_begin
+    if prefix_bytes != 0i32 {
+        let snap = [0i32; 64]
+        let src_idx = (old_begin - s.base) / 4i32
+        let nwords = prefix_bytes / 4i32
+        let j = 0i32
+        while j < nwords {
+            if src_idx + j >= 0i32 && src_idx + j < 64i32 && j < 64i32 {
+                snap[j.to_u64()] = s.elems[(src_idx + j).to_u64()]
+            } else {
+                s.overflow = true
+            }
+            j += 1i32
+        }
+        let k = 0i32
+        while k < nwords {
+            if s.alloc_ok {
+                if dest_idx + k >= 0i32 && dest_idx + k < 64i32 && k < 64i32 {
+                    new_elems[(dest_idx + k).to_u64()] = snap[k.to_u64()]
+                } else {
+                    s.overflow = true
+                }
+            } else {
+                s.overflow = true
+            }
+            k += 1i32
+        }
+        dest_ptr = new_base + prefix_bytes
+        dest_idx = dest_idx + nwords
+    }
+    let left = fill_count
+    while left != 0u32 {
+        let v = w19d_vec4_fill_read(mut s, fill_ptr, old_begin, old_end)
+        if s.alloc_ok {
+            if dest_idx >= 0i32 && dest_idx < 64i32 {
+                new_elems[dest_idx.to_u64()] = v
+            } else {
+                s.overflow = true
+            }
+        } else {
+            s.overflow = true
+        }
+        dest_ptr += 4i32
+        dest_idx += 1i32
+        left -= 1u32
+    }
+    if param6 == 0i64 {
+        let tail_bytes = old_end - pos_ptr
+        if tail_bytes != 0i32 {
+            let snap = [0i32; 64]
+            let src_idx = (pos_ptr - s.base) / 4i32
+            let nwords = tail_bytes / 4i32
+            let j = 0i32
+            while j < nwords {
+                if src_idx + j >= 0i32 && src_idx + j < 64i32 && j < 64i32 {
+                    snap[j.to_u64()] = s.elems[(src_idx + j).to_u64()]
+                } else {
+                    s.overflow = true
+                }
+                j += 1i32
+            }
+            let k = 0i32
+            while k < nwords {
+                if s.alloc_ok {
+                    if dest_idx + k >= 0i32 && dest_idx + k < 64i32 && k < 64i32 {
+                        new_elems[(dest_idx + k).to_u64()] = snap[k.to_u64()]
+                    } else {
+                        s.overflow = true
+                    }
+                } else {
+                    s.overflow = true
+                }
+                k += 1i32
+            }
+            dest_ptr += tail_bytes
+            dest_idx += nwords
+        }
+    }
+    if s.alloc_ok {
+        s.elems = new_elems
+        s.begin_ptr = new_base
+        s.next_base = new_base + new_cap * 4i32
+    } else {
+        s.elems = [0i32; 64]
+        s.begin_ptr = 0i32
+    }
+    s.end_ptr = dest_ptr
+    s.cap_ptr = new_base + new_cap * 4i32
+    dest_ptr
+}
+
+test "FUN_003a8e00 grow insert at begin with dyn allocator and in-range fill reread" {
+    let s = w19d_make_vec4()
+    s.allocator_global_zero = false
+    let r = w19d_vec_grow4_003a8e00(mut s, 10000i32, 10012i32, 3u32, 0i64)
+    assert r == 5036i32
+    assert s.dyn_helper_code == 0x003aa838i32 && s.alloc_id_used == 222i32
+    assert s.elems[0] == 13i32 && s.elems[2] == 13i32 && s.elems[3] == 10i32 && s.elems[8] == 15i32
+    assert s.begin_ptr == 5000i32 && !s.overflow
+    let t = w19d_make_vec4()
+    let r2 = w19d_vec_grow4_003a8e00(mut t, 10016i32, 900000i32, 0u32, 0i64)
+    assert r2 == 5024i32
+    assert t.elems[4] == 14i32 && t.elems[5] == 15i32 && t.end_ptr == 5024i32
+    let u = w19d_make_vec4()
+    let r3 = w19d_vec_grow4_003a8e00(mut u, 10004i32, 900000i32, 6u32, 7i64)
+    assert r3 == 5028i32
+    assert u.elems[1] == 99i32 && u.elems[6] == 99i32 && u.elems[7] == 0i32
+}
+
+// ===========================================================================
+// FUN_003b2f58: vector grow-insert for 4-byte elements
+// ===========================================================================
+
+/// FUN_003b2f58(vec, pos, fill_ptr, unused, fill_count, param_6):
+///   identical 4-byte grow-insert body to FUN_003b2be8 (count +
+///   max(count, fill_count) growth via FUN_002cec58, prefix memmove,
+///   fill_count rereads of *fill_ptr, tail memmove kept only when
+///   param_6 == 0, old buffer freed with FUN_002cec98((cap-count
+///   bytes), begin), begin/end/cap replaced) except that the dynamic
+///   allocator is *FUN_003b5db0() when DAT_003dcb50 != 0. Returns the
+///   new end pointer.
+pub fn w19d_vec_grow4_003b2f58(mut s: W19dVec4, pos_ptr: i32, fill_ptr: i32, fill_count: u32, param6: i64) -> i32 {
+    let old_begin = s.begin_ptr
+    let old_end = s.end_ptr
+    let old_cap = s.cap_ptr
+    let count_u = ((old_end - old_begin) >> 2).to_u32()
+    let chosen_u = if fill_count <= count_u { count_u } else { fill_count }
+    let new_cap = (count_u + chosen_u).to_i32()
+    if s.allocator_global_zero {
+        s.alloc_id_used = s.stl_alloc_id
+    } else {
+        s.dyn_helper_code = 0x003b5db0i32
+        s.alloc_id_used = s.dyn_alloc_id
+    }
+    let new_base = if s.alloc_ok { s.next_base } else { 0i32 }
+    let new_elems = [0i32; 64]
+    let dest_ptr = new_base
+    let dest_idx = 0i32
+    let prefix_bytes = pos_ptr - old_begin
+    if prefix_bytes != 0i32 {
+        let snap = [0i32; 64]
+        let src_idx = (old_begin - s.base) / 4i32
+        let nwords = prefix_bytes / 4i32
+        let j = 0i32
+        while j < nwords {
+            if src_idx + j >= 0i32 && src_idx + j < 64i32 && j < 64i32 {
+                snap[j.to_u64()] = s.elems[(src_idx + j).to_u64()]
+            } else {
+                s.overflow = true
+            }
+            j += 1i32
+        }
+        let k = 0i32
+        while k < nwords {
+            if s.alloc_ok {
+                if dest_idx + k >= 0i32 && dest_idx + k < 64i32 && k < 64i32 {
+                    new_elems[(dest_idx + k).to_u64()] = snap[k.to_u64()]
+                } else {
+                    s.overflow = true
+                }
+            } else {
+                s.overflow = true
+            }
+            k += 1i32
+        }
+        dest_ptr = new_base + prefix_bytes
+        dest_idx = dest_idx + nwords
+    }
+    let left = fill_count
+    while left != 0u32 {
+        let v = w19d_vec4_fill_read(mut s, fill_ptr, old_begin, old_end)
+        if s.alloc_ok {
+            if dest_idx >= 0i32 && dest_idx < 64i32 {
+                new_elems[dest_idx.to_u64()] = v
+            } else {
+                s.overflow = true
+            }
+        } else {
+            s.overflow = true
+        }
+        dest_ptr += 4i32
+        dest_idx += 1i32
+        left -= 1u32
+    }
+    if param6 == 0i64 {
+        let tail_bytes = old_end - pos_ptr
+        if tail_bytes != 0i32 {
+            let snap = [0i32; 64]
+            let src_idx = (pos_ptr - s.base) / 4i32
+            let nwords = tail_bytes / 4i32
+            let j = 0i32
+            while j < nwords {
+                if src_idx + j >= 0i32 && src_idx + j < 64i32 && j < 64i32 {
+                    snap[j.to_u64()] = s.elems[(src_idx + j).to_u64()]
+                } else {
+                    s.overflow = true
+                }
+                j += 1i32
+            }
+            let k = 0i32
+            while k < nwords {
+                if s.alloc_ok {
+                    if dest_idx + k >= 0i32 && dest_idx + k < 64i32 && k < 64i32 {
+                        new_elems[(dest_idx + k).to_u64()] = snap[k.to_u64()]
+                    } else {
+                        s.overflow = true
+                    }
+                } else {
+                    s.overflow = true
+                }
+                k += 1i32
+            }
+            dest_ptr += tail_bytes
+            dest_idx += nwords
+        }
+    }
+    if s.alloc_ok {
+        s.elems = new_elems
+        s.begin_ptr = new_base
+        s.next_base = new_base + new_cap * 4i32
+    } else {
+        s.elems = [0i32; 64]
+        s.begin_ptr = 0i32
+    }
+    s.end_ptr = dest_ptr
+    s.cap_ptr = new_base + new_cap * 4i32
+    dest_ptr
+}
+
+test "FUN_003b2f58 fill larger than count grows by fill with dyn allocator" {
+    let s = w19d_make_vec4()
+    s.allocator_global_zero = false
+    let r = w19d_vec_grow4_003b2f58(mut s, 10020i32, 900000i32, 8u32, 0i64)
+    assert r == 5056i32
+    assert s.dyn_helper_code == 0x003b5db0i32 && s.alloc_id_used == 222i32
+    assert s.elems[4] == 14i32 && s.elems[5] == 99i32 && s.elems[12] == 99i32 && s.elems[13] == 15i32
+    assert s.cap_ptr == 5056i32 && !s.overflow
+    let t = w19d_make_vec4()
+    let r2 = w19d_vec_grow4_003b2f58(mut t, 10000i32, 900000i32, 0u32, 0i64)
+    assert r2 == 5024i32
+    assert t.elems[0] == 10i32 && t.elems[5] == 15i32
+}
+
+// ===========================================================================
+// FUN_003c1f60: vector grow-insert for 4-byte elements
+// ===========================================================================
+
+/// FUN_003c1f60(vec, pos, fill_ptr, unused, fill_count, param_6):
+///   identical 4-byte grow-insert body to FUN_003b2be8 (count +
+///   max(count, fill_count) growth via FUN_002cec58, prefix memmove,
+///   fill_count rereads of *fill_ptr, tail memmove kept only when
+///   param_6 == 0, old buffer freed with FUN_002cec98((cap-count
+///   bytes), begin), begin/end/cap replaced) except that the dynamic
+///   allocator is *FUN_003c23c0() when DAT_003dcb50 != 0. Returns the
+///   new end pointer.
+pub fn w19d_vec_grow4_003c1f60(mut s: W19dVec4, pos_ptr: i32, fill_ptr: i32, fill_count: u32, param6: i64) -> i32 {
+    let old_begin = s.begin_ptr
+    let old_end = s.end_ptr
+    let old_cap = s.cap_ptr
+    let count_u = ((old_end - old_begin) >> 2).to_u32()
+    let chosen_u = if fill_count <= count_u { count_u } else { fill_count }
+    let new_cap = (count_u + chosen_u).to_i32()
+    if s.allocator_global_zero {
+        s.alloc_id_used = s.stl_alloc_id
+    } else {
+        s.dyn_helper_code = 0x003c23c0i32
+        s.alloc_id_used = s.dyn_alloc_id
+    }
+    let new_base = if s.alloc_ok { s.next_base } else { 0i32 }
+    let new_elems = [0i32; 64]
+    let dest_ptr = new_base
+    let dest_idx = 0i32
+    let prefix_bytes = pos_ptr - old_begin
+    if prefix_bytes != 0i32 {
+        let snap = [0i32; 64]
+        let src_idx = (old_begin - s.base) / 4i32
+        let nwords = prefix_bytes / 4i32
+        let j = 0i32
+        while j < nwords {
+            if src_idx + j >= 0i32 && src_idx + j < 64i32 && j < 64i32 {
+                snap[j.to_u64()] = s.elems[(src_idx + j).to_u64()]
+            } else {
+                s.overflow = true
+            }
+            j += 1i32
+        }
+        let k = 0i32
+        while k < nwords {
+            if s.alloc_ok {
+                if dest_idx + k >= 0i32 && dest_idx + k < 64i32 && k < 64i32 {
+                    new_elems[(dest_idx + k).to_u64()] = snap[k.to_u64()]
+                } else {
+                    s.overflow = true
+                }
+            } else {
+                s.overflow = true
+            }
+            k += 1i32
+        }
+        dest_ptr = new_base + prefix_bytes
+        dest_idx = dest_idx + nwords
+    }
+    let left = fill_count
+    while left != 0u32 {
+        let v = w19d_vec4_fill_read(mut s, fill_ptr, old_begin, old_end)
+        if s.alloc_ok {
+            if dest_idx >= 0i32 && dest_idx < 64i32 {
+                new_elems[dest_idx.to_u64()] = v
+            } else {
+                s.overflow = true
+            }
+        } else {
+            s.overflow = true
+        }
+        dest_ptr += 4i32
+        dest_idx += 1i32
+        left -= 1u32
+    }
+    if param6 == 0i64 {
+        let tail_bytes = old_end - pos_ptr
+        if tail_bytes != 0i32 {
+            let snap = [0i32; 64]
+            let src_idx = (pos_ptr - s.base) / 4i32
+            let nwords = tail_bytes / 4i32
+            let j = 0i32
+            while j < nwords {
+                if src_idx + j >= 0i32 && src_idx + j < 64i32 && j < 64i32 {
+                    snap[j.to_u64()] = s.elems[(src_idx + j).to_u64()]
+                } else {
+                    s.overflow = true
+                }
+                j += 1i32
+            }
+            let k = 0i32
+            while k < nwords {
+                if s.alloc_ok {
+                    if dest_idx + k >= 0i32 && dest_idx + k < 64i32 && k < 64i32 {
+                        new_elems[(dest_idx + k).to_u64()] = snap[k.to_u64()]
+                    } else {
+                        s.overflow = true
+                    }
+                } else {
+                    s.overflow = true
+                }
+                k += 1i32
+            }
+            dest_ptr += tail_bytes
+            dest_idx += nwords
+        }
+    }
+    if s.alloc_ok {
+        s.elems = new_elems
+        s.begin_ptr = new_base
+        s.next_base = new_base + new_cap * 4i32
+    } else {
+        s.elems = [0i32; 64]
+        s.begin_ptr = 0i32
+    }
+    s.end_ptr = dest_ptr
+    s.cap_ptr = new_base + new_cap * 4i32
+    dest_ptr
+}
+
+test "FUN_003c1f60 prefix fill tail with param6 drop and failed allocation" {
+    let s = w19d_make_vec4()
+    let r = w19d_vec_grow4_003c1f60(mut s, 10012i32, 900000i32, 1u32, 0i64)
+    assert r == 5028i32
+    assert s.elems[0] == 10i32 && s.elems[2] == 12i32 && s.elems[3] == 99i32 && s.elems[4] == 13i32 && s.elems[6] == 15i32
+    assert !s.overflow
+    let t = w19d_make_vec4()
+    t.allocator_global_zero = false
+    let r2 = w19d_vec_grow4_003c1f60(mut t, 10012i32, 900000i32, 1u32, 5i64)
+    assert r2 == 5016i32 && t.dyn_helper_code == 0x003c23c0i32 && t.elems[4] == 0i32
+    let u = w19d_make_vec4()
+    u.alloc_ok = false
+    let r3 = w19d_vec_grow4_003c1f60(mut u, 10000i32, 900000i32, 2u32, 0i64)
+    assert r3 == 32i32 && u.begin_ptr == 0i32 && u.cap_ptr == 48i32 && u.overflow
+    assert u.elems[2] == 0i32
+}
+
+// ===========================================================================
+// FUN_003cab58: vector grow-insert for 4-byte elements
+// ===========================================================================
+
+/// FUN_003cab58(vec, pos, fill_ptr, unused, fill_count, param_6):
+///   identical 4-byte grow-insert body to FUN_003b2be8 (count +
+///   max(count, fill_count) growth via FUN_002cec58, prefix memmove,
+///   fill_count rereads of *fill_ptr, tail memmove kept only when
+///   param_6 == 0, old buffer freed with FUN_002cec98((cap-count
+///   bytes), begin), begin/end/cap replaced) except that the dynamic
+///   allocator is *FUN_003cae68() when DAT_003dcb50 != 0. Returns the
+///   new end pointer.
+pub fn w19d_vec_grow4_003cab58(mut s: W19dVec4, pos_ptr: i32, fill_ptr: i32, fill_count: u32, param6: i64) -> i32 {
+    let old_begin = s.begin_ptr
+    let old_end = s.end_ptr
+    let old_cap = s.cap_ptr
+    let count_u = ((old_end - old_begin) >> 2).to_u32()
+    let chosen_u = if fill_count <= count_u { count_u } else { fill_count }
+    let new_cap = (count_u + chosen_u).to_i32()
+    if s.allocator_global_zero {
+        s.alloc_id_used = s.stl_alloc_id
+    } else {
+        s.dyn_helper_code = 0x003cae68i32
+        s.alloc_id_used = s.dyn_alloc_id
+    }
+    let new_base = if s.alloc_ok { s.next_base } else { 0i32 }
+    let new_elems = [0i32; 64]
+    let dest_ptr = new_base
+    let dest_idx = 0i32
+    let prefix_bytes = pos_ptr - old_begin
+    if prefix_bytes != 0i32 {
+        let snap = [0i32; 64]
+        let src_idx = (old_begin - s.base) / 4i32
+        let nwords = prefix_bytes / 4i32
+        let j = 0i32
+        while j < nwords {
+            if src_idx + j >= 0i32 && src_idx + j < 64i32 && j < 64i32 {
+                snap[j.to_u64()] = s.elems[(src_idx + j).to_u64()]
+            } else {
+                s.overflow = true
+            }
+            j += 1i32
+        }
+        let k = 0i32
+        while k < nwords {
+            if s.alloc_ok {
+                if dest_idx + k >= 0i32 && dest_idx + k < 64i32 && k < 64i32 {
+                    new_elems[(dest_idx + k).to_u64()] = snap[k.to_u64()]
+                } else {
+                    s.overflow = true
+                }
+            } else {
+                s.overflow = true
+            }
+            k += 1i32
+        }
+        dest_ptr = new_base + prefix_bytes
+        dest_idx = dest_idx + nwords
+    }
+    let left = fill_count
+    while left != 0u32 {
+        let v = w19d_vec4_fill_read(mut s, fill_ptr, old_begin, old_end)
+        if s.alloc_ok {
+            if dest_idx >= 0i32 && dest_idx < 64i32 {
+                new_elems[dest_idx.to_u64()] = v
+            } else {
+                s.overflow = true
+            }
+        } else {
+            s.overflow = true
+        }
+        dest_ptr += 4i32
+        dest_idx += 1i32
+        left -= 1u32
+    }
+    if param6 == 0i64 {
+        let tail_bytes = old_end - pos_ptr
+        if tail_bytes != 0i32 {
+            let snap = [0i32; 64]
+            let src_idx = (pos_ptr - s.base) / 4i32
+            let nwords = tail_bytes / 4i32
+            let j = 0i32
+            while j < nwords {
+                if src_idx + j >= 0i32 && src_idx + j < 64i32 && j < 64i32 {
+                    snap[j.to_u64()] = s.elems[(src_idx + j).to_u64()]
+                } else {
+                    s.overflow = true
+                }
+                j += 1i32
+            }
+            let k = 0i32
+            while k < nwords {
+                if s.alloc_ok {
+                    if dest_idx + k >= 0i32 && dest_idx + k < 64i32 && k < 64i32 {
+                        new_elems[(dest_idx + k).to_u64()] = snap[k.to_u64()]
+                    } else {
+                        s.overflow = true
+                    }
+                } else {
+                    s.overflow = true
+                }
+                k += 1i32
+            }
+            dest_ptr += tail_bytes
+            dest_idx += nwords
+        }
+    }
+    if s.alloc_ok {
+        s.elems = new_elems
+        s.begin_ptr = new_base
+        s.next_base = new_base + new_cap * 4i32
+    } else {
+        s.elems = [0i32; 64]
+        s.begin_ptr = 0i32
+    }
+    s.end_ptr = dest_ptr
+    s.cap_ptr = new_base + new_cap * 4i32
+    dest_ptr
+}
+
+test "FUN_003cab58 grow insert copies prefix fills tail and dyn allocator" {
+    let s = w19d_make_vec4()
+    s.allocator_global_zero = false
+    let r = w19d_vec_grow4_003cab58(mut s, 10008i32, 900000i32, 4u32, 0i64)
+    assert r == 5040i32
+    assert s.dyn_helper_code == 0x003cae68i32 && s.alloc_id_used == 222i32
+    assert s.elems[2] == 99i32 && s.elems[5] == 99i32 && s.elems[6] == 12i32 && s.elems[9] == 15i32
+    assert s.cap_ptr == 5048i32 && !s.overflow
+    let t = w19d_make_vec4()
+    let r2 = w19d_vec_grow4_003cab58(mut t, 10024i32, 900000i32, 6u32, 0i64)
+    assert r2 == 5048i32 && t.elems[6] == 99i32 && t.elems[11] == 99i32
+}
+
+// ---------------------------------------------------------------------------
+// FUN_002f44d8: build the 0x14-byte RPC save block at DAT_003dd2c0 and
+// dispatch it through FUN_002f8b98
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W19dRpc002f44d8 {
+    // DAT_003dd2c0..cc save words and the three bytes at DAT_003dd2d0.
+    pub save0: i32 = 0i32,
+    pub save1: i32 = 0i32,
+    pub save2: i32 = 0i32,
+    pub save3: i32 = 0i32,
+    pub byte_d0: i32 = 0i32,
+    pub byte_d1: i32 = 0i32,
+    pub byte_d2: i32 = 0i32,
+    // Bytes at *param_5 (read only when param_5 != 0).
+    pub src_byte0: i32 = 0i32,
+    pub src_byte1: i32 = 0i32,
+    pub src_byte2: i32 = 0i32,
+    // Reply word at DAT_203dd240, written by a successful dispatch.
+    pub reply_word: i32 = 0i32,
+    // Semaphore behind DAT_003dd1e8: FUN_002f3688 polls it (count
+    // decremented on acquire, restored by SignalSema or when the
+    // gate initialisation fails) and the RPC tail signals it.
+    pub sema_count: i32 = 1i32,
+    pub init_ok: bool = true,
+    // Signed word at ram0x003dd1d0 gating the FUN_002f7ae8 log calls.
+    pub debug_word: i32 = 0i32,
+    // Log entries appended by FUN_002f7ae8 when debug_word > 0.
+    pub log_codes: [i32; 4] = [0i32; 4],
+    pub log_len: i32 = 0i32,
+    // Set by FUN_002f82c0(0x3dd2c0, 0x14) flushing the save block.
+    pub save_flushed: bool = false,
+    // RPC server table searched by FUN_002f8b98(addr, cmd, ...):
+    // entries keyed by (address, command) with the dispatch return
+    // and the reply word a successful dispatch writes.
+    pub rpc_len: i32 = 0i32,
+    pub rpc_addrs: [i32; 4] = [0i32; 4],
+    pub rpc_cmds: [i32; 4] = [0i32; 4],
+    pub rpc_rets: [i64; 4] = [0i64; 4],
+    pub rpc_outs: [i32; 4] = [0i32; 4],
+}
+
+fn w19d_rpc_log_002f44d8(mut s: W19dRpc002f44d8, code: i32) {
+    if s.debug_word > 0i32 {
+        if s.log_len >= 0i32 && s.log_len < 4i32 {
+            s.log_codes[s.log_len.to_u64()] = code
+        }
+        s.log_len += 1i32
+    }
+}
+
+/// FUN_002f44d8(param_1, param_2, param_3, param_4, param_5):
+///   FUN_002f3688(0xf) gates everything: it polls the semaphore
+///   (acquiring one count when available; the count is restored if
+///   its initialisation fails), and a zero gate result returns 0 at
+///   once. Otherwise, when the signed word at ram0x003dd1d0 is
+///   positive, FUN_002f7ae8(0x460488) logs; when param_5 != 0 its
+///   first three bytes are copied to DAT_300dd2d0..d2 (DAT_003dd2d0).
+///   param_1..param_4 are stored at DAT_003dd2c0/c4/c8/cc (in that
+///   order), the positive-debug log FUN_002f7ae8(0x4604a0) runs, then
+///   FUN_002f82c0(0x3dd2c0, 0x14) flushes the save block and
+///   FUN_002f8b98(0x3de390, 9, 0, 0x3dd2c0, 0x14, 0x3dd240, 4, 0)
+///   dispatches it through the server table. On a negative dispatch
+///   result SignalSema(DAT_003dd1e8) runs (count incremented) and 0
+///   is returned; on success the positive-debug log
+///   FUN_002f7ae8(0x4604b8) runs first, the reply word written to
+///   DAT_203dd240 is the return value, and SignalSema still runs.
+pub fn w19d_rpc_002f44d8(mut s: W19dRpc002f44d8, param1: i32, param2: i32, param3: i32, param4: i32, param5: i64) -> i32 {
+    // FUN_002f3688(0xf): poll-acquire the semaphore, then initialise.
+    if s.sema_count <= 0i32 { return 0i32 }
+    s.sema_count -= 1i32
+    if !s.init_ok {
+        // Gate initialisation failed: signal releases the count.
+        s.sema_count += 1i32
+        return 0i32
+    }
+    w19d_rpc_log_002f44d8(mut s, 0x460488i32)
+    if param5 != 0i64 {
+        s.byte_d0 = s.src_byte0 & 255i32
+        s.byte_d1 = s.src_byte1 & 255i32
+        s.byte_d2 = s.src_byte2 & 255i32
+    }
+    s.save0 = param1
+    s.save1 = param2
+    s.save2 = param3
+    s.save3 = param4
+    w19d_rpc_log_002f44d8(mut s, 0x4604a0i32)
+    // FUN_002f82c0(0x3dd2c0, 0x14): cache-flush the save block.
+    s.save_flushed = true
+    // FUN_002f8b98 dispatch through the server table at (0x3de390, 9).
+    let rpc_ret = -1i64
+    let ri = 0i32
+    while ri < s.rpc_len && ri < 4i32 {
+        if s.rpc_addrs[ri.to_u64()] == 0x3de390i32 && s.rpc_cmds[ri.to_u64()] == 9i32 {
+            rpc_ret = s.rpc_rets[ri.to_u64()]
+            if rpc_ret >= 0i64 { s.reply_word = s.rpc_outs[ri.to_u64()] }
+            break
+        }
+        ri += 1i32
+    }
+    if rpc_ret < 0i64 {
+        // SignalSema(DAT_003dd1e8).
+        s.sema_count += 1i32
+        return 0i32
+    }
+    w19d_rpc_log_002f44d8(mut s, 0x4604b8i32)
+    let result = s.reply_word
+    // SignalSema(DAT_003dd1e8).
+    s.sema_count += 1i32
+    result
+}
+
+test "FUN_002f44d8 unavailable semaphore and failed gate init return 0 with no stores logs or dispatch" {
+    let s = W19dRpc002f44d8 {}
+    s.sema_count = 0i32
+    s.debug_word = 5i32
+    s.save0 = -3i32
+    let r = w19d_rpc_002f44d8(mut s, 11i32, 22i32, 33i32, 44i32, 0x5000i64)
+    assert r == 0i32 && s.sema_count == 0i32
+    assert s.save0 == -3i32 && s.log_len == 0i32 && s.save_flushed == false && s.reply_word == 0i32
+    let t = W19dRpc002f44d8 {}
+    t.sema_count = 1i32
+    t.init_ok = false
+    t.save0 = -4i32
+    let r2 = w19d_rpc_002f44d8(mut t, 11i32, 22i32, 33i32, 44i32, 0x5000i64)
+    assert r2 == 0i32 && t.sema_count == 1i32 && t.save0 == -4i32 && t.save_flushed == false
+}
+
+test "FUN_002f44d8 success copies param5 bytes stores saves logs thrice and returns reply word" {
+    let s = W19dRpc002f44d8 {}
+    s.debug_word = 2i32
+    s.src_byte0 = 0x41i32
+    s.src_byte1 = 0x142i32
+    s.src_byte2 = 0x43i32
+    s.rpc_len = 1i32
+    s.rpc_addrs[0] = 0x3de390i32
+    s.rpc_cmds[0] = 9i32
+    s.rpc_rets[0] = 0i64
+    s.rpc_outs[0] = 123456i32
+    let r = w19d_rpc_002f44d8(mut s, 101i32, 202i32, 303i32, 404i32, 0x6000i64)
+    assert r == 123456i32 && s.reply_word == 123456i32
+    assert s.byte_d0 == 0x41i32 && s.byte_d1 == 0x42i32 && s.byte_d2 == 0x43i32
+    assert s.save0 == 101i32 && s.save1 == 202i32 && s.save2 == 303i32 && s.save3 == 404i32
+    assert s.log_len == 3i32
+    assert s.log_codes[0] == 0x460488i32 && s.log_codes[1] == 0x4604a0i32 && s.log_codes[2] == 0x4604b8i32
+    assert s.save_flushed == true && s.sema_count == 1i32
+}
+
+test "FUN_002f44d8 negative dispatch signals and returns 0 without third log and null param5 keeps bytes" {
+    let s = W19dRpc002f44d8 {}
+    s.debug_word = 1i32
+    s.byte_d0 = 91i32
+    s.byte_d1 = 92i32
+    s.byte_d2 = 93i32
+    s.reply_word = 999i32
+    s.rpc_len = 1i32
+    s.rpc_addrs[0] = 0x3de390i32
+    s.rpc_cmds[0] = 9i32
+    s.rpc_rets[0] = -1i64
+    s.rpc_outs[0] = 999i32
+    let r = w19d_rpc_002f44d8(mut s, 1i32, 2i32, 3i32, 4i32, 0i64)
+    assert r == 0i32 && s.reply_word == 999i32
+    assert s.byte_d0 == 91i32 && s.byte_d1 == 92i32 && s.byte_d2 == 93i32
+    assert s.save0 == 1i32 && s.save3 == 4i32
+    assert s.log_len == 2i32 && s.log_codes[0] == 0x460488i32 && s.log_codes[1] == 0x4604a0i32
+    assert s.save_flushed == true && s.sema_count == 1i32
+    let t = W19dRpc002f44d8 {}
+    t.debug_word = 0i32
+    t.rpc_len = 1i32
+    t.rpc_addrs[0] = 0x3de390i32
+    t.rpc_cmds[0] = 9i32
+    t.rpc_rets[0] = 3i64
+    t.rpc_outs[0] = -55i32
+    let r2 = w19d_rpc_002f44d8(mut t, 0i32, 0i32, 0i32, 0i32, 0i64)
+    assert r2 == -55i32 && t.reply_word == -55i32 && t.log_len == 0i32 && t.sema_count == 1i32
+    let u = W19dRpc002f44d8 {}
+    u.debug_word = -4i32
+    u.rpc_len = 1i32
+    u.rpc_addrs[0] = 0x3de390i32
+    u.rpc_cmds[0] = 9i32
+    u.rpc_rets[0] = 0i64
+    u.rpc_outs[0] = 0i32
+    let r3 = w19d_rpc_002f44d8(mut u, 9i32, 9i32, 9i32, 9i32, 0i64)
+    assert r3 == 0i32 && u.log_len == 0i32 && u.sema_count == 1i32 && u.save_flushed == true
+    let v = W19dRpc002f44d8 {}
+    let r4 = w19d_rpc_002f44d8(mut v, 1i32, 2i32, 3i32, 4i32, 0i64)
+    assert r4 == 0i32 && v.sema_count == 1i32 && v.reply_word == 0i32
+}
+
+// ---------------------------------------------------------------------------
+// FUN_002fc280: RCNT2 timer reschedule over the DAT_003dfe58 node chain
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W19dTimer002fc280 {
+    // Signed DAT_003dfe5c: the function returns at once when it is
+    // >= 0 (the original tests -1 < value).
+    pub dat_fe5c: i32 = -1i32,
+    pub dat_present: bool = true,
+    // Hardware registers: REG_RCNT2_MODE (read, and written back
+    // masked by FUN_002fc068) and REG_RCNT2_COUNT (read in the
+    // short-delta branch, written by FUN_002fc078).
+    pub reg_mode: u32 = 0u32,
+    pub reg_count: i32 = 0i32,
+    // Container triples: deadline = (w_at_+32 + w_at_+16) - w_at_+24
+    // (the int* +8/+4/+6 long reads at DAT_003dfe58).
+    pub cont_w16: i64 = 0i64,
+    pub cont_w24: i64 = 0i64,
+    pub cont_w32: i64 = 0i64,
+    // Node chain by parallel slots: id, next id (0 = end), triple.
+    pub head_id: i32 = 0i32,
+    pub node_ids: [i32; 8] = [0i32; 8],
+    pub node_next: [i32; 8] = [0i32; 8],
+    pub node_w16: [i64; 8] = [0i64; 8],
+    pub node_w24: [i64; 8] = [0i64; 8],
+    pub node_w32: [i64; 8] = [0i64; 8],
+    pub overflow: bool = false,
+}
+
+pub fn w19d_timer_deadline_002fc280(mut s: W19dTimer002fc280, slot: i32) -> i64 {
+    if slot >= 0i32 && slot < 8i32 {
+        return (s.node_w32[slot.to_u64()] + s.node_w16[slot.to_u64()]) - s.node_w24[slot.to_u64()]
+    }
+    s.overflow = true
+    0i64
+}
+
+pub fn w19d_timer_slot_002fc280(mut s: W19dTimer002fc280, id: i32) -> i32 {
+    let i = 0i32
+    while i < 8i32 {
+        if s.node_ids[i.to_u64()] == id { return i }
+        i += 1i32
+    }
+    s.overflow = true
+    -1i32
+}
+
+// FUN_002fc078(arg): write REG_RCNT2_COUNT.
+pub fn w19d_timer_fire078_002fc280(mut s: W19dTimer002fc280, arg: i32) {
+    s.reg_count = arg
+}
+
+// FUN_002fc068(arg): write REG_RCNT2_MODE.
+pub fn w19d_timer_fire068_002fc280(mut s: W19dTimer002fc280, arg: u32) {
+    s.reg_mode = arg
+}
+
+/// FUN_002fc280(param_1):
+///   Returns at once when DAT_003dfe5c >= 0. uVar2 is REG_RCNT2_MODE.
+///   When DAT_003dfe58 is null: FUN_002fc078(0) writes the count
+///   register, then FUN_002fc068(mode & 0xfffff7ff) writes the mode
+///   register back masked, and return. Otherwise uVar5 is
+///   the container deadline (w+32 + w+16) - w+24, and when the head
+///   node (*DAT_003dfe58) exists with deadline uVar3 < uVar5+0x7333,
+///   uVar5 becomes uVar3 and the chain is walked: each next node's
+///   deadline either exceeds uVar5+0x7333 (param_1 = uVar5-param_1,
+///   goto the tail) or replaces uVar5, until the chain ends
+///   (param_1 = uVar5-param_1 falls through). When the head test
+///   fails param_1 is likewise uVar5-param_1 with the container value.
+///   Tail: when param_1 < 0x7333, FUN_002fc078(REG_RCNT2_COUNT +
+///   (0x7333 >> ((mode&3)<<2))) writes the count register before
+///   FUN_002fc068(mode & 0xfffff7ff) writes the mode; otherwise
+///   FUN_002fc068(mode & 0xfffff7ff) writes the mode first, then
+///   FUN_002fc078(uVar5 >> ((mode&3)<<2)) writes the count register.
+///   Deadlines are signed i64 (all values are in range).
+pub fn w19d_timer_resched_002fc280(mut s: W19dTimer002fc280, param1: i64) {
+    if s.dat_fe5c >= 0i32 { return }
+    let mode = s.reg_mode
+    let masked = mode & 0xfffff7ffu32
+    if !s.dat_present {
+        w19d_timer_fire078_002fc280(mut s, 0i32)
+        w19d_timer_fire068_002fc280(mut s, masked)
+        return
+    }
+    let u5 = (s.cont_w32 + s.cont_w16) - s.cont_w24
+    let node_id = s.head_id
+    let entered = false
+    if node_id != 0i32 {
+        let slot = w19d_timer_slot_002fc280(mut s, node_id)
+        let u3 = w19d_timer_deadline_002fc280(mut s, slot)
+        if u3 < u5 + 29491i64 {
+            entered = true
+            u5 = u3
+        }
+    }
+    let goto_tail = false
+    let diff_param = param1
+    if entered {
+        while true {
+            let slot = w19d_timer_slot_002fc280(mut s, node_id)
+            if slot < 0i32 {
+                s.overflow = true
+                break
+            }
+            node_id = s.node_next[slot.to_u64()]
+            if node_id == 0i32 { break }
+            let nslot = w19d_timer_slot_002fc280(mut s, node_id)
+            let u3 = w19d_timer_deadline_002fc280(mut s, nslot)
+            if u5 + 29491i64 <= u3 {
+                diff_param = u5 - param1
+                goto_tail = true
+                break
+            }
+            u5 = u3
+        }
+    }
+    if !goto_tail { diff_param = u5 - param1 }
+    let shift = ((mode & 3u32) << 2u32).to_i64()
+    if diff_param < 29491i64 {
+        let delta = (29491i64 >> shift).to_i32()
+        w19d_timer_fire078_002fc280(mut s, s.reg_count + delta)
+        w19d_timer_fire068_002fc280(mut s, masked)
+        return
+    }
+    w19d_timer_fire068_002fc280(mut s, masked)
+    w19d_timer_fire078_002fc280(mut s, (u5 >> shift).to_i32())
+}
+
+fn w19d_make_timer_002fc280() -> W19dTimer002fc280 {
+    let s = W19dTimer002fc280 {}
+    // mode low bits 01 -> shift 4 (delta 0x7333>>4 = 1843); bit 11 set
+    // so the 0xfffff7ff mask is observable: masked = 0xf001.
+    s.reg_mode = 0xf801u32
+    s.reg_count = 100i32
+    s.dat_fe5c = -1i32
+    s.cont_w16 = 1000i64
+    s.cont_w24 = 1000i64
+    s.cont_w32 = 20000i64
+    s
+}
+
+fn w19d_timer_set_node_002fc280(mut s: W19dTimer002fc280, slot: i32, id: i32, next: i32, w16: i64, w24: i64, w32: i64) {
+    s.node_ids[slot.to_u64()] = id
+    s.node_next[slot.to_u64()] = next
+    s.node_w16[slot.to_u64()] = w16
+    s.node_w24[slot.to_u64()] = w24
+    s.node_w32[slot.to_u64()] = w32
+}
+
+test "FUN_002fc280 early return when fe5c non-negative and null container path" {
+    let s = w19d_make_timer_002fc280()
+    s.dat_fe5c = 0i32
+    s.head_id = 11i32
+    w19d_timer_resched_002fc280(mut s, 500i64)
+    assert s.reg_count == 100i32 && s.reg_mode == 0xf801u32
+    let t = w19d_make_timer_002fc280()
+    t.dat_present = false
+    w19d_timer_resched_002fc280(mut t, 500i64)
+    assert t.reg_count == 0i32 && t.reg_mode == 0xf001u32 && !t.overflow
+}
+
+test "FUN_002fc280 walk jumps to tail when a later deadline leaves the window" {
+    let s = w19d_make_timer_002fc280()
+    // container deadline 20000; head 5000 replaces it; next 6000 stays
+    // in window (5000+29491 > 6000) and replaces; next 40000 exceeds
+    // 6000+29491=35491, so param = 6000-0 < 0x7333 takes the
+    // count+delta branch: reg_count = 100 + 1843, reg_mode masked.
+    s.head_id = 11i32
+    w19d_timer_set_node_002fc280(mut s, 0i32, 11i32, 12i32, 5000i64, 1000i64, 1000i64)
+    w19d_timer_set_node_002fc280(mut s, 1i32, 12i32, 13i32, 6000i64, 1000i64, 1000i64)
+    w19d_timer_set_node_002fc280(mut s, 2i32, 13i32, 0i32, 40000i64, 10000i64, 10000i64)
+    w19d_timer_resched_002fc280(mut s, 0i64)
+    assert !s.overflow && s.reg_count == 1943i32 && s.reg_mode == 0xf001u32
+}
+
+test "FUN_002fc280 chain end with large min scaled branch writes mode then count" {
+    let s = w19d_make_timer_002fc280()
+    // container deadline 100000; head 50000 (< 100000+29491) replaces
+    // it; chain ends, param = 50000 >= 0x7333, so the mode register
+    // is written masked first and reg_count gets 50000 >> 4 = 3125.
+    s.cont_w32 = 100000i64
+    s.head_id = 21i32
+    w19d_timer_set_node_002fc280(mut s, 0i32, 21i32, 0i32, 50000i64, 1000i64, 1000i64)
+    w19d_timer_resched_002fc280(mut s, 0i64)
+    assert !s.overflow && s.reg_mode == 0xf001u32 && s.reg_count == 3125i32
+}
+
+test "FUN_002fc280 head missing or outside window uses container deadline" {
+    let s = w19d_make_timer_002fc280()
+    // head_id 0: container 20000; param = 20000-25000 = -5000 < 0x7333.
+    w19d_timer_resched_002fc280(mut s, 25000i64)
+    assert s.reg_count == 1943i32 && s.reg_mode == 0xf001u32
+    let t = w19d_make_timer_002fc280()
+    // head deadline 80000 is not < 20000+29491=49491: container kept,
+    // param = 20000-0 < 0x7333, same count+delta branch.
+    t.head_id = 31i32
+    w19d_timer_set_node_002fc280(mut t, 0i32, 31i32, 0i32, 80000i64, 1000i64, 1000i64)
+    w19d_timer_resched_002fc280(mut t, 0i64)
+    assert t.reg_count == 1943i32 && !t.overflow
+    let u = w19d_make_timer_002fc280()
+    // shift 0 (mode&3 == 0): delta is the full 0x7333 = 29491.
+    u.reg_mode = 0x0800u32
+    w19d_timer_resched_002fc280(mut u, 0i64)
+    assert u.reg_count == 29591i32 && u.reg_mode == 0u32
+}

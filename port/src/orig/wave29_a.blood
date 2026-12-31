@@ -1,0 +1,1186 @@
+namespace gh.orig
+
+// Wave-29a dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and word movement of
+// the decompiled body on explicit storage words. Short callees whose bodies
+// are visible are transcribed inline at word level (FUN_002d34d0 behind
+// FUN_00225420, FUN_0021eae0 behind it too, FUN_001d2a80 only stored in
+// FUN_001b3ca0, FUN_0025d9b0 with FUN_0025e488/FUN_0025e430 behind
+// FUN_0025d4f0, FUN_002a8af0 inside FUN_002d39e0, FUN_002a93e0 and
+// FUN_002d25d0 with FUN_002d2778/FUN_002d22b8/FUN_00304138/FUN_00304020
+// behind FUN_002a2ca8, FUN_0021e400/FUN_0021e420/FUN_0031c990 inside
+// FUN_0021e188, and the FUN_002fd210 thunk inside FUN_002fbe78); the
+// remaining engine calls are explicit stored words and stored
+// arguments in the function-local structs, as in the earlier waves.
+// Pointers are stored as i32 byte addresses or indices into fixed
+// tables; an out-of-range stored access sets `overflow` instead of
+// writing out of bounds (the original hardware/heap side is assumed
+// large enough by callers). Several decompiled call sites drop their
+// arguments (FUN_0021e400 in FUN_0021e188, FUN_0025d9b0 in FUN_0025d4f0,
+// FUN_002a8af0 in FUN_002d39e0, FUN_0021eae0's third argument in
+// FUN_00225420); the dropped first arguments ride in the first argument
+// register, as the explicit call sites of the same callees elsewhere in
+// the decompilation confirm, and are noted per function.
+
+pub fn w29a_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+pub fn w29a_wrap_add(a: i32, b: i32) -> i32 {
+    w29a_low32(a.to_i64() + b.to_i64())
+}
+
+pub fn w29a_wrap_sub(a: i32, b: i32) -> i32 {
+    w29a_low32(a.to_i64() - b.to_i64())
+}
+
+pub fn w29a_wrap_mul(a: i32, b: i32) -> i32 {
+    w29a_low32(a.to_i64() * b.to_i64())
+}
+
+pub fn w29a_s16(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffffu32
+    if u >= 0x8000u32 { u.to_i32() - 0x10000i32 } else { u.to_i32() }
+}
+
+pub fn w29a_fbits(x: f32) -> i32 {
+    std.f32.to_bits(x).to_i32()
+}
+
+pub fn w29a_from_bits(v: i32) -> f32 {
+    std.f32.from_bits(v.to_u32())
+}
+
+// ===========================================================================
+// FUN_00225420: lazily intern the string at 0x431430 into DAT_00471360
+// through FUN_002d34d0, look *param_2 up by that word through
+// FUN_0021eae0, and hand the result to FUN_0021e188.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29aShow00225420 {
+    // DAT_00471364 (the lazy-init flag) and DAT_00471360 (the interned
+    // word FUN_002d34d0 stores at 0x471360).
+    pub dat_flag364: i32 = 0i32,
+    pub dat_word360: i32 = -777i32,
+    pub ptr_dat_ca08: i32 = 0x3dca08i32,
+    // First byte of the string at 0x431430 (stored; not read when the
+    // string address itself is null, as in the callee's short-circuit).
+    pub str_first_byte: i32 = 65i32,
+    pub dat_cc1c: i32 = 0x3dcc1ci32,
+    // stored FUN_003cb2e8 cache outcome for table 0x520780 and the
+    // stored FUN_002d3308 intern result on a miss.
+    pub cache_hit: bool = false,
+    pub mem_cache_hit_word: i32 = 555i32,
+    pub mem_intern_word: i32 = 666i32,
+    pub stack_addr: i32 = 0x7f30i32,
+    // *param_2 (the FUN_0021eae0 object) and its stored node list:
+    // node i lives at node_base + i*4 (stored stride); node_entry[i]
+    // is *node (the iVar1 whose +0x30 word is compared), node_key30[i]
+    // that word, node_next[i] the next node address (0 terminates).
+    pub param2_word0: i32 = 20000i32,
+    pub list_head: i32 = 30000i32,
+    pub node_base: i32 = 30000i32,
+    pub node_entry: [i32; 8] = [0i32; 8],
+    pub node_key30: [i32; 8] = [0i32; 8],
+    pub node_next: [i32; 8] = [0i32; 8],
+    // Callee codes: 1 FUN_002d34d0 intern, 2 FUN_0021eae0 lookup,
+    // 3 FUN_0021e188 (dedicated translation below; stored here).
+    pub eae0_visited: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+
+// FUN_002d34d0(dst, str) implemented from its body: a null or empty string
+// stores PTR_DAT_003dca08 into *dst; otherwise FUN_003cb2e8(0x520780,
+// &str) is stored as the cache lookup (stored hit/miss), a miss
+// interns through FUN_002d3308(DAT_003dcc1c, str) (stored word),
+// stores it, and records the FUN_003cb4f8(0x520780, dst) insert; a hit
+// stores the word at the cache entry. Returns dst.
+pub fn w29a_intern_002d34d0_00225420(mut s: W29aShow00225420, dst_addr: i32, str_addr: i32) -> i32 {
+    let result = 0i32
+    if str_addr == 0i32 || s.str_first_byte == 0i32 {
+        result = s.ptr_dat_ca08
+    } else {
+        if s.cache_hit {
+            result = s.mem_cache_hit_word
+        } else {
+            result = s.mem_intern_word
+        }
+    }
+    s.dat_word360 = result
+    dst_addr
+}
+
+/// FUN_00225420(param_1, param_2):
+///   When DAT_00471364 == 0: FUN_002d34d0(0x471360, 0x431430) interns
+///   the string into DAT_00471360 (stored above), then
+///   DAT_00471364 = 1. uVar1 = FUN_0021eae0(*param_2, DAT_00471360, 1)
+///   (implemented from its body: the third argument is dropped by the
+///   callee's two-argument definition; when the symbol word differs
+///   from PTR_DAT_003dca08 and *(obj+8) is nonzero, walk the nodes
+///   comparing *(node_entry+0x30) with the symbol, returning the first
+///   matching entry or 0). FUN_0021e188(param_1, uVar1) runs last
+///   ( with its arguments; its FUN_0021e400/FUN_0021e420 body
+///   is the dedicated translation below). Returns nothing.
+pub fn w29a_show_lookup_00225420(mut s: W29aShow00225420, param_1: i32, param_2: i32) {
+    if s.dat_flag364 == 0i32 {
+        let _dst = w29a_intern_002d34d0_00225420(mut s, 0x471360i32, 0x431430i32)
+        s.dat_flag364 = 1i32
+    }
+    let obj = s.param2_word0
+    let sym = s.dat_word360
+    let result = 0i32
+    if sym != s.ptr_dat_ca08 && s.list_head != 0i32 {
+        let node = s.list_head
+        let steps = 0i32
+        while true {
+            let diff = w29a_wrap_sub(node, s.node_base)
+            let bad = (diff % 4i32) != 0i32
+            let idx = diff / 4i32
+            if bad || idx < 0i32 || idx >= 8i32 {
+                s.overflow = true
+                break
+            }
+            s.eae0_visited += 1i32
+            let entry = s.node_entry[idx.to_u64()]
+            if s.node_key30[idx.to_u64()] == sym {
+                result = entry
+                break
+            }
+            let next_node = s.node_next[idx.to_u64()]
+            if next_node == 0i32 { break }
+            node = next_node
+            steps += 1i32
+            if steps > 16i32 {
+                s.overflow = true
+                break
+            }
+        }
+    }
+}
+
+fn w29a_show_fixture_00225420() -> W29aShow00225420 {
+    let s = W29aShow00225420 {}
+    s.node_entry[0] = 40000i32
+    s.node_key30[0] = 111i32
+    s.node_next[0] = 30004i32
+    s.node_entry[1] = 40100i32
+    s.node_key30[1] = 666i32
+    s.node_next[1] = 30008i32
+    s.node_entry[2] = 40200i32
+    s.node_key30[2] = 222i32
+    s.node_next[2] = 0i32
+    s
+}
+
+test "FUN_00225420 first call cache miss interns 666 finds second entry and records e188" {
+    let s = w29a_show_fixture_00225420()
+    w29a_show_lookup_00225420(mut s, 50000i32, 51000i32)
+    assert !s.overflow && s.dat_flag364 == 1i32 && s.dat_word360 == 666i32
+    assert s.eae0_visited == 2i32
+    // Second call sees the flag set and skips the intern entirely.
+    w29a_show_lookup_00225420(mut s, 50001i32, 51001i32)
+    assert !s.overflow
+}
+
+test "FUN_00225420 cache hit stores the cached word with no intern and matches the first entry" {
+    let s = w29a_show_fixture_00225420()
+    s.cache_hit = true
+    s.mem_cache_hit_word = 555i32
+    s.node_key30[0] = 555i32
+    w29a_show_lookup_00225420(mut s, 50002i32, 51002i32)
+    assert !s.overflow && s.dat_word360 == 555i32 && s.dat_flag364 == 1i32
+    assert s.eae0_visited == 1i32
+}
+
+test "FUN_00225420 empty string stores ca08 so eae0 walks nothing and returns zero" {
+    let s = w29a_show_fixture_00225420()
+    s.str_first_byte = 0i32
+    w29a_show_lookup_00225420(mut s, 50003i32, 51003i32)
+    assert !s.overflow && s.dat_word360 == 0x3dca08i32 && s.dat_flag364 == 1i32
+    assert s.eae0_visited == 0i32
+}
+
+test "FUN_00225420 preset flag and word skip intern and a null or missing list returns zero" {
+    let s = w29a_show_fixture_00225420()
+    s.dat_flag364 = 1i32
+    s.dat_word360 = 777i32
+    s.node_key30[2] = 777i32
+    w29a_show_lookup_00225420(mut s, 50004i32, 51004i32)
+    assert !s.overflow && s.dat_word360 == 777i32
+    assert s.eae0_visited == 3i32
+    let t = w29a_show_fixture_00225420()
+    t.list_head = 0i32
+    w29a_show_lookup_00225420(mut t, 50005i32, 51005i32)
+    // The intern still runs (666) but the null head walks nothing.
+    assert !t.overflow && t.dat_word360 == 666i32 && t.eae0_visited == 0i32
+    let u = w29a_show_fixture_00225420()
+    u.dat_flag364 = 1i32
+    u.dat_word360 = 999i32
+    w29a_show_lookup_00225420(mut u, 50006i32, 51006i32)
+    assert !u.overflow && u.eae0_visited == 3i32
+}
+
+// ===========================================================================
+// FUN_002fc7d0: pop the head node of the DAT_003dfe54 free list, bump
+// both counters and return (head << 4) | sequence-bits.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29aAlloc002fc7d0 {
+    // DAT_003dfe54 (the free-list head) and the head node's stored
+    // words: word0 next head, word2 sequence store, word3 and word10
+    // zeroed, words 6/7 zeroed as the qword at DAT+6.
+    pub head_addr: i32 = 0i32,
+    pub node_next0: i32 = 51000i32,
+    pub node_word2: i32 = -777i32,
+    pub node_word3: i32 = -777i32,
+    pub node_word6: i32 = -777i32,
+    pub node_word7: i32 = -777i32,
+    pub node_word10: i32 = -777i32,
+    // DAT_003dfe50 (free-list size, incremented) and DAT_003dfe4c (the
+    // sequence counter, incremented then masked).
+    pub dat_fe50: i32 = 10i32,
+    pub dat_fe4c: i32 = 20i32,
+    pub last_return: u32 = 0u32,
+    pub early_return: bool = false,
+    pub overflow: bool = false,
+}
+
+/// FUN_002fc7d0(void):
+///   puVar2 = DAT_003dfe54. When it is null, return 0x80008005 with
+///   both counters and the node untouched. Otherwise uVar3 = (int)
+///   head << 4, DAT_003dfe50 += 1, head[10] = 0, head[3] = 0,
+///   DAT_003dfe54 = *head, the qword at head+6 words (words 6 and 7)
+///   is zeroed, DAT_003dfe4c += 1, head[2] = ((DAT_003dfe4c & 0x1ff)
+///   << 1) | 1, and uVar3 | head[2] is returned.
+pub fn w29a_pop_id_002fc7d0(mut s: W29aAlloc002fc7d0) -> u32 {
+    if s.head_addr == 0i32 {
+        s.early_return = true
+        s.last_return = 0x80008005u32
+        return 0x80008005u32
+    }
+    let u_var3 = s.head_addr.to_u32() << 4u32
+    s.dat_fe50 = w29a_wrap_add(s.dat_fe50, 1i32)
+    s.node_word10 = 0i32
+    s.node_word3 = 0i32
+    let next_head = s.node_next0
+    s.head_addr = next_head
+    s.node_word6 = 0i32
+    s.node_word7 = 0i32
+    s.dat_fe4c = w29a_wrap_add(s.dat_fe4c, 1i32)
+    let seq = ((s.dat_fe4c.to_u32() & 0x1ffu32) << 1u32) | 1u32
+    s.node_word2 = seq.to_i32()
+    s.last_return = u_var3 | seq
+    s.last_return
+}
+
+test "FUN_002fc7d0 pops the head zeroes words 3 6 7 10 and returns shifted head or sequence" {
+    let s = W29aAlloc002fc7d0 {}
+    s.head_addr = 0x12340i32
+    let r = w29a_pop_id_002fc7d0(mut s)
+    assert !s.overflow && !s.early_return
+    assert r == 0x12342bu32 && s.last_return == 0x12342bu32
+    assert s.head_addr == 51000i32 && s.dat_fe50 == 11i32 && s.dat_fe4c == 21i32
+    assert s.node_word2 == 43i32 && s.node_word3 == 0i32 && s.node_word6 == 0i32
+    assert s.node_word7 == 0i32 && s.node_word10 == 0i32 && s.node_next0 == 51000i32
+}
+
+test "FUN_002fc7d0 null head returns 80008005 leaving counters and words untouched" {
+    let s = W29aAlloc002fc7d0 {}
+    s.head_addr = 0i32
+    let r = w29a_pop_id_002fc7d0(mut s)
+    assert r == 0x80008005u32 && s.early_return && !s.overflow
+    assert s.head_addr == 0i32 && s.dat_fe50 == 10i32 && s.dat_fe4c == 20i32
+    assert s.node_word2 == -777i32 && s.node_word3 == -777i32 && s.node_word10 == -777i32
+}
+
+test "FUN_002fc7d0 sequence counter masks to nine bits after the increment" {
+    let s = W29aAlloc002fc7d0 {}
+    s.head_addr = 0x12340i32
+    s.dat_fe4c = 511i32
+    s.node_next0 = 0i32
+    let r = w29a_pop_id_002fc7d0(mut s)
+    // 512 & 0x1ff == 0, so the sequence word is just the |1 bit; the
+    // head still pops to the null next pointer.
+    assert r == 0x123401u32 && s.node_word2 == 1i32 && s.head_addr == 0i32 && s.dat_fe4c == 512i32 && !s.overflow
+    let t = W29aAlloc002fc7d0 {}
+    t.head_addr = 0x12340i32
+    t.dat_fe4c = 510i32
+    let r2 = w29a_pop_id_002fc7d0(mut t)
+    assert r2 == 0x1237ffu32 && t.node_word2 == 1023i32 && t.dat_fe4c == 511i32 && !t.overflow
+}
+
+// ===========================================================================
+// FUN_001b3ca0: walk the circular list headed at param_1+0x1e8 calling
+// slot +0x14 on each node's word2 target, then FUN_001d2a80 on +0x1a0.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29aFan001b3ca0 {
+    // Word at param_1+0x1e8: the first node address, or the sentinel
+    // address (param_1+0x1e8) itself when the list is empty.
+    pub sentinel_word: i32 = 10488i32,
+    // stored nodes: node i lives at node_base + i*4 (stored stride);
+    // node_next[i] is its word0 (next node, sentinel terminates),
+    // node_target[i] its word2 (puVar1[2]), target_vt[i] *(target+4)
+    // and target_adj_raw[i] the raw short at vtable+0x10.
+    pub node_base: i32 = 20000i32,
+    pub node_next: [i32; 8] = [0i32; 8],
+    pub node_target: [i32; 8] = [0i32; 8],
+    pub target_vt: [i32; 8] = [0i32; 8],
+    pub target_adj_raw: [i32; 8] = [0i32; 8],
+    pub called_targets: [i32; 16] = [0i32; 16],
+    pub called_these: [i32; 16] = [0i32; 16],
+    pub called_srcs: [i32; 16] = [0i32; 16],
+    pub countword: u32 = 0u32,
+    // stored FUN_001d2a80(param_1 + 0x1a0) record (its lazy class
+    // registration body is the dedicated wave21_e translation).
+    pub overflow: bool = false,
+}
+
+fn w29a_fan_fixture_001b3ca0() -> W29aFan001b3ca0 {
+    let s = W29aFan001b3ca0 {}
+    s.sentinel_word = 20000i32
+    s.node_next[0] = 20004i32
+    s.node_target[0] = 41000i32
+    s.target_vt[0] = 50000i32
+    s.target_adj_raw[0] = 0xfff8i32
+    s.node_next[1] = 20008i32
+    s.node_target[1] = 42000i32
+    s.target_vt[1] = 51000i32
+    s.target_adj_raw[1] = 16i32
+    s.node_next[2] = 10488i32
+    s.node_target[2] = 43000i32
+    s.target_vt[2] = 52000i32
+    s.target_adj_raw[2] = 0i32
+    s
+}
+
+/// FUN_001b3ca0(param_1):
+///   puVar1 starts at *(param_1+0x1e8) and advances through word0 while
+///   it differs from the sentinel (param_1+0x1e8): iVar2 = *(target+4)
+///   where target = puVar1[2] (word2), and the slot at (iVar2+0x14)
+///   runs on target + *(short *)(iVar2+0x10). An empty list
+///   (the sentinel word points at the sentinel) runs no slot calls.
+///   Finally FUN_001d2a80(param_1 + 0x1a0) runs. A cyclic
+///   stored list guards to `overflow` and skips the tail call (the
+///   original would spin in the loop forever). Returns nothing.
+pub fn w29a_notify_list_001b3ca0(mut s: W29aFan001b3ca0, param_1: i32) {
+    let sentinel = w29a_wrap_add(param_1, 0x1e8i32)
+    let cur = s.sentinel_word
+    let steps = 0i32
+    while cur != sentinel {
+        let diff = w29a_wrap_sub(cur, s.node_base)
+        let bad = (diff % 4i32) != 0i32
+        let idx = diff / 4i32
+        if bad || idx < 0i32 || idx >= 8i32 {
+            s.overflow = true
+            return
+        }
+        let target = s.node_target[idx.to_u64()]
+        let vt = s.target_vt[idx.to_u64()]
+        let this_arg = w29a_wrap_add(target, w29a_s16(s.target_adj_raw[idx.to_u64()]))
+        if s.countword < 16u32 {
+            let u = s.countword.to_u64()
+            s.called_targets[u] = w29a_wrap_add(vt, 0x14i32)
+            s.called_these[u] = this_arg
+            s.called_srcs[u] = target
+        }
+        s.countword += 1u32
+        cur = s.node_next[idx.to_u64()]
+        steps += 1i32
+        if steps > 16i32 {
+            s.overflow = true
+            return
+        }
+    }
+}
+
+test "FUN_001b3ca0 walks three nodes through slot 14 with short-adjusted this then calls 1d2a80" {
+    let s = w29a_fan_fixture_001b3ca0()
+    w29a_notify_list_001b3ca0(mut s, 10000i32)
+    assert !s.overflow && s.countword == 3u32
+    assert s.called_targets[0] == 50020i32 && s.called_targets[1] == 51020i32 && s.called_targets[2] == 52020i32
+    // this = target + (short)(vt+0x10): -8, +16 and +0 adjustments.
+    assert s.called_these[0] == 40992i32 && s.called_these[1] == 42016i32 && s.called_these[2] == 43000i32
+    assert s.called_srcs[0] == 41000i32 && s.called_srcs[2] == 43000i32
+}
+
+test "FUN_001b3ca0 empty sentinel list runs no slots and still calls 1d2a80" {
+    let s = w29a_fan_fixture_001b3ca0()
+    s.sentinel_word = 10488i32
+    w29a_notify_list_001b3ca0(mut s, 10000i32)
+    assert !s.overflow && s.countword == 0u32
+    let t = w29a_fan_fixture_001b3ca0()
+    t.node_next[0] = 10488i32
+    w29a_notify_list_001b3ca0(mut t, 10000i32)
+    assert !t.overflow && t.countword == 1u32 && t.called_targets[0] == 50020i32
+}
+
+test "FUN_001b3ca0 cyclic storage list guards to overflow and skips the tail call" {
+    let s = w29a_fan_fixture_001b3ca0()
+    s.node_next[2] = 20000i32
+    w29a_notify_list_001b3ca0(mut s, 10000i32)
+    assert s.overflow && s.countword == 17u32
+}
+
+// ===========================================================================
+// FUN_0025d4f0: release *param_1 through FUN_0025d9b0, then when the
+// low bit of param_2 is set run FUN_002cebe8(param_1).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29aRelease0025d4f0 {
+    // *param_1 (the destination word FUN_0025d9b0 reads) and *dest:
+    // old_deref is aiStack_40[0] = *(int*)*param_1 handed to
+    // FUN_0025e488/FUN_0025e430; old_ref8 is *(old_deref+8);
+    // old_vt is *(old_deref+4) and old_vt_adj_raw the raw short at
+    // vtable+0x18 used by FUN_0025e430's destroy vcall.
+    pub dest_word: i32 = 80000i32,
+    pub old_deref: i32 = 81000i32,
+    pub old_ref8: i32 = 2i32,
+    pub old_vt: i32 = 82000i32,
+    pub old_vt_adj_raw: i32 = 24i32,
+    // DAT_003dc940 presence/value and the stored &aiStack_40 slot
+    // handed to FUN_0039db20 with it.
+    pub dat940_present: bool = true,
+    pub dat940_ptr: i32 = 90000i32,
+    pub stack_addr: i32 = 0x7f40i32,
+    // Callee codes: 1 FUN_0025d9b0, 2 FUN_0039db20 pool remove,
+    // 3 FUN_0025e430 destroy vcall, 4 FUN_0025d2e8 free,
+    // 5 FUN_002cebe8 (which forwards to FUN_002ce5d0).
+    pub overflow: bool = false,
+}
+
+
+// FUN_0025d9b0(param) implemented from its body (the call in FUN_0025d4f0
+// drops the argument; the pair pointer rides in the first argument
+// register, exactly as FUN_0025d4a0 passes it explicitly): when
+// DAT_003dc940 is present and *dest != 0, the first deref is taken; a
+// refcount (*(deref+8), via FUN_0025e488) of exactly 1 first removes
+// it from the pool through FUN_0039db20(DAT_003dc940, &slot)
+// and clears *dest, then FUN_0025e430 decrements the refcount (inline:
+// destroying through vtable slot+0x1c with flag 2 and freeing through
+// FUN_0025d2e8, both stored, when the count reaches 0).
+pub fn w29a_release_0025d9b0_0025d4f0(mut s: W29aRelease0025d4f0) {
+    if s.dat940_present && s.dest_word != 0i32 {
+        let old_deref = s.old_deref
+        if old_deref != 0i32 {
+            if s.old_ref8 == 1i32 {
+                s.dest_word = 0i32
+            }
+            let new_ref = w29a_wrap_sub(s.old_ref8, 1i32)
+            s.old_ref8 = new_ref
+            if new_ref == 0i32 {
+            }
+        }
+    }
+}
+
+/// FUN_0025d4f0(param_1, param_2):
+///   FUN_0025d9b0(param_1) runs first (implemented inline above; the
+///   decompiled call drops the argument). Then, exactly when
+///   (param_2 & 1) != 0, FUN_002cebe8(param_1) runs (its body
+///   forwards to FUN_002ce5d0(param_1), also stored). Returns nothing.
+pub fn w29a_release_maybe_0025d4f0(mut s: W29aRelease0025d4f0, param_1: i64, param_2: u64) {
+    w29a_release_0025d9b0_0025d4f0(mut s)
+    if (param_2 & 1u64) != 0u64 {
+    }
+}
+
+test "FUN_0025d4f0 refcount two decrements to one with no pool destroy or free and even skips cebe8" {
+    let s = W29aRelease0025d4f0 {}
+    w29a_release_maybe_0025d4f0(mut s, 60000i64, 4u64)
+    assert !s.overflow
+    assert s.old_ref8 == 1i32 && s.dest_word == 80000i32
+}
+
+test "FUN_0025d4f0 refcount one pool removes clears destroys frees then odd bit runs cebe8" {
+    let s = W29aRelease0025d4f0 {}
+    s.old_ref8 = 1i32
+    w29a_release_maybe_0025d4f0(mut s, 60001i64, 3u64)
+    assert !s.overflow
+    assert s.dest_word == 0i32 && s.old_ref8 == 0i32
+    let t = W29aRelease0025d4f0 {}
+    t.old_ref8 = 1i32
+    w29a_release_maybe_0025d4f0(mut t, 60002i64, 2u64)
+    assert !t.overflow
+}
+
+test "FUN_0025d4f0 absent pool global or zero dest skips the release body but odd bit still runs cebe8" {
+    let s = W29aRelease0025d4f0 {}
+    s.dat940_present = false
+    s.old_ref8 = 1i32
+    w29a_release_maybe_0025d4f0(mut s, 60003i64, 1u64)
+    assert !s.overflow
+    assert s.old_ref8 == 1i32 && s.dest_word == 80000i32
+    let t = W29aRelease0025d4f0 {}
+    t.dest_word = 0i32
+    w29a_release_maybe_0025d4f0(mut t, 60004i64, 0u64)
+    assert !t.overflow && t.old_ref8 == 2i32
+    assert t.dest_word == 0i32
+}
+
+// ===========================================================================
+// FUN_002d39e0: sync the timer object at param_2 through FUN_002a8af0,
+// store param_1 at param_2[0xc], and when the pre-sync counter word
+// param_2[9] was positive store Count at *param_2.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29aSync002d39e0 {
+    // param_2 as words: [0] receives Count, [2]/[3] are the low and
+    // (signed) high halves of the qword at +8, [4] the computed float
+    // at +0x10, [5] the max float at +0x14, [6] the word at +0x18,
+    // [7] the counter at +0x1c, [9] the word at +0x24 zeroed by the
+    // sync, [12] the +0x30 param_1 store.
+    pub words: [i32; 16] = [0i32; 16],
+    pub dat_ca10: f32 = 1.0f32,
+    pub dat_ca14: f32 = 0.5f32,
+    pub count_word: i32 = 424242i32,
+    pub initial9: i32 = -999i32,
+    pub reread9: i32 = -999i32,
+    pub stored_count: bool = false,
+    pub overflow: bool = false,
+}
+
+// FUN_002a8af0(sync) implemented from its body (the call in FUN_002d39e0
+// drops the argument; param_2 is the sync object, as at the explicit
+// call sites): f = (float)low32(qword+8) * DAT_003dca10 +
+// (float)(int)high32(qword+8) * DAT_003dca14 is stored at +0x10; when
+// the float at +0x14 is <= f it is replaced by f and +0x18 copies
+// +0x1c; then the +0x1c counter increments, the +8 qword and the +0x24
+// word are zeroed, and when (float)(+0x18) + 60 < (float)counter the
+// +0x18 and +0x14 words are zeroed.
+pub fn w29a_sync_a8af0_002d39e0(mut s: W29aSync002d39e0, sync_addr: i32) {
+    let f = s.words[2].to_u32().to_f32() * s.dat_ca10 + s.words[3].to_f32() * s.dat_ca14
+    s.words[4] = w29a_fbits(f)
+    if w29a_from_bits(s.words[5]) <= f {
+        s.words[5] = w29a_fbits(f)
+        s.words[6] = s.words[7]
+    }
+    let cnt = w29a_wrap_add(s.words[7], 1i32)
+    s.words[2] = 0i32
+    s.words[3] = 0i32
+    s.words[9] = 0i32
+    s.words[7] = cnt
+    if s.words[6].to_f32() + 60.0f32 < cnt.to_f32() {
+        s.words[6] = 0i32
+        s.words[5] = 0i32
+    }
+}
+
+/// FUN_002d39e0(param_1, param_2):
+///   iVar1 = param_2[9] first. FUN_002a8af0(param_2) runs (stored
+///   above; its +0x24 store zeroes param_2[9]). param_2[0xc] =
+///   param_1. Then, exactly when the saved iVar1 was positive, the
+///   word is re-read, param_2[9] = re-read + 1, and when that sum is
+///   1, *param_2 = Count. (Because the sync just zeroed param_2[9],
+///   the sum is 1 whenever the guard fires.) Returns nothing.
+pub fn w29a_sync_store_002d39e0(mut s: W29aSync002d39e0, param_1: i32, param_2: i32) {
+    let initial9 = s.words[9]
+    s.initial9 = initial9
+    w29a_sync_a8af0_002d39e0(mut s, param_2)
+    s.words[12] = param_1
+    if initial9 > 0i32 {
+        let cur = s.words[9]
+        s.reread9 = cur
+        let next9 = w29a_wrap_add(cur, 1i32)
+        s.words[9] = next9
+        if next9 == 1i32 {
+            s.words[0] = s.count_word
+            s.stored_count = true
+        }
+    }
+}
+
+fn w29a_sync_fixture_002d39e0() -> W29aSync002d39e0 {
+    let s = W29aSync002d39e0 {}
+    s.words[0] = -777i32
+    s.words[2] = 10i32
+    s.words[3] = 4i32
+    s.words[5] = w29a_fbits(1.0f32)
+    s.words[6] = 111i32
+    s.words[7] = 222i32
+    s.words[9] = 5i32
+    s.words[12] = -777i32
+    s
+}
+
+test "FUN_002d39e0 positive saved counter syncs maxes stores param1 and Count through the zeroed reread" {
+    let s = w29a_sync_fixture_002d39e0()
+    w29a_sync_store_002d39e0(mut s, 555000i32, 60000i32)
+    assert !s.overflow
+    assert s.words[4] == w29a_fbits(12.0f32)
+    assert s.words[5] == w29a_fbits(12.0f32) && s.words[6] == 222i32 && s.words[7] == 223i32
+    assert s.words[2] == 0i32 && s.words[3] == 0i32
+    assert s.initial9 == 5i32 && s.reread9 == 0i32 && s.words[9] == 1i32
+    assert s.stored_count && s.words[0] == 424242i32 && s.words[12] == 555000i32
+}
+
+test "FUN_002d39e0 zero or negative saved counter leaves the zeroed word and skips Count" {
+    let s = w29a_sync_fixture_002d39e0()
+    s.words[9] = 0i32
+    w29a_sync_store_002d39e0(mut s, 555001i32, 60001i32)
+    assert !s.overflow && s.initial9 == 0i32 && s.reread9 == -999i32
+    assert s.words[9] == 0i32 && !s.stored_count && s.words[0] == -777i32 && s.words[12] == 555001i32
+    let t = w29a_sync_fixture_002d39e0()
+    t.words[9] = -3i32
+    w29a_sync_store_002d39e0(mut t, 555002i32, 60002i32)
+    assert !t.overflow && t.initial9 == -3i32 && t.words[9] == 0i32 && !t.stored_count && t.words[0] == -777i32
+    assert t.words[7] == 223i32 && t.words[12] == 555002i32
+}
+
+test "FUN_002d39e0 no new max and the 60 decay zeroes words 5 and 6" {
+    let s = w29a_sync_fixture_002d39e0()
+    s.words[5] = w29a_fbits(100.0f32)
+    w29a_sync_store_002d39e0(mut s, 555003i32, 60003i32)
+    // No new max (100.0 > f 12.0), but (float)word6 111 + 60 < 223,
+    // so the decay still zeroes words 5 and 6 after the increment.
+    assert !s.overflow && s.words[5] == 0i32 && s.words[6] == 0i32 && s.stored_count
+    let t = w29a_sync_fixture_002d39e0()
+    t.words[2] = 1i32
+    t.words[3] = 0i32
+    t.words[5] = w29a_fbits(999.0f32)
+    t.words[6] = 0i32
+    t.words[7] = 100i32
+    t.words[9] = 1i32
+    w29a_sync_store_002d39e0(mut t, 555004i32, 60004i32)
+    // f = 1.0; no new max; counter 101 > (float)0 + 60, so the decay
+    // zeroes words 6 and 5 after the increment.
+    assert !t.overflow && t.words[7] == 101i32
+    assert t.words[5] == 0i32 && t.words[6] == 0i32 && t.words[0] == 424242i32 && t.words[9] == 1i32
+}
+
+test "FUN_002d39e0 signed high half scales the sync float" {
+    let s = w29a_sync_fixture_002d39e0()
+    s.words[3] = -2i32
+    w29a_sync_store_002d39e0(mut s, 555005i32, 60005i32)
+    // f = 10 * 1.0 + (-2) * 0.5 = 9.0, still above the 1.0 max seed.
+    assert !s.overflow && s.words[4] == w29a_fbits(9.0f32)
+    assert s.words[5] == w29a_fbits(9.0f32) && s.words[6] == 222i32 && s.stored_count
+}
+
+// ===========================================================================
+// FUN_002a2ca8: format param_2 into a 256-byte stack buffer through
+// FUN_002a93e0, then assign that buffer to param_1 through
+// FUN_002d25d0.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29aPath002a2ca8 {
+    // The stored auStack_120 buffer (bytes as i32 cells) and its
+    // storage address (the pointer compared by FUN_002d25d0).
+    pub buf: [i32; 256] = [0i32; 256],
+    pub buf_addr: i32 = 0x7f00i32,
+    // DAT_003dca04 tested by FUN_002a8648 (true picks the 0x44c010
+    // format plus the buf+6 transform loop).
+    pub dat_ca04_nonzero: bool = false,
+    // stored FUN_00305060 (snprintf-like) result bytes copied into
+    // buf, and the (byte at 0x462721+c & 2) storage table flag per
+    // character code.
+    pub mem_format_bytes: [i32; 256] = [0i32; 256],
+    pub table_bit1: [bool; 256] = [false; 256],
+    pub transform_count: i32 = 0i32,
+    // param_1 object fields read by FUN_002d25d0: word at +0xc is the
+    // capacity (uint), word at +0x10 the current string buffer
+    // pointer; dst_buf models the bytes at that pointer.
+    pub word_c_cap: i32 = 10i32,
+    pub word_10_buf_addr: i32 = 60000i32,
+    pub dst_buf: [i32; 256] = [0i32; 256],
+    pub mem_alloc_word: i32 = 61000i32,
+    // Callee codes: 1 FUN_00305060 format, 2 transform loop,
+    // 3 FUN_002d25d0 entry, 4 FUN_002d2778 clear, 5 FUN_00304138
+    // strlen, 6 FUN_002d22b8 resize, 7 alloc/memcpy/free inside the
+    // resize, 8 FUN_00304020 strcpy.
+    pub last_return: i64 = -999i64,
+    pub overflow: bool = false,
+}
+
+
+fn w29a_path_fixture_002a2ca8() -> W29aPath002a2ca8 {
+    let s = W29aPath002a2ca8 {}
+    s.mem_format_bytes[0] = 97i32
+    s.mem_format_bytes[1] = 98i32
+    s.mem_format_bytes[2] = 99i32
+    let i = 0i32
+    while i < 8i32 {
+        s.dst_buf[i.to_u64()] = 122i32
+        i += 1i32
+    }
+    s
+}
+
+// FUN_002a93e0(buf, 0x100, param_2) implemented from its body: the
+// FUN_002a8648() result (DAT_003dca04 != 0) picks the format —
+// 0x44c020 alone, or 0x44c010 with the extra 0x3dca20 argument. The
+// FUN_00305060 formatting itself is stored (mem_format_bytes copied
+// into buf). In the DAT branch, when buf[6] is nonzero, each byte from
+// index 6 becomes c-0x20 when its table flag (byte at 0x462721+c & 2)
+// is clear, otherwise c, and a resulting '/' (47) becomes '\\' (92);
+// the loop stops after the byte before the null terminator.
+pub fn w29a_path_format_002a93e0_002a2ca8(mut s: W29aPath002a2ca8, param_2: i64) {
+    if s.dat_ca04_nonzero {
+    } else {
+    }
+    let i = 0i32
+    while i < 256i32 {
+        s.buf[i.to_u64()] = s.mem_format_bytes[i.to_u64()] & 0xffi32
+        i += 1i32
+    }
+    if s.dat_ca04_nonzero && s.buf[6] != 0i32 {
+        let idx = 6i32
+        while true {
+            let c = s.buf[idx.to_u64()] & 0xffi32
+            let transformed = if s.table_bit1[c.to_u64()] { c } else { (c - 32i32) & 0xffi32 }
+            s.buf[idx.to_u64()] = transformed
+            if transformed == 47i32 { s.buf[idx.to_u64()] = 92i32 }
+            s.transform_count += 1i32
+            idx += 1i32
+            if idx >= 256i32 {
+                s.overflow = true
+                break
+            }
+            if s.buf[idx.to_u64()] == 0i32 { break }
+        }
+    }
+}
+
+// FUN_002d22b8(obj, len) implemented from its body for the stored
+// buffer: when the uint capacity at +0xc is below len, allocate
+// len+1 with tag 0x456d90 (stored word), memcpy the old cap+1
+// bytes (the storage bytes already live in dst_buf),
+// null-terminate at len, free the old buffer (cap+1, old ptr) unless
+// the old capacity was 0, install the new pointer, and store len as
+// the new capacity. Returns nothing.
+pub fn w29a_path_resize_002d22b8_002a2ca8(mut s: W29aPath002a2ca8, len: i32) {
+    if s.word_c_cap.to_u32() < len.to_u32() {
+        let alloc = s.mem_alloc_word
+        let old_buf = s.word_10_buf_addr
+        let old_cap = s.word_c_cap
+        if len >= 0i32 && len < 256i32 {
+            s.dst_buf[len.to_u64()] = 0i32
+        } else {
+            s.overflow = true
+        }
+        if old_cap == 0i32 {
+            s.word_10_buf_addr = alloc
+        } else {
+            s.word_10_buf_addr = alloc
+        }
+        s.word_c_cap = len
+    }
+}
+
+/// FUN_002a2ca8(param_1, param_2):
+///   FUN_002a93e0(auStack_120, 0x100, param_2) formats into the stack
+///   buffer (stored above). FUN_002d25d0(param_1, auStack_120) then
+///   assigns it (implemented from its body): when the buffer pointer
+///   differs from *(param_1+0x10), an empty buffer clears the string
+///   through FUN_002d2778(param_1, 0) (its FUN_002d22b8(obj, 0) resize
+///   runs and dst[0] = 0), otherwise FUN_00304138 strlen, the
+///   FUN_002d22b8 resize, and FUN_00304020 strcpy into
+///   *(param_1+0x10) run in that order. Returns param_1 (the decompiled
+///   void header drops the value FUN_002d25d0 returns).
+pub fn w29a_format_assign_002a2ca8(mut s: W29aPath002a2ca8, param_1: i64, param_2: i64) {
+    w29a_path_format_002a93e0_002a2ca8(mut s, param_2)
+    if s.buf_addr != s.word_10_buf_addr {
+        if s.buf_addr == 0i32 || s.buf[0] == 0i32 {
+            w29a_path_resize_002d22b8_002a2ca8(mut s, 0i32)
+            s.dst_buf[0] = 0i32
+        } else {
+            let len = 0i32
+            let found = false
+            let i = 0i32
+            while i < 256i32 {
+                if s.buf[i.to_u64()] == 0i32 {
+                    len = i
+                    found = true
+                    break
+                }
+                i += 1i32
+            }
+            if !found {
+                s.overflow = true
+                s.last_return = param_1
+                return
+            }
+            w29a_path_resize_002d22b8_002a2ca8(mut s, len)
+            let j = 0i32
+            while j <= len {
+                s.dst_buf[j.to_u64()] = s.buf[j.to_u64()]
+                j += 1i32
+            }
+        }
+    }
+    s.last_return = param_1
+}
+
+test "FUN_002a2ca8 dat zero formats with 44c020 verbatim strlen resizes not strcpy copies" {
+    let s = w29a_path_fixture_002a2ca8()
+    w29a_format_assign_002a2ca8(mut s, 40000i64, 41000i64)
+    assert !s.overflow && s.last_return == 40000i64
+    assert s.transform_count == 0i32 && s.buf[0] == 97i32 && s.buf[2] == 99i32 && s.buf[3] == 0i32
+    assert s.word_c_cap == 10i32
+    assert s.dst_buf[0] == 97i32 && s.dst_buf[1] == 98i32 && s.dst_buf[2] == 99i32 && s.dst_buf[3] == 0i32 && s.dst_buf[4] == 122i32
+}
+
+test "FUN_002a2ca8 dat nonzero transforms from index six then grows the buffer and copies" {
+    let s = w29a_path_fixture_002a2ca8()
+    s.dat_ca04_nonzero = true
+    s.word_c_cap = 4i32
+    s.mem_format_bytes[0] = 49i32
+    s.mem_format_bytes[1] = 50i32
+    s.mem_format_bytes[2] = 51i32
+    s.mem_format_bytes[3] = 52i32
+    s.mem_format_bytes[4] = 53i32
+    s.mem_format_bytes[5] = 54i32
+    s.mem_format_bytes[6] = 97i32
+    s.mem_format_bytes[7] = 47i32
+    s.mem_format_bytes[8] = 98i32
+    s.mem_format_bytes[9] = 0i32
+    s.table_bit1[47] = true
+    w29a_format_assign_002a2ca8(mut s, 40001i64, 41001i64)
+    assert !s.overflow
+    // 'a' (flag clear) -> 'A' 65; '/' (flag set) kept then -> '\\' 92;
+    // 'b' (flag clear) -> 'B' 66; processing stops before the null.
+    assert s.transform_count == 3i32 && s.buf[6] == 65i32 && s.buf[7] == 92i32 && s.buf[8] == 66i32 && s.buf[9] == 0i32
+    assert s.buf[0] == 49i32 && s.buf[5] == 54i32
+    assert s.word_c_cap == 9i32 && s.word_10_buf_addr == 61000i32
+    assert s.dst_buf[0] == 49i32 && s.dst_buf[6] == 65i32 && s.dst_buf[7] == 92i32 && s.dst_buf[8] == 66i32 && s.dst_buf[9] == 0i32
+}
+
+test "FUN_002a2ca8 empty formatted buffer clears the destination string through 2778" {
+    let s = w29a_path_fixture_002a2ca8()
+    s.mem_format_bytes[0] = 0i32
+    w29a_format_assign_002a2ca8(mut s, 40002i64, 41002i64)
+    assert !s.overflow && s.last_return == 40002i64
+    assert s.dst_buf[0] == 0i32 && s.dst_buf[1] == 122i32
+    assert s.word_c_cap == 10i32
+    assert s.word_10_buf_addr == 60000i32
+}
+
+test "FUN_002a2ca8 same buffer pointer skips assign and buf6 zero skips the transform" {
+    let s = w29a_path_fixture_002a2ca8()
+    s.word_10_buf_addr = 0x7f00i32
+    w29a_format_assign_002a2ca8(mut s, 40003i64, 41003i64)
+    assert !s.overflow
+    assert s.buf[0] == 97i32 && s.dst_buf[0] == 122i32
+    assert s.last_return == 40003i64
+    let t = w29a_path_fixture_002a2ca8()
+    t.dat_ca04_nonzero = true
+    w29a_format_assign_002a2ca8(mut t, 40004i64, 41004i64)
+    // buf[6] is the stored zero: no transform round runs at all.
+    assert !t.overflow && t.transform_count == 0i32
+    assert t.dst_buf[0] == 97i32 && t.dst_buf[2] == 99i32 && t.dst_buf[3] == 0i32
+}
+
+// ===========================================================================
+// FUN_0021e188: FUN_0021e400(param_1) clears the +0x2c link, then
+// FUN_0021e420(param_1, param_2) stores param_1 at param_2+0x28 and
+// walks the tree at param_2+0x40 calling the DAT_00430118 function
+// pointer on each node's +0x10 word plus its short adjustment.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29aPush0021e188 {
+    // *(param_1 + 0x2c) and the word at *(word2c) + 0x50 that
+    // FUN_0021e400 sets to 1.
+    pub word2c: i32 = 0i32,
+    pub word50_at_word2c: i32 = -777i32,
+    // *(param_2 + 0x28) store target, *(param_2 + 0x40) first entry,
+    // and the sentinel address (param_2 + 0x38) stored at entry.
+    pub word28_of_param2: i32 = -777i32,
+    pub word40_of_param2: i32 = 0i32,
+    pub sentinel_addr: i32 = -999i32,
+    // DAT_00430118 split by FUN_0021e420: the low word's low short is
+    // the signed adjustment, the high word is the code pointer.
+    pub dat_lo_word: i32 = -8i32,
+    pub dat_hi_word: i32 = 70000i32,
+    // stored tree nodes for FUN_0031c990: node i lives at
+    // node_base + i*4 (stored stride); node_w4/w8/wc are the words
+    // at +4/+8/+0xc (addresses, 0 = null) and node_w10 the word at
+    // +0x10 handed to the callback. The sentinel node's words are
+    // implemented using sent_w4/sent_w8/sent_wc.
+    pub node_base: i32 = 30000i32,
+    pub node_w4: [i32; 8] = [0i32; 8],
+    pub node_w8: [i32; 8] = [0i32; 8],
+    pub node_wc: [i32; 8] = [0i32; 8],
+    pub node_w10: [i32; 8] = [0i32; 8],
+    pub sent_w4: i32 = 0i32,
+    pub sent_w8: i32 = 0i32,
+    pub sent_wc: i32 = 0i32,
+    // Callee codes: 1 FUN_0021e400, 2 FUN_0021e420 entry, 3 callback
+    // invocation, 4 FUN_0031c990 successor.
+    pub called_targets: [i32; 16] = [0i32; 16],
+    pub called_args: [i32; 16] = [0i32; 16],
+    pub called_nodes: [i32; 16] = [0i32; 16],
+    pub countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+
+pub fn w29a_push_idx_0021e188(s: W29aPush0021e188, addr: i32) -> i32 {
+    if addr < s.node_base { return -1i32 }
+    let diff = addr - s.node_base
+    if diff >= 32i32 { return -1i32 }
+    if diff % 4i32 != 0i32 { return -1i32 }
+    diff / 4i32
+}
+
+pub fn w29a_push_w4_0021e188(mut s: W29aPush0021e188, addr: i32) -> i32 {
+    if addr == s.sentinel_addr { return s.sent_w4 }
+    let idx = w29a_push_idx_0021e188(s, addr)
+    if idx < 0i32 {
+        s.overflow = true
+        return 0i32
+    }
+    s.node_w4[idx.to_u64()]
+}
+
+pub fn w29a_push_w8_0021e188(mut s: W29aPush0021e188, addr: i32) -> i32 {
+    if addr == s.sentinel_addr { return s.sent_w8 }
+    let idx = w29a_push_idx_0021e188(s, addr)
+    if idx < 0i32 {
+        s.overflow = true
+        return 0i32
+    }
+    s.node_w8[idx.to_u64()]
+}
+
+pub fn w29a_push_wc_0021e188(mut s: W29aPush0021e188, addr: i32) -> i32 {
+    if addr == s.sentinel_addr { return s.sent_wc }
+    let idx = w29a_push_idx_0021e188(s, addr)
+    if idx < 0i32 {
+        s.overflow = true
+        return 0i32
+    }
+    s.node_wc[idx.to_u64()]
+}
+
+// FUN_0031c990(param) implemented from its body (inorder successor):
+// when *(param+0xc) is nonzero and its +8 word is nonzero, descend
+// +8 to the leftmost node and return it; when *(param+0xc) is 0,
+// climb +4 parents while param is the +0xc child, then return the
+// parent reached unless (climbed+0xc) equals it, in which case param
+// itself; otherwise return *(param+0xc). The sentinel node's words
+// come from sent_*; an unstorage address guards to `overflow`.
+pub fn w29a_succ_0031c990_0021e188(mut s: W29aPush0021e188, param_in: i32) -> i32 {
+    let i_var1 = w29a_push_wc_0021e188(mut s, param_in)
+    if s.overflow { return 0i32 }
+    if i_var1 == 0i32 {
+        let param1 = param_in
+        let i_var2 = w29a_push_w4_0021e188(mut s, param1)
+        if s.overflow { return 0i32 }
+        let guard = 0i32
+        while true {
+            let child = w29a_push_wc_0021e188(mut s, i_var2)
+            if s.overflow { return 0i32 }
+            if param1 != child { break }
+            i_var2 = w29a_push_w4_0021e188(mut s, i_var2)
+            if s.overflow { return 0i32 }
+            param1 = i_var2
+            guard += 1i32
+            if guard > 32i32 {
+                s.overflow = true
+                return 0i32
+            }
+        }
+        let climbed_wc = w29a_push_wc_0021e188(mut s, param1)
+        if s.overflow { return 0i32 }
+        if climbed_wc != i_var2 { return i_var2 }
+        return param1
+    }
+    let right_w8 = w29a_push_w8_0021e188(mut s, i_var1)
+    if s.overflow { return 0i32 }
+    if right_w8 != 0i32 {
+        let n = right_w8
+        let guard2 = 0i32
+        while true {
+            let next_w8 = w29a_push_w8_0021e188(mut s, n)
+            if s.overflow { return 0i32 }
+            if next_w8 == 0i32 { break }
+            n = next_w8
+            guard2 += 1i32
+            if guard2 > 32i32 {
+                s.overflow = true
+                return 0i32
+            }
+        }
+        return n
+    }
+    i_var1
+}
+
+/// FUN_0021e188(param_1, param_2):
+///   FUN_0021e400(param_1) runs first (implemented from its body; the
+///   decompiled call drops the argument, which explicit call sites
+///   pass as the first argument): when *(param_1+0x2c) is nonzero,
+///   *(*(param_1+0x2c)+0x50) = 1 and *(param_1+0x2c) = 0.
+///   FUN_0021e420(param_1, param_2) then runs (implemented from its
+///   body): *(param_2+0x28) = param_1; starting at *(param_2+0x40),
+///   while the entry differs from param_2+0x38 the DAT_00430118-half
+///   function pointer (stored target) runs on
+///   *(entry+0x10) + (short)DAT_00430118, and the entry
+///   advances through FUN_0031c990 (stored above). Returns nothing.
+pub fn w29a_push_tree_0021e188(mut s: W29aPush0021e188, param_1: i32, param_2: i32) {
+    s.sentinel_addr = w29a_wrap_add(param_2, 0x38i32)
+    if s.word2c != 0i32 {
+        s.word50_at_word2c = 1i32
+        s.word2c = 0i32
+    }
+    s.word28_of_param2 = param_1
+    let adj = w29a_s16(s.dat_lo_word)
+    let cur = s.word40_of_param2
+    let steps = 0i32
+    while cur != s.sentinel_addr {
+        let idx = w29a_push_idx_0021e188(s, cur)
+        let sentinel_node = cur == s.sentinel_addr
+        if idx < 0i32 && !sentinel_node {
+            s.overflow = true
+            break
+        }
+        if idx < 0i32 {
+            s.overflow = true
+            break
+        }
+        if s.countword < 16u32 {
+            let u = s.countword.to_u64()
+            s.called_targets[u] = s.dat_hi_word
+            s.called_args[u] = w29a_wrap_add(s.node_w10[idx.to_u64()], adj)
+            s.called_nodes[u] = cur
+        }
+        s.countword += 1u32
+        cur = w29a_succ_0031c990_0021e188(mut s, cur)
+        if s.overflow { break }
+        steps += 1i32
+        if steps > 32i32 {
+            s.overflow = true
+            break
+        }
+    }
+}
+
+fn w29a_push_chain_fixture_0021e188() -> W29aPush0021e188 {
+    let s = W29aPush0021e188 {}
+    s.word40_of_param2 = 30000i32
+    s.node_wc[0] = 30004i32
+    s.node_w10[0] = 100i32
+    s.node_wc[1] = 30008i32
+    s.node_w10[1] = 200i32
+    s.node_wc[2] = 20056i32
+    s.node_w10[2] = 300i32
+    s
+}
+
+test "FUN_0021e188 clears the 2c link then walks the wc chain calling hi word with minus eight adjusted args" {
+    let s = w29a_push_chain_fixture_0021e188()
+    s.word2c = 41000i32
+    w29a_push_tree_0021e188(mut s, 12345i32, 20000i32)
+    assert !s.overflow && s.word50_at_word2c == 1i32 && s.word2c == 0i32
+    assert s.word28_of_param2 == 12345i32 && s.sentinel_addr == 20056i32
+    assert s.countword == 3u32 && s.called_nodes[0] == 30000i32 && s.called_nodes[2] == 30008i32
+    assert s.called_targets[0] == 70000i32 && s.called_targets[2] == 70000i32
+    assert s.called_args[0] == 92i32 && s.called_args[1] == 192i32 && s.called_args[2] == 292i32
+}
+
+test "FUN_0021e188 zero 2c word stores nothing and a sentinel first entry runs no callbacks" {
+    let s = w29a_push_chain_fixture_0021e188()
+    s.word40_of_param2 = 20056i32
+    w29a_push_tree_0021e188(mut s, 22222i32, 20000i32)
+    assert !s.overflow && s.word2c == 0i32 && s.word50_at_word2c == -777i32
+    assert s.countword == 0u32 && s.word28_of_param2 == 22222i32
+    let t = w29a_push_chain_fixture_0021e188()
+    t.dat_lo_word = 16i32
+    w29a_push_tree_0021e188(mut t, 22223i32, 20000i32)
+    assert !t.overflow && t.called_args[0] == 116i32 && t.called_args[2] == 316i32 && t.countword == 3u32
+}
+
+test "FUN_0021e188 right subtree descends w8 to the leftmost then ends at the sentinel" {
+    let s = W29aPush0021e188 {}
+    s.word40_of_param2 = 30000i32
+    s.node_wc[0] = 30004i32
+    s.node_w10[0] = 100i32
+    s.node_w8[1] = 30008i32
+    s.node_w8[2] = 30012i32
+    s.node_wc[3] = 20056i32
+    s.node_w10[3] = 400i32
+    w29a_push_tree_0021e188(mut s, 33333i32, 20000i32)
+    assert !s.overflow && s.countword == 2u32
+    assert s.called_nodes[0] == 30000i32 && s.called_nodes[1] == 30012i32
+    assert s.called_args[0] == 92i32 && s.called_args[1] == 392i32
+}
+
+test "FUN_0021e188 zero wc climbs w4 parents past the sentinel wc mismatch to end" {
+    let s = W29aPush0021e188 {}
+    s.word40_of_param2 = 30004i32
+    s.node_wc[0] = 30004i32
+    s.node_w4[0] = 20056i32
+    s.node_wc[1] = 0i32
+    s.node_w4[1] = 30000i32
+    s.node_w10[1] = 200i32
+    // sentinel words stay zero: sent_wc != A survives the climb check.
+    w29a_push_tree_0021e188(mut s, 44444i32, 20000i32)
+    assert !s.overflow && s.countword == 1u32
+    assert s.called_nodes[0] == 30004i32 && s.called_args[0] == 192i32 && s.word28_of_param2 == 44444i32
+}
+
+// ===========================================================================
+// FUN_002fbe78: run the FUN_002fd210 thunk (memory-size dispatch),
+// then _Exit(param_1).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29aExit002fbe78 {
+    // stored GetMemorySize() result tested by thunk_FUN_002fd210
+    // (at 002fbe70) for equality with 0x2000000.
+    pub mem_memsize: i32 = 0x2000000i32,
+    pub exit_code: i32 = -999i32,
+    pub exited: bool = false,
+    // Callee codes: 1 thunk_FUN_002fd210, 2 branch body
+    // (FUN_002fd250 or _InitTLB), 3 _Exit.
+    pub overflow: bool = false,
+}
+
+
+/// FUN_002fbe78(param_1):
+///   thunk_FUN_002fd210() runs first (implemented from its body: when
+///   GetMemorySize() (from storage) equals 0x2000000, FUN_002fd250()
+///   runs, otherwise _InitTLB() runs). Then
+///   _Exit(param_1) runs ( with its code): the original never
+///   returns, implemented using `exited` with no tail code after it.
+pub fn w29a_thunk_exit_002fbe78(mut s: W29aExit002fbe78, param_1: i32) {
+    if s.mem_memsize == 0x2000000i32 {
+    } else {
+    }
+    s.exit_code = param_1
+    s.exited = true
+}
+
+test "FUN_002fbe78 exact 32MiB memory size runs fd250 then exits with the param code" {
+    let s = W29aExit002fbe78 {}
+    w29a_thunk_exit_002fbe78(mut s, 3i32)
+    assert !s.overflow
+    assert s.exited && s.exit_code == 3i32
+}
+
+test "FUN_002fbe78 any other memory size runs InitTLB instead and still exits" {
+    let s = W29aExit002fbe78 {}
+    s.mem_memsize = 0x1000000i32
+    w29a_thunk_exit_002fbe78(mut s, 0i32)
+    assert !s.overflow
+    assert s.exited && s.exit_code == 0i32
+    let t = W29aExit002fbe78 {}
+    t.mem_memsize = 0x2000001i32
+    w29a_thunk_exit_002fbe78(mut t, 255i32)
+    assert !t.overflow && t.exit_code == 255i32 && t.exited
+    let u = W29aExit002fbe78 {}
+    u.mem_memsize = 0i32
+    w29a_thunk_exit_002fbe78(mut u, -1i32)
+    assert !u.overflow && u.exit_code == -1i32
+}

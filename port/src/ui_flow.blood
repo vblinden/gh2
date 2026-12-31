@@ -1,0 +1,1620 @@
+namespace gh.ui_flow
+
+// Phase-1 screen flow (plan §5): the original GH2 screens collapsed into
+// the port's single menu phase, kept navigable with the existing input bit
+// masks. SUBTYPES live in `g.menu_screen` (state.blood); phase stays 1 for
+// every screen here so hosts keep seeing phase 1 in the tick return bits.
+//
+//   title (phase 0)
+//     -> main_screen: CAREER / QUICK PLAY (default focus) / MULTIPLAYER /
+//        TRAINING / OPTIONS
+//     -> career: sel_difficulty (tour) -> career hub (LET'S ROCK / HERO /
+//        GUITAR / STORE) -> venue select -> song list -> play
+//     -> quickplay: song list -> difficulty -> play
+//     -> options: the real options screens (gh.ui_options, SCREEN_OPTIONS)
+//     -> hub STORE (non-Easy): the store screen (gh.ui_store, SCREEN_STORE)
+//     -> multiplayer / tutorial / practice: dedicated screens (gh.ui_practice)
+//     -> hub HERO / GUITAR, STORE on Easy: a notice that returns.
+//
+// Controls (GH2-style, arrows kept): green fret A / ENTER = CONTINUE,
+// red fret S / ESC / BACKSPACE = BACK, strum bar (Space/J/Shift in the web
+// host, the single strum-edge bit in Blood) or DOWN = next, UP = previous,
+// LEFT/RIGHT jump venues in the setlist and move focus elsewhere, TAB
+// toggles Career/Bonus lists, mouse clicks activate buttons/rows.
+//
+// Art pass (gh.miloart): each screen draws its original .milo_ps2
+// textures (brick/sticker/masking-tape collage, main_main panel,
+// difficulty/gunsho art, venue maps/banners/illustrations) UNDER the
+// existing opaque BandButton rows and dark info panels, so geometry,
+// hit rects and keyboard flow are unchanged and text stays readable.
+// When `g.milo_art_loaded == 0` every screen falls back to the flat
+// procedural styling (draw_background + typographic panels). The bottom
+// bar is the shared `gh.ui_helpbar` (original fret/strum/start glyphs);
+// the old local renderer here was removed in favour of it (the
+// `draw_helpbar` wrapper below only delegates, for compatibility).
+
+// ---- input bits (must match the host masks in gh.game / native / web) ---
+pub const IN_FRET1_EDGE: u32 = 256u32
+pub const IN_FRET2_EDGE: u32 = 512u32
+pub const IN_STRUM_EDGE: u32 = 8192u32
+pub const IN_ENTER: u32 = 16384u32
+pub const IN_ESC: u32 = 32768u32
+pub const IN_UP: u32 = 65536u32
+pub const IN_DOWN: u32 = 131072u32
+pub const IN_LEFT: u32 = 262144u32
+pub const IN_RIGHT: u32 = 524288u32
+pub const IN_TAB: u32 = 1048576u32
+pub const IN_P: u32 = 16777216u32 // KeyP: enter Practice setup from setlist/difficulty
+pub const IN_BACKSPACE: u32 = 33554432u32
+pub const IN_CLICK: u32 = 67108864u32
+
+pub fn want_continue(input: u32) -> bool {
+    (input & IN_ENTER) != 0u32 || (input & IN_FRET1_EDGE) != 0u32
+}
+
+pub fn want_back(input: u32) -> bool {
+    (input & IN_ESC) != 0u32 || (input & IN_FRET2_EDGE) != 0u32 || (input & IN_BACKSPACE) != 0u32
+}
+
+pub fn want_up(input: u32) -> bool {
+    (input & IN_UP) != 0u32
+}
+
+/// DOWN arrow, or a strum-bar edge (the hosts expose one strum bit, so a
+/// strum always moves to the next item; UP arrow remains for previous).
+pub fn want_down(input: u32) -> bool {
+    (input & IN_DOWN) != 0u32 || (input & IN_STRUM_EDGE) != 0u32
+}
+
+// ---- screens / notices ---------------------------------------------------
+pub const SCREEN_MAIN: u8 = 0u8
+pub const SCREEN_CAREER_DIFF: u8 = 1u8
+pub const SCREEN_HUB: u8 = 2u8
+pub const SCREEN_VENUE: u8 = 3u8
+pub const SCREEN_SETLIST: u8 = 4u8
+pub const SCREEN_DIFF: u8 = 5u8
+pub const SCREEN_NOTICE: u8 = 6u8
+pub const SCREEN_OPTIONS: u8 = 7u8
+pub const SCREEN_PRACTICE: u8 = 8u8 // practice setup (gh.ui_practice)
+pub const SCREEN_TRAINING: u8 = 9u8 // tutorials + practice entry (gh.ui_practice)
+pub const SCREEN_MULTIPLAYER: u8 = 10u8 // mode-select shell (gh.ui_practice)
+pub const SCREEN_STORE: u8 = 11u8 // career hub store (gh.ui_store)
+pub const SCREEN_MULTI_SELECT: u8 = 12u8 // 2P character/guitar/difficulty select (gh.ui_practice)
+pub const SCREEN_BAND: u8 = 14u8 // hub HERO character/outfit/skin select (gh.ui_band)
+pub const SCREEN_GUITAR: u8 = 15u8 // hub GUITAR select (gh.ui_band)
+pub const SCREEN_PROFILE: u8 = 13u8 // boot/career profile (band slot) chooser (chooseprof_screen)
+
+// Profile chooser destinations (stored in g.menu_return while shown).
+pub const PROF_TO_MAIN: u8 = 0u8 // boot chooser: pick -> main menu
+pub const PROF_TO_DIFF: u8 = 1u8 // career chooser: pick -> tour difficulty
+
+pub const NOTICE_MULTIPLAYER: u8 = 1u8
+pub const NOTICE_TUTORIAL: u8 = 2u8
+pub const NOTICE_OPTIONS: u8 = 3u8
+pub const NOTICE_STORE: u8 = 4u8
+pub const NOTICE_HERO: u8 = 5u8
+pub const NOTICE_GUITAR: u8 = 6u8
+
+/// Wrap-around focus move for button lists (delta +1 next, -1 previous).
+pub fn move_focus(focus: u32, count: u32, delta: i32) -> u32 {
+    if count == 0u32 { return 0u32 }
+    if delta > 0i32 { (focus + 1u32) % count } else if delta < 0i32 {
+        if focus == 0u32 { count - 1u32 } else { focus - 1u32 }
+    } else {
+        if focus >= count { count - 1u32 } else { focus }
+    }
+}
+
+pub fn button_hit(mx: i32, my: i32, cx: i32, cy: i32, w: i32, h: i32) -> bool {
+    mx >= cx - w / 2 && mx <= cx + w / 2 && my >= cy - h / 2 && my <= cy + h / 2
+}
+
+fn focus_delta(input: u32) -> i32 {
+    if want_up(input) || (input & IN_LEFT) != 0u32 { return -1i32 }
+    if want_down(input) || (input & IN_RIGHT) != 0u32 { return 1i32 }
+    0i32
+}
+
+// ---- menu SFX helpers (real-SFX integration) -------------------------------
+// Shared by ui_flow, ui_setlist and ui_options so every screen fires
+// the same scroll/confirm/back cues (button_toggle1 / button_select1 /
+// button_back1 in the hosts). Call exactly once per user action: at the
+// focus-move site for move, at the activate site for confirm, and at
+// the screen-change site for back. Click-activate paths fire confirm
+// at their click site; keyboard-continue paths fire it at theirs.
+
+pub fn sfx_move(mut g: gh.Game) {
+    gh.audio_events.trigger(mut g, gh.audio_events.SFX_MENU_MOVE)
+}
+
+pub fn sfx_confirm(mut g: gh.Game) {
+    gh.audio_events.trigger(mut g, gh.audio_events.SFX_MENU_CONFIRM)
+}
+
+pub fn sfx_back(mut g: gh.Game) {
+    gh.audio_events.trigger(mut g, gh.audio_events.SFX_MENU_BACK)
+}
+
+pub fn sfx_error(mut g: gh.Game) {
+    gh.audio_events.trigger(mut g, gh.audio_events.SFX_MENU_ERROR)
+}
+
+// ---- shared drawing ------------------------------------------------------
+
+/// True when the original milo_art textures are loaded (ui.bin trailing
+/// section); menu screens use flat procedural styling otherwise.
+pub fn art_loaded(g: gh.Game) -> bool {
+    g.milo_art_loaded != 0u8
+}
+
+/// Canonical milo_art index for a texture id (TEX_COUNT = out of
+/// range, the blitters no-op on it), so callers can reuse one lookup
+/// per frame.
+pub fn tex_idx(id: str) -> u32 {
+    gh.miloart.tex_index_or(id, milo_art_meta.TEX_COUNT.to_u32())
+}
+
+/// Alpha-blended milo texture by id, only when milo_art is loaded.
+pub fn draw_art(mut g: gh.Game, id: str, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    if g.milo_art_loaded != 0u8 {
+        gh.miloart.draw_tex(mut g, tex_idx(id), x, y, w, h, alpha)
+    }
+}
+
+/// Horizontally flipped milo texture by id (tut_script_lefty
+/// frames: the original mirrors the meshes, the bitmaps are the
+/// right-handed ones), only when milo_art is loaded.
+pub fn draw_art_flip(mut g: gh.Game, id: str, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    if g.milo_art_loaded != 0u8 {
+        gh.miloart.draw_tex_flip(mut g, tex_idx(id), x, y, w, h, alpha)
+    }
+}
+
+/// Additive milo texture by id (glows), only when milo_art is loaded.
+pub fn draw_art_add(mut g: gh.Game, id: str, x: i32, y: i32, w: i32, h: i32, alpha: u32) {
+    if g.milo_art_loaded != 0u8 {
+        gh.miloart.draw_tex_add(mut g, tex_idx(id), x, y, w, h, alpha)
+    }
+}
+
+/// Tinted milo texture by id (e.g. white doodle strokes tinted dark so
+/// they read as pen on the pale setlist paper).
+pub fn draw_art_tint(mut g: gh.Game, id: str, x: i32, y: i32, w: i32, h: i32, alpha: u32, tint: u32) {
+    if g.milo_art_loaded != 0u8 {
+        gh.miloart.draw_tex_tint(mut g, tex_idx(id), x, y, w, h, alpha, tint)
+    }
+}
+
+/// Brick-wall backdrop shared by the menu screens (splash_brick tiled
+/// 3x3 over the full frame; the same texture ships in main/career/
+/// sel_venue/sel_difficulty.milo). Falls back to the procedural stage
+/// background when milo_art is not loaded.
+pub fn draw_brick_bg(mut g: gh.Game, alpha: u32) {
+    if g.milo_art_loaded == 0u8 {
+        gh.game.draw_background(mut g, false)
+        return
+    }
+    gh.draw.fill_rect(mut g, 0, 0, 960, 540, gh.draw.rgb(12u32, 7u32, 10u32))
+    // Exact brick-wall UV tiles (main/career/splash wall 1600x1040,
+    // repeat 4x3 -> 600x390 screen tiles at the wall's tile-boundary
+    // origin; ui_layout_meta). Clipped at the frame edges.
+    let brick = tex_idx("splash_brick")
+    let ty = ui_layout_meta.MAIN_WALL_ORIGIN_Y
+    while ty < 540 {
+        let tx = ui_layout_meta.MAIN_WALL_ORIGIN_X
+        while tx < 960 {
+            gh.miloart.draw_tex(mut g, brick, tx, ty, ui_layout_meta.MAIN_WALL_TILE_W, ui_layout_meta.MAIN_WALL_TILE_H, alpha)
+            tx += ui_layout_meta.MAIN_WALL_TILE_W
+        }
+        ty += ui_layout_meta.MAIN_WALL_TILE_H
+    }
+}
+
+/// Map-strip texture for a venue: only six map panels ship
+/// (sel_venue_map1..6), cycled for the eight venues.
+pub fn venue_map_id(v: u32) -> str {
+    let m = v % 6u32
+    if m == 0u32 { return "sel_venue_map1" }
+    if m == 1u32 { return "sel_venue_map2" }
+    if m == 2u32 { return "sel_venue_map3" }
+    if m == 3u32 { return "sel_venue_map4" }
+    if m == 4u32 { return "sel_venue_map5" }
+    "sel_venue_map6"
+}
+
+/// Unlock-route vehicle texture for a venue (unlockvenue1..7
+/// vehicleN: the van/bus/plane that drives each unlock screen's
+/// route map). Venue 7 (Stonehenge) keeps the final plane.
+pub fn unlock_vehicle_id(v: u32) -> str {
+    let n = if v >= 6u32 { 7u32 } else { v + 1u32 }
+    if n == 1u32 { return "xloc_unlockvenue1_vehicle1" }
+    if n == 2u32 { return "xloc_unlockvenue2_vehicle2" }
+    if n == 3u32 { return "xloc_unlockvenue3_vehicle3" }
+    if n == 4u32 { return "xloc_unlockvenue4_vehicle4" }
+    if n == 5u32 { return "xloc_unlockvenue5_vehicle5" }
+    if n == 6u32 { return "xloc_unlockvenue6_vehicle6" }
+    "xloc_unlockvenue7_vehicle7"
+}
+
+/// On-map vehicle sprite size for venue `v` (the vehicle7 plane
+/// texture is square; the road vehicles are 2:1).
+pub fn unlock_vehicle_size(v: u32) -> (i32, i32) {
+    if v >= 6u32 { (56, 56) } else { (140, 54) }
+}
+
+/// Unlock-destination city stencil for a venue index (unlockvenue
+/// screens name the city the tour drives to: U1 Boston, U2
+/// Providence, U3 New York, U4 Detroit, U5 Austin, U6 Oakland, U7
+/// Stonehenge). Venue `v` (1..7 newly unlocked) uses unlockvenue
+/// screen `v`'s destination stencil; venue 0 keeps Boston.
+pub fn unlock_city_id(v: u32) -> str {
+    if v >= 7u32 { return "xlocz_unlockvenue7_stonehenge_gw" }
+    if v == 6u32 { return "xlocz_unlockvenue6_oakland_gw" }
+    if v == 5u32 { return "xlocz_unlockvenue5_austin_gw" }
+    if v == 4u32 { return "xlocz_unlockvenue4_detroit_gw" }
+    if v == 3u32 { return "xlocz_unlockvenue3_nyc_gw" }
+    if v == 2u32 { return "xlocz_unlockvenue2_providence_gw" }
+    "xlocz_unlockvenue1_boston_gw"
+}
+
+/// Unlock-route map sheet for a venue index (the regional map the
+/// unlock vehicle drives across, unlockvenue1..7 map_* sheets):
+/// Boston/Providence/New York -> east coast, Detroit -> Michigan,
+/// Austin -> Texas, Oakland -> California, Stonehenge -> England.
+/// Canonical ids are the first-occurrence (content-dedupe) names.
+pub fn unlock_map_id(v: u32) -> str {
+    if v >= 7u32 { return "xlocz_unlockvenue1_map_england" }
+    if v == 6u32 { return "xlocz_unlockvenue5_map_cal" }
+    if v == 5u32 { return "xlocz_unlockvenue1_map_texas" }
+    if v == 4u32 { return "xlocz_unlockvenue3_map_mighigan" }
+    "xlocz_unlockvenue1_map_eastcoast"
+}
+
+/// City-ribbon banner texture for a venue (sel_venue_banner_*).
+pub fn venue_banner_id(v: u32) -> str {
+    if v == 0u32 { return "sel_venue_banner_battle" }
+    if v == 1u32 { return "sel_venue_banner_small1" }
+    if v == 2u32 { return "sel_venue_banner_small2" }
+    if v == 3u32 { return "sel_venue_banner_bigclub" }
+    if v == 4u32 { return "sel_venue_banner_theater" }
+    if v == 5u32 { return "sel_venue_banner_fest" }
+    if v == 6u32 { return "sel_venue_banner_arena" }
+    "sel_venue_banner_stonehenge"
+}
+
+/// Venue illustration texture for a venue (sel_venue_venue_*).
+pub fn venue_art_id(v: u32) -> str {
+    if v == 0u32 { return "sel_venue_venue_battle" }
+    if v == 1u32 { return "sel_venue_venue_small1" }
+    if v == 2u32 { return "sel_venue_venue_small2" }
+    if v == 3u32 { return "sel_venue_venue_bigclub" }
+    if v == 4u32 { return "sel_venue_venue_theater" }
+    if v == 5u32 { return "sel_venue_venue_fest" }
+    if v == 6u32 { return "sel_venue_venue_arena" }
+    "sel_venue_venue_stonehenge"
+}
+
+/// Decoded BandButton focus scales (docs/milo_animation_format.md §7,
+/// per-panel PanelDir root-tail properties): main.milo focus_scale
+/// 1.075, endgame.milo 1.2 (gh.game.draw_panel_button). The port's
+/// generic button language below keeps the class-default 1.05.
+pub const FOCUS_SCALE_MAIN_PERMILLE: i32 = 1075
+pub const FOCUS_SCALE_DEFAULT_PERMILLE: i32 = 1050
+pub const FOCUS_SCALE_ENDGAME_PERMILLE: i32 = 1200
+/// BandButton select flash duration: class default select_frames=10
+/// (ui_objects.dtb) at the 30fps UI rate = 333ms (10 frames @ k30_fps_ui).
+pub const SELECT_FLASH_FRAMES: u32 = 10u32
+pub const SELECT_FLASH_MS: u32 = 333u32
+
+/// Select-flash alpha (0..255) `elapsed_ms` after a button activation:
+/// white flash decaying linearly over SELECT_FLASH_MS, then gone.
+pub fn select_flash_alpha(elapsed_ms: u32) -> u32 {
+    if elapsed_ms >= SELECT_FLASH_MS { return 0u32 }
+    255u32 - elapsed_ms * 255u32 / SELECT_FLASH_MS
+}
+
+/// Decoded BandButton focus pulse (button.milo button.tnm, target the
+/// button owner): scale (1,1,1)@0/1 -> (1.05,1,1.05)@2 -> (1.1,1,1.1)@
+/// 3/4 at the 30fps UI rate (the class focus_anim_duration 0.1s is the
+/// same pulse). Returns the x/z scale permille `elapsed_ms` after the
+/// focus change; 1000 (settled) once the 4-frame pulse is done, so
+/// callers max() it with the panel focus_scale permille below.
+pub fn button_pulse_permille(elapsed_ms: u32) -> i32 {
+    let f = elapsed_ms.to_f32() * 0.03
+    if f < 1.0 { return 1000i32 }
+    if f < 2.0 { return (1000.0 + 50.0 * (f - 1.0)).to_i32() }
+    if f < 3.0 { return (1050.0 + 50.0 * (f - 2.0)).to_i32() }
+    if f < 4.0 { return 1100i32 }
+    1000i32
+}
+
+/// BandButton focus language (ui_objects.dtb): focused buttons scale up
+/// (focus_scale 1.05) and take the green tint, normal state is red-tinted,
+/// disabled is grey. Centred on (cx, cy) with base size (w, h).
+pub fn draw_button(mut g: gh.Game, label: str, cx: i32, cy: i32, w: i32, h: i32, focused: bool, disabled: bool) {
+    draw_button_p(mut g, label, cx, cy, w, h, focused, disabled, FOCUS_SCALE_DEFAULT_PERMILLE)
+}
+
+/// `draw_button` with an explicit decoded focus scale (permille of the
+/// base size; main.milo 1075, see FOCUS_SCALE_MAIN_PERMILLE).
+pub fn draw_button_p(mut g: gh.Game, label: str, cx: i32, cy: i32, w: i32, h: i32, focused: bool, disabled: bool, focus_permille: i32) {
+    // Focus pulse (button.tnm x/z scale to 1.1 over 4 UI frames after
+    // the focus change, stamped into g.focus_change_ms by gh.tick):
+    // transient overshoot on top of the panel focus_scale, max() so
+    // the settled size stays the decoded focus_permille.
+    let pulse_elapsed = if g.anim_ms >= g.focus_change_ms { g.anim_ms - g.focus_change_ms } else { 9999u32 }
+    let pulse = if focused { button_pulse_permille(pulse_elapsed) } else { 1000i32 }
+    let eff_permille = if focus_permille > pulse { focus_permille } else { pulse }
+    let fw = if focused { w * eff_permille / 1000 } else { w }
+    let fh = if focused { h * eff_permille / 1000 } else { h }
+    let x = cx - fw / 2
+    let y = cy - fh / 2
+    let bg = if disabled {
+        gh.draw.rgb(30u32, 30u32, 34u32)
+    } else if focused {
+        gh.draw.rgb(16u32, 62u32, 22u32)
+    } else {
+        gh.draw.rgb(30u32, 16u32, 22u32)
+    }
+    let edge = if disabled {
+        gh.draw.rgb(110u32, 110u32, 110u32)
+    } else if focused {
+        gh.draw.rgb(90u32, 255u32, 110u32)
+    } else {
+        gh.draw.rgb(170u32, 48u32, 56u32)
+    }
+    let fg = if disabled {
+        gh.draw.rgb(140u32, 140u32, 140u32)
+    } else if focused {
+        gh.draw.rgb(190u32, 255u32, 200u32)
+    } else {
+        gh.draw.rgb(245u32, 238u32, 228u32)
+    }
+    gh.draw.fill_rect(mut g, x, y, fw, fh, bg)
+    gh.draw.fill_rect(mut g, x, y, fw, 3, edge)
+    gh.draw.fill_rect(mut g, x, y + fh - 3, fw, 3, edge)
+    gh.draw.fill_rect(mut g, x, y, 3, fh, edge)
+    gh.draw.fill_rect(mut g, x + fw - 3, y, 3, fh, edge)
+    let ty = cy - 11
+    gh.draw.draw_text_center(mut g, label, cx + 2, ty + 2, 2u32, gh.draw.rgb(16u32, 8u32, 10u32))
+    gh.draw.draw_text_center(mut g, label, cx, ty, 2u32, fg)
+}
+
+/// Text-only BandButton (button.milo embeds no mesh -- the
+/// original buttons are font text over the panel art, tinted by
+/// state: normal pack red, focused green, disabled grey, with
+/// the decoded focus_scale growing the glyphs). Used on the main
+/// menu over the milo poster; boxed draw_button_p stays the
+/// fallback over busy backgrounds.
+pub fn draw_button_textonly(mut g: gh.Game, label: str, cx: i32, cy: i32, focused: bool, disabled: bool, focus_permille: i32) {
+    let fg = if disabled {
+        gh.draw.rgb(140u32, 140u32, 140u32)
+    } else if focused {
+        gh.draw.rgb(170u32, 255u32, 190u32)
+    } else {
+        gh.draw.rgb(245u32, 238u32, 228u32)
+    }
+    let ty = cy - 11
+    if g.font_art_loaded == 1u8 {
+        let scale = if focused { gh.font_art.DEFAULT_SCALE_MILLI * focus_permille / 1000 } else { gh.font_art.DEFAULT_SCALE_MILLI }
+        gh.font_art.draw_face_center_shadow_scaled(mut g, gh.font_art.FACE_IMPACTOR, label, cx, ty, 2u32, scale, fg, gh.draw.rgb(16u32, 8u32, 10u32))
+    } else {
+        gh.draw.draw_text_center_shadow(mut g, label, cx, ty, 2u32, fg, gh.draw.rgb(16u32, 8u32, 10u32))
+    }
+}
+
+/// Compatibility wrapper over the shared `gh.ui_helpbar` renderer
+/// (original fret/strum/start glyphs when milo_art is loaded, coloured
+/// chips otherwise). The menu screens call `gh.ui_helpbar` directly;
+/// this boolean form is kept for older callers (ui_setlist used it).
+pub fn draw_helpbar(mut g: gh.Game, show_continue: bool, show_back: bool, show_updown: bool) {
+    let f1 = if show_continue { "help_continue" } else { "" }
+    let f2 = if show_back { "help_back" } else { "" }
+    let st = if show_updown { "help_updown" } else { "" }
+    gh.ui_helpbar.draw_helpbar(mut g, f1, f2, st, "")
+}
+
+pub fn draw_header(mut g: gh.Game, title: str, sub: str) {
+    // Dark plate so the header chrome stays readable over the busy
+    // poster-art corners. The plate is tall enough to contain the
+    // subtitle's ink (size 0 at y82 reaches ~y94, past the old 76px
+    // plate's bottom edge, where it washed out over the gold art) and
+    // the title/subtitle use brightened colours over a dark shadow.
+    gh.draw.fill_rect_a(mut g, 20, 14, 262, 88, gh.draw.rgb(12u32, 8u32, 12u32), if art_loaded(g) { 200u32 } else { 170u32 })
+    gh.draw.fill_rect_a(mut g, 20, 100, 262, 2, gh.draw.rgb(120u32, 40u32, 46u32), 200u32)
+    let gold = gh.draw.rgb(255u32, 196u32, 72u32)
+    let shade = gh.draw.rgb(24u32, 6u32, 8u32)
+    gh.font_art.draw_face_shadow(mut g, gh.font_art.FACE_IMPACTOR, "GUITAR HERO II", 28, 20, 3u32, gold, shade)
+    gh.draw.draw_text_shadow(mut g, title, 28, 64, 0u32, gh.draw.rgb(232u32, 214u32, 196u32), shade)
+    if sub.len() > 0u64 {
+        gh.draw.draw_text_shadow(mut g, sub, 28, 82, 0u32, gh.draw.rgb(196u32, 176u32, 168u32), shade)
+    }
+}
+
+fn default_photo_index() -> u32 {
+    gh.visuals.photo_index_or("punk10", 52u32)
+}
+
+pub fn diff_name(d: u32) -> str {
+    if d == 1u32 { return "MEDIUM" }
+    if d == 2u32 { return "HARD" }
+    if d == 3u32 { return "EXPERT" }
+    "EASY"
+}
+
+pub fn go_main(mut g: gh.Game) {
+    g.menu_screen = SCREEN_MAIN
+    g.menu_focus = 0u8
+}
+
+pub fn go_hub(mut g: gh.Game) {
+    g.menu_screen = SCREEN_HUB
+    g.menu_focus = 0u8
+}
+
+fn go_notice(mut g: gh.Game, kind: u8, ret: u8) {
+    g.menu_notice = kind
+    g.menu_return = ret
+    g.menu_screen = SCREEN_NOTICE
+}
+
+// ---- main screen ---------------------------------------------------------
+
+fn main_button_cx(i: u32) -> i32 { ui_layout_meta.MAIN_BTN_CX[i.to_u64()] }
+
+fn main_button_cy(i: u32) -> i32 {
+    // Exact main.milo button centres (ui_layout_meta, generated by
+    // tools/build_ui_layout.py): career 251 / quickspin 285 /
+    // multiplayer 319 / tutorial 353 / options 388, widths
+    // 465/480/465/435/405. The port keeps clickable boxes (originals
+    // are text-only) at the exact centres with MAIN_BTN_H=30
+    // (min stride 34 - 4), so boxes never overlap.
+    ui_layout_meta.MAIN_BTN_CY[i.to_u64()]
+}
+
+fn main_button_w(i: u32) -> i32 { ui_layout_meta.MAIN_BTN_W[i.to_u64()] }
+
+fn activate_main(mut g: gh.Game, focus: u32) {
+    if focus == 0u32 {
+        // CAREER: with more than one band on the save, the original
+        // chooseprof_screen runs first (manage_bands.dtb, 8 slots);
+        // a single default band goes straight to tour difficulty.
+        if gh.career_state.slot_used_count(g.career) > 1u32 {
+            enter_profile_screen(mut g, PROF_TO_DIFF)
+            return
+        }
+        // Tour difficulty, then the career hub.
+        g.menu_mode = 1u8
+        g.tab = 0u8
+        g.cursor = 0u16
+        gh.game.update_selection(mut g)
+        g.menu_focus = g.diff
+        g.menu_screen = SCREEN_CAREER_DIFF
+    } else if focus == 1u32 {
+        // QUICK PLAY (main_quickspin.btn, the original default focus).
+        g.menu_mode = 0u8
+        g.tab = 0u8
+        g.cursor = 0u16
+        gh.game.update_selection(mut g)
+        g.menu_screen = SCREEN_SETLIST
+    } else if focus == 2u32 {
+        // MULTIPLAYER (main_multiplayer.btn -> multi_screen): original
+        // mode-select shell in gh.ui_practice (2-controller notice inside).
+        g.menu_focus = 0u8
+        g.multi_notice = 0u8
+        g.multi_sel = 0u8
+        g.multi_active = 0u8
+        g.multi_diff_set = 0u8
+        g.multi_p1_ready = 0u8
+        g.multi_p2_ready = 0u8
+        g.menu_screen = SCREEN_MULTIPLAYER
+    } else if focus == 3u32 {
+
+        // TRAINING (main_tutorial.btn -> training_screen / tutorials.dtb).
+        g.menu_focus = 0u8
+        g.tut_detail = 0u8
+        g.tut_group = 0u8
+        g.tut_lesson = 0u8
+        g.menu_screen = SCREEN_TRAINING
+        gh.audio_events.trigger(mut g, gh.audio_events.SFX_TUTORIAL_INTRO)
+    } else {
+        // OPTIONS (main_options.btn): the real options screens
+        // (gh.ui_options, options.dtb), focus on op_audio.btn.
+        gh.ui_options.enter_options(mut g)
+        g.menu_screen = SCREEN_OPTIONS
+    }
+}
+
+fn update_main(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    let labels: [str; 5] = ["CAREER", "QUICK PLAY", "MULTIPLAYER", "TRAINING", "OPTIONS"]
+    let clicked = (input & IN_CLICK) != 0u32
+    if clicked {
+        let i = 0u32
+        while i < 5u32 {
+            if button_hit(mx, my, gh.ui_mesh_text.ui_x(main_button_cx(i)), main_button_cy(i), gh.ui_mesh_text.ui_w(main_button_w(i)), ui_layout_meta.MAIN_BTN_H) {
+                g.menu_focus = i.to_u8()
+                sfx_confirm(mut g)
+                activate_main(mut g, i)
+                return
+            }
+            i += 1u32
+        }
+        return
+    }
+    let d = focus_delta(input)
+    if d != 0i32 {
+        g.menu_focus = move_focus(g.menu_focus.to_u32(), 5u32, d).to_u8()
+        sfx_move(mut g)
+        return
+    }
+    if want_continue(input) {
+        sfx_confirm(mut g)
+        activate_main(mut g, g.menu_focus.to_u32())
+    }
+}
+
+fn draw_main(mut g: gh.Game, mx: i32, my: i32) {
+    let gold = gh.draw.rgb(255u32, 196u32, 72u32)
+    let dim = gh.draw.rgb(176u32, 152u32, 146u32)
+
+    // Original main.milo geometry via the exact UI ortho painter
+    // (cached): brick wall, flyer/sticker sheets, poster, rotated
+    // tapes and light glow at their authored poses. mm_msg_box (the
+    // cheat-message box, hidden at runtime in the original) is
+    // skipped. Falls back to the flat blits below without mesh_art.
+    let backdrop = art_loaded(g) && gh.scene_render.draw_ui_backdrop_g(mut g, 2u32, "mm_msg_box.mesh")
+    if backdrop {
+        // buttons drawn as records under the loop below
+    } else if art_loaded(g) {
+        // Original main.milo scene (docs/milo_scene_findings.md):
+        // brick wall, flyer/sticker sheets peeking from behind the
+        // poster edges, and the centred mainmenu poster quad
+        // X[-268,268] Z[-225,225] in 640x480 space — mapped to the
+        // 960x540 frame that is x 78..882, y 17..523 — held by masking
+        // tape at its two TOP corners only. The poster's own GUITAR
+        // HERO II logo art sits at the top of the black centre where
+        // our BandButton boxes stack (see main_button_cy).
+        draw_brick_bg(mut g, 235u32)
+        // Flyer/sticker sheets at their exact mesh rects, drawn
+        // before the poster so only the peeking edges show (as in
+        // main.view order). The mm_stickers/mm_flyers textures are
+        // not in the milo_art pack; the ripped-sticker/sticker-mess
+        // sheets stand in at the same rects.
+        gh.miloart.draw_tex(mut g, tex_idx("main_ripped_sticker1"), ui_layout_meta.MAIN_STICKER2_X, ui_layout_meta.MAIN_STICKER2_Y, ui_layout_meta.MAIN_STICKER2_W, ui_layout_meta.MAIN_STICKER2_H, 255u32)
+        gh.miloart.draw_tex(mut g, tex_idx("main_ripped_sticker2"), ui_layout_meta.MAIN_FLYER1_X, ui_layout_meta.MAIN_FLYER1_Y, ui_layout_meta.MAIN_FLYER1_W, ui_layout_meta.MAIN_FLYER1_H, 255u32)
+        gh.miloart.draw_tex(mut g, tex_idx("main_sticker_mess"), ui_layout_meta.MAIN_FLYER2_X, ui_layout_meta.MAIN_FLYER2_Y, ui_layout_meta.MAIN_FLYER2_W, ui_layout_meta.MAIN_FLYER2_H, 235u32)
+        gh.miloart.draw_tex(mut g, tex_idx("main_ripped_sticker1"), ui_layout_meta.MAIN_STICKER1_X, ui_layout_meta.MAIN_STICKER1_Y, ui_layout_meta.MAIN_STICKER1_W, ui_layout_meta.MAIN_STICKER1_H, 255u32)
+        gh.miloart.draw_tex(mut g, tex_idx("main_main"), ui_layout_meta.MAIN_POSTER_X, ui_layout_meta.MAIN_POSTER_Y, ui_layout_meta.MAIN_POSTER_W, ui_layout_meta.MAIN_POSTER_H, 255u32)
+        draw_art(mut g, "main_maskingtape3", ui_layout_meta.MAIN_TAPE3_X, ui_layout_meta.MAIN_TAPE3_Y, ui_layout_meta.MAIN_TAPE3_W, ui_layout_meta.MAIN_TAPE3_H, 255u32)
+        draw_art(mut g, "main_maskingtape4", ui_layout_meta.MAIN_TAPE4_X, ui_layout_meta.MAIN_TAPE4_Y, ui_layout_meta.MAIN_TAPE4_W, ui_layout_meta.MAIN_TAPE4_H, 255u32)
+    } else {
+        gh.game.draw_background(mut g, false)
+        gh.font_art.draw_face_center_shadow(mut g, gh.font_art.FACE_IMPACTOR, "GUITAR HERO II", 480, 36, 4u32, gold, gh.draw.rgb(24u32, 6u32, 8u32))
+        // Default-outfit photo beside the buttons (fallback styling).
+        gh.draw.fill_rect(mut g, 712, 150, 128, 128, gh.draw.rgb(12u32, 8u32, 12u32))
+        gh.visuals.draw_photo(mut g, default_photo_index(), 712, 150, 128, 128, 225u32)
+        gh.draw.draw_text_center(mut g, art_meta.DEFAULT_OUTFIT, 776, 282, 0u32, dim)
+    }
+    let labels: [str; 5] = ["CAREER", "QUICK PLAY", "MULTIPLAYER", "TRAINING", "OPTIONS"]
+    let btn_names: [str; 5] = ["main_career.btn", "main_quickspin.btn", "main_multiplayer.btn", "main_tutorial.btn", "main_options.btn"]
+    let i = 0u32
+    while i < 5u32 {
+        let cy = main_button_cy(i)
+        let cx = main_button_cx(i)
+        let w = main_button_w(i)
+        let hover = button_hit(mx, my, gh.ui_mesh_text.ui_x(cx), cy, gh.ui_mesh_text.ui_w(w), ui_layout_meta.MAIN_BTN_H)
+        let focused = g.menu_focus.to_u32() == i || hover
+        if backdrop {
+            // Authored BandButtons: impact face at the exact rotated
+            // centres/sizes (main.milo focus_scale 1.075 decoded);
+            // hitboxes above are unchanged.
+            gh.ui_mesh_text.draw_button_record(mut g, 2u32, btn_names[i.to_u64()], labels[i.to_u64()], focused, false, FOCUS_SCALE_MAIN_PERMILLE)
+        } else {
+            draw_button_p(mut g, labels[i.to_u64()], cx, cy, w, ui_layout_meta.MAIN_BTN_H, focused, false, FOCUS_SCALE_MAIN_PERMILLE)
+        }
+        i += 1u32
+    }
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_CONTINUE_UPDOWN)
+}
+
+// ---- difficulty screens --------------------------------------------------
+
+fn diff_button_cx(i: u32) -> i32 { ui_layout_meta.DIFF_BTN_CX[i.to_u64()] }
+fn diff_button_cy(i: u32) -> i32 { ui_layout_meta.DIFF_BTN_CY[i.to_u64()] }
+fn diff_button_w(i: u32) -> i32 { ui_layout_meta.DIFF_BTN_W[i.to_u64()] }
+
+fn update_difficulty(mut g: gh.Game, charts: [u8], input: u32, mx: i32, my: i32, career: bool) {
+    // Quickplay difficulty -> Practice setup (discoverable P key / button):
+    // the chosen song carries over, difficulty stays editable there.
+    if !career && g.multi_active == 0u8 && (input & IN_P) != 0u32 {
+        gh.ui_practice.enter_practice_setup(mut g, SCREEN_DIFF, charts, 0u8)
+        return
+    }
+    let clicked = (input & IN_CLICK) != 0u32
+    if clicked {
+        if !career && g.multi_active == 0u8 && button_hit(mx, my, 900, 516, 110, 30) {
+            gh.ui_practice.enter_practice_setup(mut g, SCREEN_DIFF, charts, 0u8)
+            return
+        }
+        let i = 0u32
+        while i < 4u32 {
+            if button_hit(mx, my, gh.ui_mesh_text.ui_x(diff_button_cx(i)), if g.menu_screen == SCREEN_CAREER_DIFF { career_diff_cy(i) } else { diff_button_cy(i) }, gh.ui_mesh_text.ui_w(diff_button_w(i)), ui_layout_meta.DIFF_BTN_H) {
+                g.diff = i.to_u8()
+                g.menu_focus = i.to_u8()
+                continue_difficulty(mut g, charts, career)
+                return
+            }
+            i += 1u32
+        }
+        return
+    }
+    let d = focus_delta(input)
+    if d != 0i32 {
+        g.menu_focus = move_focus(g.menu_focus.to_u32(), 4u32, d).to_u8()
+        g.diff = g.menu_focus
+        sfx_move(mut g)
+        return
+    }
+    if want_back(input) {
+        sfx_back(mut g)
+        if career {
+            g.menu_focus = 0u8
+            g.menu_screen = SCREEN_MAIN
+        } else {
+            g.menu_screen = SCREEN_SETLIST
+        }
+        return
+    }
+    if want_continue(input) {
+        g.diff = g.menu_focus
+        continue_difficulty(mut g, charts, career)
+    }
+}
+
+fn continue_difficulty(mut g: gh.Game, charts: [u8], career: bool) {
+    if career {
+        // Tour start: record the selected difficulty and pay the $50
+        // starting sponsorship once (tour_start_panel, non-Easy only).
+        gh.career_state.ensure_started(mut g.career, g.diff.to_u32())
+        g.menu_focus = 0u8 // career hub default focus: cm_letsrock.btn
+        g.menu_screen = SCREEN_HUB
+        sfx_confirm(mut g)
+    } else if g.multi_active != 0u8 {
+        // Legacy joint difficulty screen: P2 shares P1's pick.  The
+        // 2P select screen (SCREEN_MULTI_SELECT) sets per-player
+        // difficulties and skips this screen entirely.
+        g.p2_diff = g.diff
+        g.multi_diff_set = 1u8
+        gh.game.menu_to_multiplayer(mut g, charts)
+    } else {
+        // menu_to_play fires SFX_SONG_START (button_play1) after the
+        // chart resets the queue, so no confirm cue here.
+        gh.game.menu_to_play(mut g, charts)
+    }
+}
+
+/// Career rows sit further apart, with the song count under each.
+fn career_diff_cy(i: u32) -> i32 {
+    78 + i.to_i32() * 49
+}
+
+fn draw_difficulty(mut g: gh.Game, mx: i32, my: i32, career: bool) {
+    // sel_difficulty.milo geometry via the exact UI painter (cached):
+    // brick wall, poster and both rotated tape quads (tape1's ~80deg
+    // quad now renders rotated instead of the axis-aligned stand-in).
+    let backdrop = art_loaded(g) && gh.scene_render.draw_ui_backdrop_g(mut g, 7u32, "")
+    if backdrop {
+        // buttons drawn as records under the loop below
+    } else if art_loaded(g) {
+        // sel_difficulty.milo collage: brick behind the full-frame
+        // poster (poster.mesh X[-290,290] Z[-232,232] in 640x480 space
+        // maps to x 45..915, y 9..531 here; docs/milo_scene_findings.md),
+        // taped at the top corners. The opaque buttons/status panel
+        // cover the centre, gold art shows in the margins.
+        draw_brick_bg(mut g, 235u32)
+        gh.miloart.draw_tex(mut g, tex_idx("sel_difficulty_difficulty"), ui_layout_meta.DIFF_POSTER_X, ui_layout_meta.DIFF_POSTER_Y, ui_layout_meta.DIFF_POSTER_W, ui_layout_meta.DIFF_POSTER_H, 255u32)
+        // Exact sel_difficulty tapes: tape5 top-right at its mesh
+        // rect. tape1's quad is rotated ~80 degrees (tall bbox);
+        // the axis-aligned blitter cannot rotate, so it is drawn
+        // at natural aspect centred on its exact bbox centre
+        // (69,146 -> x2,y116,135x60) instead of smeared tall.
+        draw_art(mut g, "sel_difficulty_maskingtape1", ui_layout_meta.DIFF_TAPE1_X + ui_layout_meta.DIFF_TAPE1_W / 2 - 67, ui_layout_meta.DIFF_TAPE1_Y + ui_layout_meta.DIFF_TAPE1_H / 2 - 30, 135, 60, 255u32)
+        draw_art(mut g, "sel_difficulty_masktingtape5", ui_layout_meta.DIFF_TAPE5_X, ui_layout_meta.DIFF_TAPE5_Y, ui_layout_meta.DIFF_TAPE5_W, ui_layout_meta.DIFF_TAPE5_H, 255u32)
+    } else {
+        gh.game.draw_background(mut g, false)
+    }
+    let labels: [str; 4] = ["EASY", "MEDIUM", "HARD", "EXPERT"]
+    let btn_names: [str; 4] = ["sd_diff1.btn", "sd_diff2.btn", "sd_diff3.btn", "sd_diff4.btn"]
+    let i = 0u32
+    while i < 4u32 {
+        // Exact sd_diff button centres/widths (see diff_button_*).
+        let cy = if career { career_diff_cy(i) } else { diff_button_cy(i) }
+        let cx = diff_button_cx(i)
+        let w = diff_button_w(i)
+        let hover = button_hit(mx, my, gh.ui_mesh_text.ui_x(cx), cy, gh.ui_mesh_text.ui_w(w), ui_layout_meta.DIFF_BTN_H)
+        let focused = g.menu_focus.to_u32() == i || hover
+        if backdrop {
+            // Authored cutout-face BandButtons at their rotated
+            // centres (scene ui/sel_difficulty=7); hitboxes unchanged.
+            let rec = gh.ui_mesh_text.find_record(7u32, btn_names[i.to_u64()])
+            let scale = if focused { FOCUS_SCALE_DEFAULT_PERMILLE } else { 1000 }
+            gh.ui_mesh_text.draw_record_xy(mut g, rec, labels[i.to_u64()], gh.ui_mesh_text.button_colour(7u32, focused, false), scale, scale, cy - diff_button_cy(i))
+        } else {
+            draw_button(mut g, labels[i.to_u64()], cx, cy, w, ui_layout_meta.DIFF_BTN_H, focused, false)
+        }
+        i += 1u32
+    }
+    // sd_diffN_status.lbl: the tour's songs beaten under each difficulty.
+    let ink = gh.draw.rgb(36u32, 28u32, 24u32)
+    if career {
+        let j = 0u32
+        while j < 4u32 {
+            let line = "(${gh.ui_progress.career_beaten_at(g, j)} OF 40 SONGS)"
+            let cx = gh.ui_mesh_text.ui_x(diff_button_cx(j))
+            let y = career_diff_cy(j) + 18
+            gh.draw.fill_rect_a(mut g, cx - 68, y + 2, 136, 14, gh.draw.rgb(236u32, 232u32, 224u32), 210u32)
+            gh.draw.draw_text_center(mut g, line, cx, y, 0u32, ink)
+            j += 1u32
+        }
+    } else {
+        // Keyboard extra: practice the chosen song.
+        gh.draw.draw_text_center(mut g, "P PRACTICE", 900, 512, 0u32, gh.draw.rgb(176u32, 152u32, 146u32))
+    }
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_FULL)
+}
+
+// ---- career hub ----------------------------------------------------------
+
+fn hub_button_cx(i: u32) -> i32 { ui_layout_meta.CAREER_BTN_CX[i.to_u64()] }
+
+fn hub_button_cy(i: u32) -> i32 {
+    // Exact cm_* button centres (ui_layout_meta): letsrock 352 /
+    // hero 386 / guitar 420 / store 454 at cx 671..699, width 210 —
+    // the original bottom-right column. The port info panel moves
+    // to the left so it never covers the column.
+    ui_layout_meta.CAREER_BTN_CY[i.to_u64()]
+}
+
+fn hub_button_w(i: u32) -> i32 { ui_layout_meta.CAREER_BTN_W[i.to_u64()] }
+
+fn activate_hub(mut g: gh.Game, focus: u32) {
+    if focus == 0u32 {
+        // LET'S ROCK -> venue select, focused on the latest unlocked venue.
+        g.career_venue = gh.ui_progress.latest_unlocked_venue(g).to_u8()
+        g.menu_focus = g.career_venue
+        g.venue_prev = g.menu_focus // carousel already at dest frame (no tween on enter)
+        g.venue_change_ms = g.anim_ms
+        g.menu_screen = SCREEN_VENUE
+    } else if focus == 1u32 {
+        // HERO (cm_hero): character/outfit/skin select (gh.ui_band).
+        gh.ui_band.enter_band(mut g)
+    } else if focus == 2u32 {
+        // GUITAR (cm_guitar): guitar + finish select (gh.ui_band).
+        gh.ui_band.enter_guitar(mut g)
+    } else if g.diff == 0u8 {
+        // cm_store disabled on Easy (career.dtb): the notice explains.
+        go_notice(mut g, NOTICE_STORE, SCREEN_HUB)
+    } else {
+        g.menu_screen = SCREEN_STORE
+        g.career.store_confirm = 0u8
+    }
+}
+
+fn update_hub(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    if (input & IN_CLICK) != 0u32 {
+        let i = 0u32
+        while i < 4u32 {
+            if button_hit(mx, my, gh.ui_mesh_text.ui_x(hub_button_cx(i)), hub_button_cy(i), gh.ui_mesh_text.ui_w(hub_button_w(i)), ui_layout_meta.CAREER_BTN_H) {
+                g.menu_focus = i.to_u8()
+                sfx_confirm(mut g)
+                activate_hub(mut g, i)
+                return
+            }
+            i += 1u32
+        }
+        return
+    }
+    let d = focus_delta(input)
+    if d != 0i32 {
+        g.menu_focus = move_focus(g.menu_focus.to_u32(), 4u32, d).to_u8()
+        sfx_move(mut g)
+        return
+    }
+    if want_back(input) {
+        sfx_back(mut g)
+        g.menu_focus = 0u8
+        g.menu_screen = SCREEN_MAIN
+        return
+    }
+    if want_continue(input) {
+        sfx_confirm(mut g)
+        activate_hub(mut g, g.menu_focus.to_u32())
+    }
+}
+
+fn draw_hub(mut g: gh.Game, mx: i32, my: i32) {
+    // career.milo geometry via the exact UI painter (cached): brick
+    // wall, poster_bottom and corner tapes at authored poses.
+    let backdrop = art_loaded(g) && gh.scene_render.draw_ui_backdrop_g(mut g, 8u32, "")
+    if backdrop {
+        // buttons drawn as records under the loop below
+    } else if art_loaded(g) {
+        // career.milo collage: brick behind the full-frame
+        // poster_bottom (X[-282,282] Z[-218,222] in 640x480 space maps
+        // to x 57..903, y 20..515 here; docs/milo_scene_findings.md),
+        // taped at the top corners — the opaque buttons and the dark
+        // info panel keep labels readable over its pale centre.
+        draw_brick_bg(mut g, 235u32)
+        gh.miloart.draw_tex(mut g, tex_idx("career_gunsho_bottom"), ui_layout_meta.CAREER_POSTER_X, ui_layout_meta.CAREER_POSTER_Y, ui_layout_meta.CAREER_POSTER_W, ui_layout_meta.CAREER_POSTER_H, 255u32)
+        draw_art(mut g, "career_maskingtape4", ui_layout_meta.CAREER_TAPE4_X, ui_layout_meta.CAREER_TAPE4_Y, ui_layout_meta.CAREER_TAPE4_W, ui_layout_meta.CAREER_TAPE4_H, 255u32)
+        draw_art(mut g, "career_maskingtape3", ui_layout_meta.CAREER_TAPE3_X, ui_layout_meta.CAREER_TAPE3_Y, ui_layout_meta.CAREER_TAPE3_W, ui_layout_meta.CAREER_TAPE3_H, 255u32)
+    } else {
+        gh.game.draw_background(mut g, false)
+    }
+    let labels: [str; 4] = ["PLAY LIVE SHOW", "CHANGE CHARACTER", "CHANGE GUITAR", "THE STORE"]
+    let btn_names: [str; 4] = ["cm_letsrock.btn", "cm_hero.btn", "cm_guitar.btn", "cm_store.btn"]
+    let i = 0u32
+    while i < 4u32 {
+        let cy = hub_button_cy(i)
+        let cx = hub_button_cx(i)
+        let w = hub_button_w(i)
+        let hover = button_hit(mx, my, gh.ui_mesh_text.ui_x(cx), cy, gh.ui_mesh_text.ui_w(w), ui_layout_meta.CAREER_BTN_H)
+        let focused = g.menu_focus.to_u32() == i || hover
+        // cm_store is disabled on Easy in the original; here it still
+        // opens the store notice (which explains the Easy rule) so the
+        // screen never dead-ends.
+        let disabled = i == 3u32 && g.diff == 0u8 && !focused
+        if backdrop {
+            gh.ui_mesh_text.draw_button_record(mut g, 8u32, btn_names[i.to_u64()], labels[i.to_u64()], focused, disabled, FOCUS_SCALE_DEFAULT_PERMILLE)
+        } else {
+            draw_button(mut g, labels[i.to_u64()], cx, cy, w, ui_layout_meta.CAREER_BTN_H, focused, disabled)
+        }
+        i += 1u32
+    }
+    // The poster's cm_* labels, in their authored faces and places.
+    gh.ui_mesh_text.draw_record_xy(mut g, gh.ui_mesh_text.find_record(8u32, "cm_band.lbl"), gh.career_state.band_name(g.career), 0xffffffffu32, 2800, 2600, -35)
+    hub_label(mut g, "cm_featuring.lbl", "FEATURING")
+    hub_name(mut g, "cm_char.lbl", gh.career_state.char_name(g.career.char_id.to_u32()), 0)
+    hub_label(mut g, "cm_playing.lbl", "PLAYING THE")
+    hub_name(mut g, "cm_guitar.lbl", gh.career_state.selected_guitar_name(g.career), 0)
+    hub_label(mut g, "cm_career_title.lbl", "CAREER:")
+    hub_label(mut g, "cm_career.lbl", diff_name(g.diff.to_u32()))
+    // cm_cash + cm_cash_title are hidden on Easy in the original.
+    if g.diff > 0u8 {
+        hub_label(mut g, "cm_cash_title.lbl", "CASH:")
+        // Centred under the CASH: heading, on the poster's pale patch.
+        let cash = "$$${g.career.cash}"
+        let face = gh.ui_mesh_text.record_face_resolved(gh.ui_mesh_text.find_record(8u32, "cm_cash.lbl"))
+        let w = gh.ui_mesh_text.caps_width(face, cash, 30)
+        gh.ui_mesh_text.draw_caps(mut g, face, cash, 505 - w / 2, 298, 30, 24, gh.draw.rgb(36u32, 30u32, 28u32))
+    }
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_FULL)
+}
+
+fn hub_name(mut g: gh.Game, name: str, text: str, dy: i32) {
+    gh.ui_mesh_text.draw_record_xy(mut g, gh.ui_mesh_text.find_record(8u32, name), text, 0xffffffffu32, 1900, 1900, dy)
+}
+
+fn hub_label(mut g: gh.Game, name: str, text: str) {
+    gh.ui_mesh_text.draw_record_xy(mut g, gh.ui_mesh_text.find_record(8u32, name), text, 0xffffffffu32, 1500, 1500, 0)
+}
+
+// ---- venue select --------------------------------------------------------
+
+/// Decoded venue carousel constants (docs/milo_animation_format.md
+/// sel_venue section; career.dtb sel_venue_panel): on enter
+/// `venue_anims.grp set_frame (index+1)` (venue index 0..7), on focus
+/// `animate (dest frame) (period VENUE_MAP_SCROLL_SEC=0.3)`. Group
+/// frame 0..8 is venue-index space (frame = index+1).
+pub const VENUE_MAP_SCROLL_MS: u32 = 300u32
+
+/// venue_anims.grp frame for a venue index (frame = index+1, clamped
+/// to the 8 venues).
+pub fn venue_group_frame(v: u32) -> u32 { (v % 8u32) + 1u32 }
+
+/// Carousel group frame during the 0.3s focus tween from venue `prev`
+/// to venue `cur` (linear, clamped at both ends; career.dtb animate
+/// dest over VENUE_MAP_SCROLL_SEC).
+pub fn venue_frame_tween(prev: u32, cur: u32, elapsed_ms: u32) -> f32 {
+    let prog = if elapsed_ms >= VENUE_MAP_SCROLL_MS { 1.0 } else { elapsed_ms.to_f32() / VENUE_MAP_SCROLL_MS.to_f32() }
+    venue_group_frame(prev).to_f32() + (venue_group_frame(cur).to_f32() - venue_group_frame(prev).to_f32()) * prog
+}
+
+/// Decoded sv_map.tnm translation keys (docs/milo_animation_format.md):
+/// holds then slides along -Z (and drops in Y) per venue frame:
+/// (t,z) = (0,45) (1.2,45) (1.75,-400) (2.2,-400) (2.8,-820) (3.2,-820)
+/// (3.8,-1270) (4.2,-1270) (4.8,-1700) (5.2,-1700) (5.8,-2140)
+/// (6.2,-2140) (6.8,-2570) (7.2,-2570) (7.8,-3000) (8,-3000);
+/// (t,y) = 25@0..1.2, 0@1.75..4.2, -30@4.8/5.2, -70@5.8/6.2, -120@6.8/7.2,
+/// -260@7.8/8. Linear interpolation, clamped outside (the port's flat
+/// strip uses the frame/Z cadence, not the 3D map itself).
+pub fn venue_map_z(frame: f32) -> f32 {
+    if frame <= 1.2 { return 45.0 }
+    if frame < 1.75 { return 45.0 - 445.0 * ((frame - 1.2) / 0.55) }
+    if frame < 2.2 { return -400.0 }
+    if frame < 2.8 { return -400.0 - 420.0 * ((frame - 2.2) / 0.6) }
+    if frame < 3.2 { return -820.0 }
+    if frame < 3.8 { return -820.0 - 450.0 * ((frame - 3.2) / 0.6) }
+    if frame < 4.2 { return -1270.0 }
+    if frame < 4.8 { return -1270.0 - 430.0 * ((frame - 4.2) / 0.6) }
+    if frame < 5.2 { return -1700.0 }
+    if frame < 5.8 { return -1700.0 - 440.0 * ((frame - 5.2) / 0.6) }
+    if frame < 6.2 { return -2140.0 }
+    if frame < 6.8 { return -2140.0 - 430.0 * ((frame - 6.2) / 0.6) }
+    if frame < 7.2 { return -2570.0 }
+    if frame < 7.8 { return -2570.0 - 430.0 * ((frame - 7.2) / 0.6) }
+    -3000.0
+}
+
+/// Decoded sv_map.tnm Y keys at the same key times as `venue_map_z`.
+pub fn venue_map_y(frame: f32) -> f32 {
+    if frame <= 1.2 { return 25.0 }
+    if frame < 1.75 { return 25.0 - 25.0 * ((frame - 1.2) / 0.55) }
+    if frame < 4.2 { return 0.0 }
+    if frame < 4.8 { return -30.0 * ((frame - 4.2) / 0.6) }
+    if frame < 5.2 { return -30.0 }
+    if frame < 5.8 { return -30.0 - 40.0 * ((frame - 5.2) / 0.6) }
+    if frame < 6.2 { return -70.0 }
+    if frame < 6.8 { return -70.0 - 50.0 * ((frame - 6.2) / 0.6) }
+    if frame < 7.2 { return -120.0 }
+    if frame < 7.8 { return -120.0 - 140.0 * ((frame - 7.2) / 0.6) }
+    -260.0
+}
+
+/// Banner highlight pulse intensity (0..1) for venue `v` at carousel
+/// group `frame`: highlight_*.mnm (shuttle) pulses dim
+/// (0.27,0.35,0.47) -> white (1,1,1) -> dim at centre-0.25 / centre /
+/// centre+0.25 (centre = v+1). 1 at the centre, 0 at/after +-0.25.
+pub fn venue_highlight_intensity(frame: f32, v: u32) -> f32 {
+    let d = frame - venue_group_frame(v).to_f32()
+    let ad = if d < 0.0 { -d } else { d }
+    if ad >= 0.25 { return 0.0 }
+    1.0 - ad / 0.25
+}
+
+/// Banner tint at carousel `frame` for venue `v`: the highlight_*.mnm
+/// dim colour (0.27,0.35,0.47)*255 mixed to white by
+/// `venue_highlight_intensity` (white = untinted at the centre).
+pub fn venue_highlight_tint(frame: f32, v: u32) -> u32 {
+    let t = venue_highlight_intensity(frame, v)
+    let r = 69.0 + 186.0 * t
+    let gc = 89.0 + 166.0 * t
+    let b = 120.0 + 135.0 * t
+    gh.draw.rgb(r.to_u32(), gc.to_u32(), b.to_u32())
+}
+
+fn activate_venue(mut g: gh.Game) {
+    // HARD lockout (campaign.dtb is_unlocked): a locked venue rejects
+    // CONTINUE with the error cue + an explanation line naming the
+    // unlock requirement. Op-out: career.lockout_off (see ui_progress).
+    if !gh.ui_progress.venue_unlocked(g, g.menu_focus.to_u32()) {
+        g.menu_msg = 1u8
+        g.menu_msg_until_ms = g.anim_ms + 3500u32
+        sfx_error(mut g)
+        return
+    }
+    g.career_venue = g.menu_focus
+    g.tab = 0u8
+    g.cursor = (g.career_venue.to_u32() * 5u32).to_u16()
+    gh.game.update_selection(mut g)
+    g.menu_screen = SCREEN_SETLIST
+}
+
+fn update_venue(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    if (input & IN_CLICK) != 0u32 {
+        if button_hit(mx, my, 480, 240, 600, 470) {
+            sfx_confirm(mut g)
+            activate_venue(mut g)
+        }
+        return
+    }
+    let d = focus_delta(input)
+    if d != 0i32 {
+        g.venue_prev = g.menu_focus // carousel tween starts at the old frame
+        g.menu_focus = move_focus(g.menu_focus.to_u32(), 8u32, d).to_u8()
+        g.career_venue = g.menu_focus
+        g.venue_change_ms = g.anim_ms
+        sfx_move(mut g)
+        return
+    }
+    if want_back(input) {
+        sfx_back(mut g)
+        g.menu_focus = 0u8
+        g.menu_screen = SCREEN_HUB
+        return
+    }
+    if want_continue(input) {
+        sfx_confirm(mut g)
+        activate_venue(mut g)
+    }
+}
+
+fn draw_venue(mut g: gh.Game, mx: i32, my: i32) {
+    let focus_v = g.menu_focus.to_u32()
+    let elapsed = if g.anim_ms >= g.venue_change_ms { g.anim_ms - g.venue_change_ms } else { 0u32 }
+    let unlocked = gh.ui_progress.venue_unlocked(g, focus_v)
+    // One venue poster at a time on the brick wall (sel_venue.milo):
+    // the blue map sheet, the venue drawing and the city banner.
+    draw_brick_bg(mut g, 255u32)
+    gh.draw.fill_rect_a(mut g, 0, 0, 960, 540, gh.draw.rgb(8u32, 4u32, 8u32), 120u32)
+    if art_loaded(g) {
+        let prev_v = g.venue_prev.to_u32()
+        if elapsed < VENUE_MAP_SCROLL_MS && prev_v != focus_v {
+            draw_venue_poster(mut g, prev_v, 255u32)
+            draw_venue_poster(mut g, focus_v, elapsed * 255u32 / VENUE_MAP_SCROLL_MS)
+        } else {
+            draw_venue_poster(mut g, focus_v, 255u32)
+        }
+    } else {
+        draw_button(mut g, art_meta.VENUE_DISPLAY[focus_v.to_u64()], 480, 250, 460, 34, true, !unlocked)
+    }
+    let red = gh.draw.rgb(230u32, 90u32, 90u32)
+    if !unlocked {
+        gh.draw.fill_rect_a(mut g, 410, 420, 140, 34, gh.draw.rgb(12u32, 8u32, 12u32), 220u32)
+        gh.draw.draw_text_center(mut g, "LOCKED", 480, 428, 2u32, red)
+    }
+    // Lock explanation (hard gate rejection).
+    if g.menu_msg == 1u8 && g.anim_ms < g.menu_msg_until_ms && focus_v > 0u32 {
+        let prev = focus_v - 1u32
+        let need = gh.ui_progress.required_songs(gh.ui_progress.gating_diff(g), prev)
+        let have = gh.ui_progress.venue_beaten_count(g, prev)
+        let line = "LOCKED - BEAT ${have}/${need} SONGS IN ${art_meta.VENUE_DISPLAY[prev.to_u64()]}"
+        gh.draw.fill_rect_a(mut g, 200, 458, 560, 22, gh.draw.rgb(16u32, 8u32, 12u32), 220u32)
+        gh.draw.draw_text_center(mut g, line, 480, 461, 1u32, red)
+    }
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_FULL)
+}
+
+fn draw_venue_poster(mut g: gh.Game, v: u32, alpha: u32) {
+    gh.miloart.draw_tex(mut g, tex_idx(venue_map_id(v)), 160, -118, 647, 647, alpha)
+    gh.miloart.draw_tex(mut g, tex_idx(venue_art_id(v)), 232, -10, 510, 510, alpha)
+    let banner = tex_idx(venue_banner_id(v))
+    if banner < milo_art_meta.TEX_COUNT.to_u32() {
+        let h = 345 * gh.miloart.tex_height(banner).to_i32() / gh.miloart.tex_width(banner).to_i32()
+        gh.miloart.draw_tex(mut g, banner, 208, 22, 345, h, alpha)
+    }
+}
+
+
+// ---- profile (band slot) chooser -----------------------------------------
+// chooseprof_screen (manage_bands.dtb): the 8 band slots on the save.
+// Shown at boot after the title splash when a save was loaded
+// (gh_save_load sets g.save_loaded; g.boot_prof_done latches once it
+// has run), and before tour difficulty when the save holds more than
+// one band. Picking a used slot selects it (profile_select); picking
+// an empty slot opens the free-text name entry and selects the new
+// band on commit. BACK proceeds without changing the active band.
+
+pub fn enter_profile_screen(mut g: gh.Game, target: u8) {
+    g.menu_return = target
+    g.menu_focus = g.career.profile_idx
+    g.menu_screen = SCREEN_PROFILE
+}
+
+fn profile_proceed(mut g: gh.Game) {
+    if g.menu_return == PROF_TO_DIFF {
+        g.menu_mode = 1u8
+        g.tab = 0u8
+        g.cursor = 0u16
+        gh.game.update_selection(mut g)
+        g.menu_focus = g.diff
+        g.menu_screen = SCREEN_CAREER_DIFF
+    } else {
+        g.boot_prof_done = 1u8
+        g.menu_screen = SCREEN_MAIN
+        g.menu_focus = 1u8
+    }
+}
+
+fn profile_pick(mut g: gh.Game, slot: u32) {
+    if gh.career_state.slot_exists(g.career, slot) {
+        gh.career_state.profile_select(mut g.career, slot)
+        gh.ui_progress.request_autosave(mut g)
+        sfx_confirm(mut g)
+        profile_proceed(mut g)
+    } else {
+        gh.career_state.text_begin(mut g.career, gh.career_state.TEXT_PROFILE, slot)
+        sfx_confirm(mut g)
+    }
+}
+
+fn profile_row_cy(i: u32) -> i32 {
+    150 + i.to_i32() * 34
+}
+
+fn update_profile(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    // Name entry for a new band (typed host keys + onscreen keyboard),
+    // same pattern as Options > Manage Band.
+    if gh.career_state.text_active(g.career) {
+        let typed = gh.game.consume_text_queue(mut g)
+        if g.career.text_done != 0u8 {
+            let slot = g.career.text_slot.to_u32()
+            gh.career_state.text_commit(mut g.career)
+            gh.career_state.profile_select(mut g.career, slot)
+            gh.ui_progress.request_autosave(mut g)
+            sfx_confirm(mut g)
+            profile_proceed(mut g)
+            return
+        }
+        if want_back(input) && !typed {
+            gh.career_state.text_cancel(mut g.career)
+            sfx_back(mut g)
+            return
+        }
+        if want_up(input) || want_down(input) || (input & IN_LEFT) != 0u32 || (input & IN_RIGHT) != 0u32 {
+            let dx = if (input & IN_LEFT) != 0u32 { -1i32 } else if (input & IN_RIGHT) != 0u32 { 1i32 } else { 0i32 }
+            let dy = if want_up(input) { -1i32 } else if want_down(input) { 1i32 } else { 0i32 }
+            g.career.text_focus = gh.career_state.kb_move(g.career.text_focus.to_u32(), dx, dy).to_u8()
+            sfx_move(mut g)
+            return
+        }
+        if want_continue(input) && !typed {
+            gh.career_state.text_press_focused(mut g.career)
+            sfx_move(mut g)
+        }
+        return
+    }
+    if (input & IN_CLICK) != 0u32 {
+        let i = 0u32
+        while i < 8u32 {
+            if button_hit(mx, my, 480, profile_row_cy(i), 600, 30) {
+                g.menu_focus = i.to_u8()
+                profile_pick(mut g, i)
+                return
+            }
+            i += 1u32
+        }
+        return
+    }
+    let d = focus_delta(input)
+    if d != 0i32 {
+        g.menu_focus = move_focus(g.menu_focus.to_u32(), 8u32, d).to_u8()
+        sfx_move(mut g)
+        return
+    }
+    if want_back(input) {
+        sfx_back(mut g)
+        profile_proceed(mut g)
+        return
+    }
+    if want_continue(input) {
+        profile_pick(mut g, g.menu_focus.to_u32())
+    }
+}
+
+fn draw_profile(mut g: gh.Game, mx: i32, my: i32) {
+    if art_loaded(g) {
+        draw_brick_bg(mut g, 235u32)
+        // chooseprof desk surface + notebook cover (manage_band art).
+        gh.miloart.draw_tex(mut g, tex_idx("xlocz_chooseprof_desk"), 180, 110, 600, 340, 90u32)
+        gh.miloart.draw_tex(mut g, tex_idx("xlocz_chooseprof_notebook_cover"), 700, 150, 120, 150, 200u32)
+    } else {
+        gh.game.draw_background(mut g, false)
+    }
+    draw_header(mut g, "CHOOSE YOUR BAND", "8 band slots")
+    let white = gh.draw.rgb(245u32, 238u32, 228u32)
+    let dim = gh.draw.rgb(176u32, 152u32, 146u32)
+    let gold = gh.draw.rgb(255u32, 196u32, 72u32)
+    gh.draw.fill_rect_a(mut g, 180, 132, 600, 328, gh.draw.rgb(18u32, 10u32, 16u32), 215u32)
+    gh.draw.fill_rect(mut g, 180, 132, 600, 2, gh.draw.rgb(120u32, 40u32, 46u32))
+    if gh.career_state.text_active(g.career) {
+        // New-band name entry over the slot list.
+        gh.draw.draw_text(mut g, "NAME YOUR BAND:", 220, 160, 1u32, gold)
+        let nm = gh.career_state.text_str(g.career)
+        gh.draw.draw_text(mut g, nm, 220, 190, 3u32, white)
+        if g.anim_ms % 1000u32 < 600u32 {
+            gh.draw.fill_rect(mut g, 220 + gh.draw.text_width(nm, 3u32) + 4, 218, 14, 3, gold)
+        }
+        let kb = 0u32
+        while kb < gh.career_state.KB_COUNT {
+            let col = (kb % gh.career_state.KB_COLS).to_i32()
+            let row = (kb / gh.career_state.KB_COLS).to_i32()
+            let cx = 230 + col * 52
+            let cy = 250 + row * 24
+            let focused = g.career.text_focus.to_u32() == kb
+            let bg = if focused { gh.draw.rgb(90u32, 255u32, 110u32) } else { gh.draw.rgb(40u32, 28u32, 40u32) }
+            gh.draw.fill_rect(mut g, cx, cy, 48, 20, bg)
+            let fg = if focused { gh.draw.rgb(16u32, 8u32, 10u32) } else { white }
+            gh.draw.draw_text_center(mut g, gh.career_state.kb_label_at(kb), cx + 24, cy + 3, 0u32, fg)
+            kb += 1u32
+        }
+        gh.draw.draw_text(mut g, "TYPE OR USE THE KEYBOARD - DONE ACCEPTS", 230, 360, 0u32, dim)
+    } else {
+        let i = 0u32
+        while i < 8u32 {
+            let cy = profile_row_cy(i)
+            let hover = button_hit(mx, my, 480, cy, 600, 30)
+            let focused = g.menu_focus.to_u32() == i || hover
+            if focused {
+                gh.draw.fill_rect_a(mut g, 188, cy - 15, 584, 30, gh.draw.rgb(90u32, 255u32, 110u32), 40u32)
+            }
+            let exists = gh.career_state.slot_exists(g.career, i)
+            let active = exists && g.career.profile_idx.to_u32() == i
+            let c = if !exists { dim } else if focused { gold } else { white }
+            let nm = if exists {
+                let s = gh.career_state.slot_name_str(g.career, i)
+                if s.len() > 0u64 { s } else { gh.career_state.PROFILE_NAMES[i.to_u64()] }
+            } else { "EMPTY SLOT" }
+            gh.draw.draw_text(mut g, "${i + 1u32}. ${nm}", 220, cy - 8, 1u32, c)
+            if active {
+                gh.draw.draw_text_right(mut g, "ACTIVE", 740, cy - 6, 0u32, gold)
+            } else if !exists {
+                gh.draw.draw_text_right(mut g, "NEW BAND", 740, cy - 6, 0u32, dim)
+            }
+            i += 1u32
+        }
+        gh.draw.draw_text_center(mut g, "PICK A BAND - EMPTY SLOT STARTS A NEW BAND", 480, 430, 0u32, dim)
+    }
+    gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_FULL)
+}
+
+// ---- notice --------------------------------------------------------------
+
+fn update_notice(mut g: gh.Game, input: u32) {
+    if want_continue(input) || want_back(input) || (input & IN_CLICK) != 0u32 {
+        if want_back(input) && !want_continue(input) {
+            sfx_back(mut g)
+        } else {
+            sfx_confirm(mut g)
+        }
+        g.menu_screen = g.menu_return
+    }
+}
+
+fn draw_notice(mut g: gh.Game) {
+    if art_loaded(g) {
+        // Brick backdrop; the OPTIONS notice gets the options_options
+        // panel behind its dark card, all notices get corner tape.
+        // The STORE notice instead sits in the store room
+        // (xloc_store_us_bg, store.milo's us_bg) behind its card.
+        if g.menu_notice == NOTICE_STORE {
+            gh.miloart.draw_tex(mut g, tex_idx("xloc_store_us_bg"), 0, 0, 960, 540, 255u32)
+        } else if g.menu_notice == NOTICE_HERO {
+            // Character-select room (sel_character cs_backdrop)
+            // behind the not-implemented card.
+            gh.miloart.draw_tex(mut g, tex_idx("xlocz_sel_character_cs_backdrop"), 0, 0, 960, 540, 255u32)
+        } else if g.menu_notice == NOTICE_GUITAR {
+            // Guitar-select wall (sel_guitar gs_wall) behind the
+            // not-implemented card.
+            gh.miloart.draw_tex(mut g, tex_idx("xlocz_sel_guitar_gs_wall"), 0, 0, 960, 540, 255u32)
+        } else {
+            draw_brick_bg(mut g, 235u32)
+        }
+        if g.menu_notice == NOTICE_OPTIONS {
+            gh.miloart.draw_tex(mut g, tex_idx("options_options"), 250, 70, 460, 380, 255u32)
+        }
+        draw_art(mut g, "main_maskingtape3", 160, 158, 110, 36, 255u32)
+        draw_art(mut g, "splash_masktingtape5", 690, 158, 110, 36, 255u32)
+    } else {
+        gh.game.draw_background(mut g, false)
+    }
+    let gold = gh.draw.rgb(255u32, 196u32, 72u32)
+    let white = gh.draw.rgb(245u32, 238u32, 228u32)
+    let dim = gh.draw.rgb(176u32, 152u32, 146u32)
+    let title = if g.menu_notice == NOTICE_MULTIPLAYER {
+        "MULTIPLAYER"
+    } else if g.menu_notice == NOTICE_TUTORIAL {
+        "TRAINING"
+    } else if g.menu_notice == NOTICE_OPTIONS {
+        "OPTIONS"
+    } else if g.menu_notice == NOTICE_STORE {
+        "STORE"
+    } else if g.menu_notice == NOTICE_HERO {
+        "HERO"
+    } else {
+        "GUITAR"
+    }
+    let line = if g.menu_notice == NOTICE_MULTIPLAYER {
+        "MULTIPLAYER IS NOT IMPLEMENTED IN THIS BUILD"
+    } else if g.menu_notice == NOTICE_TUTORIAL {
+        "TRAINING IS NOT IMPLEMENTED IN THIS BUILD"
+    } else if g.menu_notice == NOTICE_OPTIONS {
+        "OPTIONS ARE NOT IMPLEMENTED IN THIS BUILD"
+    } else if g.menu_notice == NOTICE_STORE && g.diff == 0u8 {
+        "THE STORE IS NOT AVAILABLE ON EASY"
+    } else if g.menu_notice == NOTICE_STORE {
+        "THE STORE IS NOT IMPLEMENTED IN THIS BUILD"
+    } else if g.menu_notice == NOTICE_HERO {
+        "CHARACTER SELECT IS NOT IMPLEMENTED IN THIS BUILD"
+    } else {
+        "GUITAR SELECT IS NOT IMPLEMENTED IN THIS BUILD"
+    }
+    gh.draw.fill_rect_a(mut g, 180, 170, 600, 170, gh.draw.rgb(18u32, 10u32, 16u32), 225u32)
+    gh.draw.fill_rect(mut g, 180, 170, 600, 3, gh.draw.rgb(196u32, 44u32, 52u32))
+    if art_loaded(g) && g.menu_notice == NOTICE_STORE {
+        // Store OPEN neon (xloc_store_us_open) in the card's top
+        // right, clear of the centred title/line ink below it.
+        gh.miloart.draw_tex(mut g, tex_idx("xloc_store_us_open"), 648, 182, 118, 59, 255u32)
+    }
+    if art_loaded(g) && g.menu_notice == NOTICE_HERO {
+        // Default-outfit character stencil (sel_character
+        // char_punk_gw, a white alpha stencil tinted gold) at the
+        // card's right edge, clear of the centred title/line ink.
+        gh.miloart.draw_tex_tint(mut g, tex_idx("xlocz_sel_character_char_punk_gw"), 706, 186, 48, 96, 210u32, gold)
+    }
+    gh.draw.draw_text_center_shadow(mut g, title, 480, 196, 4u32, gold, gh.draw.rgb(24u32, 6u32, 8u32))
+    gh.draw.draw_text_center(mut g, line, 480, 268, 1u32, white)
+    gh.draw.draw_text_center(mut g, "PRESS CONTINUE OR BACK TO RETURN", 480, 302, 0u32, dim)
+    gh.ui_helpbar.draw_helpbar(mut g, "help_continue", "help_back", "", "")
+}
+
+// ---- dispatcher ----------------------------------------------------------
+
+pub fn update_menu_screen(mut g: gh.Game, charts: [u8], input: u32, input2: u32, mx: i32, my: i32) {
+    let screen = g.menu_screen
+    if screen == SCREEN_MAIN {
+        update_main(mut g, input, mx, my)
+    } else if screen == SCREEN_CAREER_DIFF {
+        update_difficulty(mut g, charts, input, mx, my, true)
+    } else if screen == SCREEN_HUB {
+        update_hub(mut g, input, mx, my)
+    } else if screen == SCREEN_VENUE {
+        update_venue(mut g, input, mx, my)
+    } else if screen == SCREEN_SETLIST {
+        gh.ui_setlist.update_setlist(mut g, charts, input, mx, my)
+    } else if screen == SCREEN_DIFF {
+        update_difficulty(mut g, charts, input, mx, my, false)
+    } else if screen == SCREEN_NOTICE {
+        update_notice(mut g, input)
+    } else if screen == SCREEN_OPTIONS {
+        gh.ui_options.update_options(mut g, input, mx, my)
+    } else if screen == SCREEN_PRACTICE {
+        gh.ui_practice.update_practice_setup(mut g, charts, input, mx, my)
+    } else if screen == SCREEN_TRAINING {
+        gh.ui_practice.update_training(mut g, charts, input, mx, my)
+    } else if screen == SCREEN_MULTIPLAYER {
+        gh.ui_practice.update_multiplayer(mut g, input, mx, my)
+    } else if screen == SCREEN_MULTI_SELECT {
+        gh.ui_practice.update_multi_select(mut g, charts, input, input2, mx, my)
+    } else if screen == SCREEN_STORE {
+        gh.ui_store.update_store(mut g, input, mx, my)
+    } else if screen == SCREEN_PROFILE {
+        update_profile(mut g, input, mx, my)
+    } else if screen == SCREEN_BAND {
+        gh.ui_band.update_band(mut g, input, mx, my)
+    } else if screen == SCREEN_GUITAR {
+        gh.ui_band.update_guitar(mut g, input, mx, my)
+    } else {
+        // Unknown subtype (stale state): fall back to the main menu.
+        g.menu_screen = SCREEN_MAIN
+        g.menu_focus = 1u8
+    }
+}
+
+pub fn draw_menu_screen(mut g: gh.Game, mx: i32, my: i32) {
+    let screen = g.menu_screen
+    if screen == SCREEN_MAIN {
+        draw_main(mut g, mx, my)
+    } else if screen == SCREEN_CAREER_DIFF {
+        draw_difficulty(mut g, mx, my, true)
+    } else if screen == SCREEN_HUB {
+        draw_hub(mut g, mx, my)
+    } else if screen == SCREEN_VENUE {
+        draw_venue(mut g, mx, my)
+    } else if screen == SCREEN_SETLIST {
+        gh.ui_setlist.draw_setlist(mut g, mx, my)
+    } else if screen == SCREEN_DIFF {
+        draw_difficulty(mut g, mx, my, false)
+    } else if screen == SCREEN_NOTICE {
+        draw_notice(mut g)
+    } else if screen == SCREEN_OPTIONS {
+        gh.ui_options.draw_options(mut g, mx, my)
+    } else if screen == SCREEN_PRACTICE {
+        gh.ui_practice.draw_practice_setup(mut g, mx, my)
+    } else if screen == SCREEN_TRAINING {
+        gh.ui_practice.draw_training(mut g, mx, my)
+    } else if screen == SCREEN_MULTIPLAYER {
+        gh.ui_practice.draw_multiplayer(mut g, mx, my)
+    } else if screen == SCREEN_MULTI_SELECT {
+        gh.ui_practice.draw_multi_select(mut g, mx, my)
+    } else if screen == SCREEN_STORE {
+        gh.ui_store.draw_store(mut g, mx, my)
+    } else if screen == SCREEN_PROFILE {
+        draw_profile(mut g, mx, my)
+    } else if screen == SCREEN_BAND {
+        gh.ui_band.draw_band(mut g, mx, my)
+    } else if screen == SCREEN_GUITAR {
+        gh.ui_band.draw_guitar(mut g, mx, my)
+    } else {
+        draw_main(mut g, mx, my)
+    }
+}
+
+test "ui_flow GH2-style input helpers" {
+    // Green A / ENTER continue, red S / ESC back, strum or DOWN moves next.
+    assert want_continue(IN_ENTER)
+    assert want_continue(IN_FRET1_EDGE)
+    assert !want_continue(IN_FRET2_EDGE)
+    assert want_back(IN_ESC)
+    assert want_back(IN_FRET2_EDGE)
+    assert want_back(IN_BACKSPACE)
+    assert !want_back(IN_ENTER)
+    assert want_down(IN_DOWN)
+    assert want_down(IN_STRUM_EDGE)
+    assert !want_down(IN_UP)
+    assert want_up(IN_UP)
+    assert (IN_TAB & IN_CLICK) == 0u32
+}
+
+test "ui_flow focus movement wraps and button hit test" {
+    assert move_focus(1u32, 5u32, 1i32) == 2u32
+    assert move_focus(0u32, 5u32, -1i32) == 4u32
+    assert move_focus(4u32, 5u32, 1i32) == 0u32
+    assert move_focus(3u32, 4u32, 0i32) == 3u32
+    assert move_focus(9u32, 4u32, 0i32) == 3u32
+    assert button_hit(480, 176, 480, 176, 340, 46)
+    assert button_hit(310, 176, 480, 176, 340, 46)
+    assert !button_hit(309, 176, 480, 176, 340, 46)
+    assert !button_hit(480, 200, 480, 176, 340, 46)
+}
+
+test "ui_flow screen constants are distinct phase-1 subtypes" {
+    let screens: [u8; 13] = [SCREEN_MAIN, SCREEN_CAREER_DIFF, SCREEN_HUB, SCREEN_VENUE, SCREEN_SETLIST, SCREEN_DIFF, SCREEN_NOTICE, SCREEN_OPTIONS, SCREEN_PRACTICE, SCREEN_TRAINING, SCREEN_MULTIPLAYER, SCREEN_STORE, SCREEN_MULTI_SELECT]
+    let i = 0u64
+    while i < 13u64 {
+        let j = i + 1u64
+        while j < 13u64 {
+            assert screens[i] != screens[j]
+            j += 1u64
+        }
+        i += 1u64
+    }
+    assert SCREEN_MAIN == 0u8
+}
+
+test "ui_flow practice training multiplayer screens are distinct subtypes" {
+    assert SCREEN_PRACTICE == 8u8
+    assert SCREEN_TRAINING == 9u8
+    assert SCREEN_MULTIPLAYER == 10u8
+    assert SCREEN_PRACTICE != SCREEN_SETLIST && SCREEN_PRACTICE != SCREEN_NOTICE
+    assert SCREEN_TRAINING != SCREEN_MAIN && SCREEN_MULTIPLAYER != SCREEN_MAIN
+    assert SCREEN_PROFILE == 13u8
+    assert SCREEN_BAND == 14u8 && SCREEN_GUITAR == 15u8
+    assert SCREEN_BAND != SCREEN_GUITAR && SCREEN_BAND != SCREEN_HUB && SCREEN_GUITAR != SCREEN_STORE
+    // P is its own edge bit, distinct from ENTER/ESC/backspace/click.
+    assert IN_P == 16777216u32
+    assert (IN_P & IN_ENTER) == 0u32 && (IN_P & IN_ESC) == 0u32 && (IN_P & IN_BACKSPACE) == 0u32
+    assert (IN_P & IN_CLICK) == 0u32 && (IN_P & IN_TAB) == 0u32
+    assert want_back(IN_BACKSPACE)
+}
+
+test "ui_flow venue art ids cycle maps and are distinct per venue" {
+    // Six map panels cycle over the eight venues; banners and venue
+    // illustrations are per-venue.
+    assert venue_map_id(0u32) == "sel_venue_map1"
+    assert venue_map_id(5u32) == "sel_venue_map6"
+    assert venue_map_id(6u32) == "sel_venue_map1"
+    assert venue_map_id(7u32) == "sel_venue_map2"
+    assert venue_banner_id(0u32) == "sel_venue_banner_battle"
+    assert venue_banner_id(3u32) == "sel_venue_banner_bigclub"
+    assert venue_banner_id(7u32) == "sel_venue_banner_stonehenge"
+    assert venue_art_id(0u32) == "sel_venue_venue_battle"
+    assert venue_art_id(6u32) == "sel_venue_venue_arena"
+    assert venue_art_id(7u32) == "sel_venue_venue_stonehenge"
+    // Every id used by the art pass resolves in milo_art_meta.
+    assert gh.miloart.tex_index(venue_banner_id(4u32)) >= 0i32
+    assert gh.miloart.tex_index(venue_art_id(5u32)) >= 0i32
+    assert gh.miloart.tex_index("splash_brick") >= 0i32
+    assert gh.miloart.tex_index("main_main") >= 0i32
+    assert gh.miloart.tex_index("sel_difficulty_difficulty") >= 0i32
+    assert gh.miloart.tex_index("career_gunsho_bottom") >= 0i32
+    assert gh.miloart.tex_index("options_options") >= 0i32
+    assert gh.miloart.tex_index("sel_venue_venue_lightning_gw") >= 0i32
+}
+
+test "ui_flow unlock vehicle and localized store/difficulty art ids" {
+    // Unlock-route vehicles: venue v drives vehicle v+1, the last
+    // two venues keep the vehicle7 plane (square sprite).
+    assert unlock_vehicle_id(0u32) == "xloc_unlockvenue1_vehicle1"
+    assert unlock_vehicle_id(2u32) == "xloc_unlockvenue3_vehicle3"
+    assert unlock_vehicle_id(6u32) == "xloc_unlockvenue7_vehicle7"
+    assert unlock_vehicle_id(7u32) == "xloc_unlockvenue7_vehicle7"
+    let (vw0, vh0) = unlock_vehicle_size(0u32)
+    assert vw0 == 140 && vh0 == 54
+    let (vw6, vh6) = unlock_vehicle_size(6u32)
+    assert vw6 == 56 && vh6 == 56
+    let v = 0u32
+    while v < 8u32 {
+        assert gh.miloart.tex_index(unlock_vehicle_id(v)) >= 0i32
+        v += 1u32
+    }
+    // Store notice room/neon and the difficulty sd_poster wash.
+    assert gh.miloart.tex_index("xloc_store_us_bg") >= 0i32
+    assert gh.miloart.tex_width(gh.miloart.tex_index("xloc_store_us_bg").to_u32()) == 512u32
+    assert gh.miloart.tex_index("xloc_store_us_open") >= 0i32
+    assert gh.miloart.tex_width(gh.miloart.tex_index("xloc_store_us_open").to_u32()) == 128u32
+    assert gh.miloart.tex_height(gh.miloart.tex_index("xloc_store_us_open").to_u32()) == 64u32
+    assert gh.miloart.tex_index("xloc_sd_poster_diff2p") >= 0i32
+    assert gh.miloart.tex_width(gh.miloart.tex_index("xloc_sd_poster_diff2p").to_u32()) == 512u32
+    // Unlock destination city stencils + route map sheets (the
+    // xlocz_ remaining-art pack; maps at disc size).
+    assert unlock_city_id(1u32) == "xlocz_unlockvenue1_boston_gw"
+    assert unlock_city_id(2u32) == "xlocz_unlockvenue2_providence_gw"
+    assert unlock_city_id(7u32) == "xlocz_unlockvenue7_stonehenge_gw"
+    assert unlock_map_id(0u32) == "xlocz_unlockvenue1_map_eastcoast"
+    assert unlock_map_id(4u32) == "xlocz_unlockvenue3_map_mighigan"
+    assert unlock_map_id(7u32) == "xlocz_unlockvenue1_map_england"
+    let u = 0u32
+    while u < 8u32 {
+        assert gh.miloart.tex_index(unlock_city_id(u)) >= 0i32
+        assert gh.miloart.tex_index(unlock_map_id(u)) >= 0i32
+        u += 1u32
+    }
+    assert gh.miloart.tex_width(gh.miloart.tex_index(unlock_map_id(0u32)).to_u32()) == 256u32
+    assert gh.miloart.tex_height(gh.miloart.tex_index(unlock_map_id(0u32)).to_u32()) == 512u32
+    // Character/guitar select room art behind the hub notices.
+    assert gh.miloart.tex_index("xlocz_sel_character_cs_backdrop") >= 0i32
+    assert gh.miloart.tex_index("xlocz_sel_character_char_punk_gw") >= 0i32
+    assert gh.miloart.tex_index("xlocz_sel_guitar_gs_wall") >= 0i32
+    assert gh.miloart.tex_index("xlocz_selpart_bg_partselect_2p") >= 0i32
+}
+
+test "ui_flow exact milo button stacks (main/difficulty/career)" {
+    // main.milo centres/widths from ui_layout_meta.
+    assert main_button_cy(0u32) == 251
+    assert main_button_cy(4u32) == 388
+    assert main_button_w(1u32) == 480
+    assert main_button_w(4u32) == 405
+    assert main_button_cx(0u32) == 486
+    let i = 0u32
+    while i < 4u32 {
+        assert main_button_cy(i) < main_button_cy(i + 1u32)
+        assert main_button_cy(i + 1u32) - main_button_cy(i) >= ui_layout_meta.MAIN_BTN_H
+        i += 1u32
+    }
+    // sel_difficulty stack is upper-centre, career hub bottom-right.
+    assert diff_button_cy(0u32) == 92
+    assert diff_button_cy(3u32) == 196
+    assert diff_button_cx(3u32) == 388
+    assert hub_button_cy(0u32) == 352
+    assert hub_button_cy(3u32) == 454
+    assert hub_button_cx(0u32) == 671
+    assert hub_button_w(2u32) == 210
+    // Hit zones share the exact centres/sizes used for drawing.
+    assert button_hit(486, 251, main_button_cx(0u32), main_button_cy(0u32), main_button_w(0u32), ui_layout_meta.MAIN_BTN_H)
+    assert !button_hit(486, 224, main_button_cx(0u32), main_button_cy(0u32), main_button_w(0u32), ui_layout_meta.MAIN_BTN_H)
+}
+
+test "ui_flow decoded venue carousel frame tween map keys highlight" {
+    // career.dtb: venue_anims.grp frame = index+1, dest tween 0.3s.
+    assert VENUE_MAP_SCROLL_MS == 300u32
+    assert venue_group_frame(0u32) == 1u32
+    assert venue_group_frame(7u32) == 8u32
+    assert venue_group_frame(8u32) == 1u32
+    assert venue_frame_tween(2u32, 5u32, 0u32) == 3.0
+    assert venue_frame_tween(2u32, 5u32, 150u32) == 4.5
+    assert venue_frame_tween(2u32, 5u32, 300u32) == 6.0
+    assert venue_frame_tween(2u32, 5u32, 9999u32) == 6.0
+    // sv_map.tnm holds/slides: z 45@0..1.2, -400@1.75..2.2, -3000@7.8..8.
+    assert venue_map_z(0.0) == 45.0
+    assert venue_map_z(1.2) == 45.0
+    assert venue_map_z(2.0) == -400.0
+    assert venue_map_z(8.0) == -3000.0
+    assert venue_map_z(1.475) > -178.0 && venue_map_z(1.475) < -177.0
+    assert venue_map_y(0.0) == 25.0
+    assert venue_map_y(3.0) == 0.0
+    assert venue_map_y(8.0) == -260.0
+    // highlight pulse: white at centre, dim at centre+-0.25.
+    assert venue_highlight_intensity(4.0, 3u32) == 1.0
+    assert venue_highlight_intensity(3.75, 3u32) == 0.0
+    assert venue_highlight_intensity(4.25, 3u32) == 0.0
+    assert venue_highlight_intensity(4.125, 3u32) > 0.49 && venue_highlight_intensity(4.125, 3u32) < 0.51
+    assert venue_highlight_tint(4.0, 3u32) == gh.draw.rgb(255u32, 255u32, 255u32)
+    assert venue_highlight_tint(3.0, 3u32) == gh.draw.rgb(69u32, 89u32, 120u32)
+    // BandButton decoded scales + select flash (10 frames @30fps UI).
+    assert FOCUS_SCALE_MAIN_PERMILLE == 1075
+    assert FOCUS_SCALE_ENDGAME_PERMILLE == 1200
+    assert SELECT_FLASH_FRAMES == 10u32 && SELECT_FLASH_MS == 333u32
+    assert select_flash_alpha(0u32) == 255u32
+    assert select_flash_alpha(333u32) == 0u32
+    assert select_flash_alpha(166u32) > 120u32 && select_flash_alpha(166u32) < 135u32
+    // BandButton focus x-pulse (button.tnm): 1.0@0/1f -> 1.05@2f ->
+    // 1.1@3/4f -> settled 1.0 (callers max with focus_scale permille).
+    assert button_pulse_permille(0u32) == 1000i32
+    assert button_pulse_permille(33u32) == 1000i32
+    assert button_pulse_permille(67u32) > 1049i32 && button_pulse_permille(67u32) < 1052i32
+    assert button_pulse_permille(100u32) == 1100i32
+    assert button_pulse_permille(140u32) == 1000i32
+    assert button_pulse_permille(10000u32) == 1000i32
+}
+

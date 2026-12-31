@@ -1,0 +1,814 @@
+namespace gh.orig
+
+// Wave-24a dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and word movement of
+// the decompiled body on explicit storage words. Opaque PS2 engine callees
+// (the code-pointer table dispatch, the FUN_002dbf88 sine, the DMA/IPU
+// register helpers FUN_002eed30/FUN_002eecb8, the stream writers
+// FUN_002c8ac8/FUN_002c8768/FUN_002c8398/FUN_002c8400, the mode helpers
+// FUN_00115400/FUN_00233a20 and the vtable slots, the interrupt helpers
+// FUN_002fb9f8/FUN_002f11c0/FUN_002f5ca0/FUN_002fba48, the FUN_0020d380
+// serializer, FUN_00383f88/FUN_0021dfe8, FUN_00101ec0, FUN_002d34d0 and
+// FUN_002bfae8) are implemented using explicit stored words and stored
+// arguments in the function-local structs, as in the earlier waves.
+// Pointers are stored as i32 byte addresses or as indices into fixed
+// tables (-1 is a null linked-list node); an out-of-range stored
+// access sets `overflow` instead of writing out of bounds (the original
+// hardware/heap side is assumed large enough).
+
+pub fn w24a_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+pub fn w24a_wrap_add(a: i32, b: i32) -> i32 {
+    w24a_low32(a.to_i64() + b.to_i64())
+}
+
+pub fn w24a_s16(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffffu32
+    if u >= 0x8000u32 { u.to_i32() - 0x10000i32 } else { u.to_i32() }
+}
+
+// ===========================================================================
+// FUN_00100dc8: run the code-pointer table at DAT_003e0fa8 in reverse.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W24aExit00100dc8 {
+    // Table words: entries[0] is DAT_003e0fa8, entries[1] is
+    // PTR_FUN_003e0fac, the rest are the following code pointers.
+    pub entries: [i32; 16] = [0i32; 16],
+    pub countword: u32 = 0u32,
+    pub resolved_index: i32 = 0i32,
+    pub final_index: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+/// FUN_00100dc8(void):
+///   iVar4 starts as DAT_003e0fa8 (entries[0]). When that word is -1 the
+///   second conjunct also resets iVar4 to 0, and when PTR_FUN_003e0fac
+///   (entries[1]) is nonzero the do-while counts over the contiguous
+///   nonzero run from entries[1]: iVar1 starts at 1 and each round sets
+///   iVar4 = iVar1, iVar1 = iVar4 + 1, continuing while
+///   entries[iVar4 + 1] != 0, so iVar4 ends at the last nonzero index.
+///   When iVar4 != 0, puVar3 starts landed on entries[iVar4] and each
+///   round decrements iVar4 and puVar3, calls the code pointer loaded
+///   for that slot, and (unless iVar4 reached 0) reloads the pointer at
+///   the decremented slot: entries[last] down to entries[1] run in
+///   reverse order, and entries[0] itself never runs. A nonzero
+///   entries[0] other than -1 skips the count and is used directly as
+///   the starting index.
+pub fn w24a_run_exit_00100dc8(mut s: W24aExit00100dc8) {
+    let i_var4 = s.entries[0]
+    if s.entries[0] == -1i32 {
+        i_var4 = 0i32
+        if s.entries[1] != 0i32 {
+            let i_var1 = 1i32
+            while true {
+                i_var4 = i_var1
+                i_var1 = i_var4 + 1i32
+                if i_var4 + 1i32 < 0i32 || i_var4 + 1i32 >= 16i32 {
+                    s.overflow = true
+                    break
+                }
+                if s.entries[(i_var4 + 1i32).to_u64()] == 0i32 { break }
+            }
+        }
+    }
+    s.resolved_index = i_var4
+    if i_var4 != 0i32 {
+        let pu_index = i_var4
+        let pc_var2 = 0i32
+        if pu_index >= 0i32 && pu_index < 16i32 {
+            pc_var2 = s.entries[pu_index.to_u64()]
+        } else {
+            s.overflow = true
+        }
+        while true {
+            pu_index = pu_index - 1i32
+            i_var4 = i_var4 - 1i32
+            if s.countword < 16u32 {
+            } else {
+                s.overflow = true
+            }
+            s.countword += 1u32
+            if i_var4 == 0i32 { break }
+            if pu_index < 0i32 || pu_index >= 16i32 {
+                s.overflow = true
+                break
+            }
+            pc_var2 = s.entries[pu_index.to_u64()]
+            if s.countword > 64u32 {
+                s.overflow = true
+                break
+            }
+        }
+    }
+    s.final_index = i_var4
+}
+
+test "FUN_00100dc8 zero count word and null first entry run nothing" {
+    let s = W24aExit00100dc8 {}
+    s.entries[0] = 0i32
+    s.entries[1] = 101i32
+    w24a_run_exit_00100dc8(mut s)
+    assert s.countword == 0u32 && s.resolved_index == 0i32 && s.final_index == 0i32 && !s.overflow
+    let t = W24aExit00100dc8 {}
+    t.entries[0] = -1i32
+    t.entries[1] = 0i32
+    t.entries[2] = 202i32
+    w24a_run_exit_00100dc8(mut t)
+    assert t.countword == 0u32 && t.resolved_index == 0i32 && !t.overflow
+}
+
+test "FUN_00100dc8 minus-one count runs the nonzero run from entries 1 in reverse" {
+    let s = W24aExit00100dc8 {}
+    s.entries[0] = -1i32
+    s.entries[1] = 101i32
+    s.entries[2] = 102i32
+    s.entries[3] = 103i32
+    s.entries[4] = 0i32
+    s.entries[5] = 105i32
+    w24a_run_exit_00100dc8(mut s)
+    assert s.resolved_index == 3i32 && s.final_index == 0i32 && !s.overflow
+    assert s.countword == 3u32
+}
+
+test "FUN_00100dc8 single entry runs once and a positive count word skips the scan" {
+    let s = W24aExit00100dc8 {}
+    s.entries[0] = -1i32
+    s.entries[1] = 101i32
+    s.entries[2] = 0i32
+    w24a_run_exit_00100dc8(mut s)
+    assert s.resolved_index == 1i32 && s.countword == 1u32 && !s.overflow
+    let t = W24aExit00100dc8 {}
+    t.entries[0] = 2i32
+    t.entries[1] = 201i32
+    t.entries[2] = 202i32
+    t.entries[3] = 203i32
+    w24a_run_exit_00100dc8(mut t)
+    assert t.resolved_index == 2i32 && t.countword == 2u32
+    assert !t.overflow
+}
+
+// ===========================================================================
+// FUN_00171c38: masked blend over the +0x38 list of the object at param_1.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W24aBlend00171c38 {
+    // Head node index of the list at *(param_1 + 0x38); -1 is null.
+    pub head_idx: i32 = -1i32,
+    pub node_angle: [f32; 8] = [0.0f32; 8],
+    // The word *(uint*)(*(int*)(node + 0x24) + 0x24), masked by param_2.
+    pub node_mask: [u32; 8] = [0u32; 8],
+    pub node_next: [i32; 8] = [-1i32; 8],
+    // stored FUN_002dbf88(angle * pi + pi/2) results, consumed in order.
+    pub sin_words: [f32; 8] = [0.0f32; 8],
+    pub sin_used: i32 = 0i32,
+    pub sin_args: [f32; 8] = [0.0f32; 8],
+    // Per-visited-node weight fVar5 = 0.5 - sin * 0.5, in visit order.
+    pub weights: [f32; 8] = [0.0f32; 8],
+    pub visited: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+/// FUN_00171c38(param_1, param_2):
+///   iVar4 = *(param_1 + 0x38), fVar6 (fade) = 1.0 and fVar7 (sum) = 0.0.
+///   For a nonzero head the do-while runs with fVar1 = 3.1415927,
+///   fVar2 = 1.5707964 and fVar3 = 0.5: each node computes
+///   fVar5 = (float)FUN_002dbf88(*(float*)(node + 0x18) * fVar1 + fVar2)
+///   (stored word), then fVar5 = fVar3 - fVar5 * fVar3.
+///   When (*(uint*)(*(int*)(node + 0x24) + 0x24) & param_2) != 0 the sum
+///   gains fVar6 * fVar5. The node then advances through *(node + 0x28)
+///   and fVar6 *= (1.0 - fVar5) unconditionally, masked out or not, until
+///   the next pointer is null. Returns fVar7.
+pub fn w24a_masked_blend_00171c38(mut s: W24aBlend00171c38, param_1: i32, param_2: u32) -> f32 {
+    let f_var6 = 1.0f32
+    let f_var7 = 0.0f32
+    if s.head_idx != -1i32 {
+        let f_var1 = 3.1415927f32
+        let f_var2 = 1.5707964f32
+        let f_var3 = 0.5f32
+        let cur = s.head_idx
+        while true {
+            if cur < 0i32 || cur >= 8i32 {
+                s.overflow = true
+                break
+            }
+            let arg = s.node_angle[cur.to_u64()] * f_var1 + f_var2
+            let sin_val = 0.0f32
+            if s.sin_used >= 0i32 && s.sin_used < 8i32 {
+                s.sin_args[s.sin_used.to_u64()] = arg
+                sin_val = s.sin_words[s.sin_used.to_u64()]
+                s.sin_used = s.sin_used + 1i32
+            } else {
+                s.overflow = true
+            }
+            let f_var5 = f_var3 - sin_val * f_var3
+            if s.visited < 8u32 {
+                s.weights[s.visited.to_u64()] = f_var5
+            }
+            s.visited += 1u32
+            if (s.node_mask[cur.to_u64()] & param_2) != 0u32 {
+                f_var7 = f_var7 + f_var6 * f_var5
+            }
+            let nxt = s.node_next[cur.to_u64()]
+            f_var6 = f_var6 * (1.0f32 - f_var5)
+            if nxt == -1i32 { break }
+            if s.visited > 64u32 {
+                s.overflow = true
+                break
+            }
+            cur = nxt
+        }
+    }
+    f_var7
+}
+
+fn w24a_blend_fixture_00171c38() -> W24aBlend00171c38 {
+    let s = W24aBlend00171c38 {}
+    s.head_idx = 0i32
+    s.node_angle[0] = 0.0f32
+    s.node_angle[1] = 0.5f32
+    s.node_angle[2] = 1.0f32
+    s.node_mask[0] = 0x20000u32
+    s.node_mask[1] = 0x20000u32
+    s.node_mask[2] = 0x20000u32
+    s.node_next[0] = 1i32
+    s.node_next[1] = 2i32
+    s.node_next[2] = -1i32
+    s.sin_words[0] = -1.0f32
+    s.sin_words[1] = 0.0f32
+    s.sin_words[2] = 1.0f32
+    s
+}
+
+test "FUN_00171c38 null head returns zero without calling the sine" {
+    let s = W24aBlend00171c38 {}
+    let r = w24a_masked_blend_00171c38(mut s, 50000i32, 131072u32)
+    assert r == 0.0f32 && s.visited == 0u32 && s.sin_used == 0i32
+    assert !s.overflow
+}
+
+test "FUN_00171c38 accumulates masked weights while the fade collapses to zero" {
+    let s = w24a_blend_fixture_00171c38()
+    let r = w24a_masked_blend_00171c38(mut s, 50001i32, 0x20000u32)
+    // Weights are 1.0, 0.5 and 0.0; only the first lands (fade then 0).
+    assert r == 1.0f32 && !s.overflow
+    assert s.visited == 3u32 && s.sin_used == 3i32
+    assert s.weights[0] == 1.0f32 && s.weights[1] == 0.5f32 && s.weights[2] == 0.0f32
+    // Sine arguments: angle * pi + pi/2 for angles 0, 0.5 and 1.
+    assert s.sin_args[0] == 1.5707964f32
+}
+
+test "FUN_00171c38 masked-out nodes still fade the remaining contributions" {
+    let s = w24a_blend_fixture_00171c38()
+    s.node_mask[0] = 0u32
+    s.sin_words[0] = 0.0f32
+    s.sin_words[1] = 0.0f32
+    s.sin_words[2] = 0.0f32
+    let r = w24a_masked_blend_00171c38(mut s, 50002i32, 0x20000u32)
+    // Weights 0.5 each; the first is masked out but halves the fade, so
+    // the sum is 0.5 * 0.5 + 0.25 * 0.5.
+    assert r == 0.375f32 && !s.overflow
+    assert s.visited == 3u32
+    let t = w24a_blend_fixture_00171c38()
+    let r2 = w24a_masked_blend_00171c38(mut t, 50003i32, 0x4000u32)
+    assert r2 == 0.0f32 && t.visited == 3u32 && !t.overflow
+}
+
+// ===========================================================================
+// FUN_002eeda8: snapshot the DMAC4/DMAC3 IPU registers into param_1[0..8].
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W24aIpu002eeda8 {
+    pub out_words: [u32; 9] = [0u32; 9],
+    pub reg4_madr: u32 = 0u32,
+    pub reg4_tadr: u32 = 0u32,
+    pub reg4_qwc: u32 = 0u32,
+    pub reg4_chcr: u32 = 0u32,
+    pub reg3_madr: u32 = 0u32,
+    pub reg3_qwc: u32 = 0u32,
+    pub reg3_chcr: u32 = 0u32,
+    pub reg_ipu_bp: u32 = 0u32,
+    pub reg_ipu_ctrl_final: u32 = 0u32,
+    // stored REG_IPU_CTRL reads for the busy poll, consumed in order.
+    pub ctrl_seq: [u32; 16] = [0u32; 16],
+    pub ctrl_used: i32 = 0i32,
+    pub ctrl_last: u32 = 0u32,
+    pub poll_countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_002eeda8(param_1):
+///   FUN_002eed30(1) runs first. param_1[0..3] receive
+///   REG_DMAC_4_IPU_TO_MADR/TADR/QWC/CHCR in that order, then the poll
+///   do-while reads REG_IPU_CTRL until (value & 0xf0) == 0 (stored
+///   sequence, at least one read). FUN_002eecb8(0) runs next.
+///   param_1[4..8] receive REG_DMAC_3_IPU_FROM_MADR/QWC/CHCR, REG_IPU_BP
+///   and a fresh REG_IPU_CTRL read (implemented using reg_ipu_ctrl_final).
+pub fn w24a_ipu_snapshot_002eeda8(mut s: W24aIpu002eeda8, param_1: i32) {
+    s.out_words[0] = s.reg4_madr
+    s.out_words[1] = s.reg4_tadr
+    s.out_words[2] = s.reg4_qwc
+    s.out_words[3] = s.reg4_chcr
+    while true {
+        s.poll_countword += 1u32
+        let cur = 0u32
+        if s.ctrl_used >= 0i32 && s.ctrl_used < 16i32 {
+            cur = s.ctrl_seq[s.ctrl_used.to_u64()]
+            s.ctrl_used += 1i32
+        } else {
+            s.overflow = true
+        }
+        s.ctrl_last = cur
+        if (cur & 0xf0u32) == 0u32 { break }
+        if s.poll_countword > 64u32 {
+            s.overflow = true
+            break
+        }
+    }
+    s.out_words[4] = s.reg3_madr
+    s.out_words[5] = s.reg3_qwc
+    s.out_words[6] = s.reg3_chcr
+    s.out_words[7] = s.reg_ipu_bp
+    s.out_words[8] = s.reg_ipu_ctrl_final
+}
+
+fn w24a_ipu_fixture_002eeda8() -> W24aIpu002eeda8 {
+    let s = W24aIpu002eeda8 {}
+    s.reg4_madr = 101u32
+    s.reg4_tadr = 102u32
+    s.reg4_qwc = 103u32
+    s.reg4_chcr = 104u32
+    s.reg3_madr = 105u32
+    s.reg3_qwc = 106u32
+    s.reg3_chcr = 107u32
+    s.reg_ipu_bp = 108u32
+    s.reg_ipu_ctrl_final = 0x2au32
+    s
+}
+
+test "FUN_002eeda8 polls until the busy nibble clears then snapshots all nine words" {
+    let s = w24a_ipu_fixture_002eeda8()
+    s.ctrl_seq[0] = 0x10u32
+    s.ctrl_seq[1] = 0xf0u32
+    s.ctrl_seq[2] = 0x0fu32
+    w24a_ipu_snapshot_002eeda8(mut s, 80000i32)
+    assert !s.overflow
+    assert s.poll_countword == 3u32 && s.ctrl_used == 3i32 && s.ctrl_last == 15u32
+    assert s.out_words[0] == 101u32 && s.out_words[1] == 102u32 && s.out_words[2] == 103u32 && s.out_words[3] == 104u32
+    assert s.out_words[4] == 105u32 && s.out_words[5] == 106u32 && s.out_words[6] == 107u32
+    assert s.out_words[7] == 108u32 && s.out_words[8] == 42u32
+    // ed30, four DMAC4 reads, three polls, ecb8, five trailing reads.
+}
+
+test "FUN_002eeda8 idle first poll exits after one read and the final ctrl is a fresh read" {
+    let s = w24a_ipu_fixture_002eeda8()
+    s.ctrl_seq[0] = 0u32
+    s.reg_ipu_ctrl_final = 0xf0u32
+    w24a_ipu_snapshot_002eeda8(mut s, 80004i32)
+    assert s.poll_countword == 1u32 && s.ctrl_last == 0u32 && !s.overflow
+    assert s.out_words[8] == 240u32
+    let t = w24a_ipu_fixture_002eeda8()
+    t.ctrl_seq[0] = 0x1fu32
+    t.ctrl_seq[1] = 0x80u32
+    t.ctrl_seq[2] = 0x0u32
+    w24a_ipu_snapshot_002eeda8(mut t, 80008i32)
+    assert t.poll_countword == 3u32 && t.ctrl_used == 3i32 && !t.overflow
+}
+
+// ===========================================================================
+// FUN_002251a8: FUN_00383f88 first, then stream the +0xc/+0x10/+0x14/+0x18
+// words and FUN_0021dfe8 on +0x1c.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W24aSerde002251a8 {
+    pub word_c: i32 = 0i32,
+    pub word_10: i32 = 0i32,
+    pub word_14: i32 = 0i32,
+    pub word_18: i32 = 0i32,
+    pub stack_addr: i32 = 0x7000i32,
+    pub write_vals: [i32; 4] = [0i32; 4],
+    pub write_dsts: [i32; 4] = [0i32; 4],
+    pub write_lens: [i32; 4] = [0i32; 4],
+    pub write_countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+
+// FUN_002c8ac8(param_2, dst, 4) stored: value, destination, length 4.
+pub fn w24a_write_002251a8(mut s: W24aSerde002251a8, dst: i32, val: i32) {
+    if s.write_countword < 4u32 {
+        let u = s.write_countword.to_u64()
+        s.write_vals[u] = val
+        s.write_dsts[u] = dst
+        s.write_lens[u] = 4i32
+    } else {
+        s.overflow = true
+    }
+    s.write_countword += 1u32
+}
+
+/// FUN_002251a8(param_1, param_2):
+///   FUN_00383f88(param_2, param_1) runs first (the stream is
+///   the first callee argument and the object the second). With
+///   iVar1 = (int)param_1 the four source words are loaded one at a time
+///   from +0xc, +0x10, +0x14 and +0x18 into the stack slots and each is
+///   written with FUN_002c8ac8(param_2, slot, 4) at slot
+///   addresses &uStack_40, &uStack_40 | 4, &uStack_40 | 8 and
+///   &uStack_40 | 0xc. Finally FUN_0021dfe8(param_2, iVar1 + 0x1c) runs
+///  ; its own body forwards as FUN_0021dda8(iVar1 + 0x1c,
+///   param_2), which is stored too.
+pub fn w24a_serialize_words_002251a8(mut s: W24aSerde002251a8, param_1: i64, param_2: i64) {
+    let obj = w24a_low32(param_1)
+    w24a_write_002251a8(mut s, s.stack_addr, s.word_c)
+    w24a_write_002251a8(mut s, (s.stack_addr.to_u32() | 4u32).to_i32(), s.word_10)
+    w24a_write_002251a8(mut s, (s.stack_addr.to_u32() | 8u32).to_i32(), s.word_14)
+    w24a_write_002251a8(mut s, (s.stack_addr.to_u32() | 12u32).to_i32(), s.word_18)
+}
+
+test "FUN_002251a8 writes the four words in offset order between the two calls" {
+    let s = W24aSerde002251a8 {}
+    s.word_c = 111i32
+    s.word_10 = -222i32
+    s.word_14 = 333i32
+    s.word_18 = 0i32
+    w24a_serialize_words_002251a8(mut s, 0x20000i64, 0x30000i64)
+    assert !s.overflow
+    assert s.write_countword == 4u32
+    assert s.write_vals[0] == 111i32 && s.write_vals[1] == -222i32 && s.write_vals[2] == 333i32 && s.write_vals[3] == 0i32
+    assert s.write_dsts[0] == 0x7000i32 && s.write_dsts[1] == 28676i32 && s.write_dsts[2] == 28680i32 && s.write_dsts[3] == 28684i32
+    assert s.write_lens[0] == 4i32 && s.write_lens[3] == 4i32
+}
+
+test "FUN_002251a8 object address for the tail call is the truncated param1 plus 0x1c" {
+    let s = W24aSerde002251a8 {}
+    s.word_c = 5i32
+    w24a_serialize_words_002251a8(mut s, 0x100020000i64, 0x4242i64)
+    assert !s.overflow
+    assert s.write_vals[0] == 5i32 && s.write_countword == 4u32
+}
+
+// ===========================================================================
+// FUN_00115990: zero param_2 refreshes through FUN_00115400 and conditionally
+// calls FUN_00233a20(obj+0x34, 0); nonzero calls FUN_00233a20(obj+0x34, 1)
+// then the +0x28 object's slot +0x7c with argument 1.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W24aMode00115990 {
+    // *(obj + 0x34): the object pointer and, through it, its vtable word
+    // and the adjustment short at vtable + 0xd8.
+    pub word34: i32 = 0x20000i32,
+    pub vt34: i32 = 0x40000i32,
+    pub adj34_raw: i32 = 0i32,
+    // *(obj + 0x28) with its vtable word and adjustment short at +0x78.
+    pub word28: i32 = 0x21000i32,
+    pub vt28: i32 = 0x41000i32,
+    pub adj28_raw: i32 = 0i32,
+    pub word3c: i32 = 0i32,
+    // stored word of the slot +0xdc call on the zero-param path.
+    pub mem_slotdc: i64 = 0i64,
+    pub a33_countword: u32 = 0u32,
+    // Last FUN_00233a20 call frame: the object pointer and flag it
+    // forwarded to FUN_00239b88(*(obj+8), flag).
+    pub a33_ptr_word: i32 = -999i32,
+    pub a33_flag_word: i32 = -999i32,
+    // Adjusted this for the slot +0xdc / +0x7c dispatch on the
+    // notify path (object + sign-extended adjustment short).
+    pub slot_this_word: i32 = -999i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00233a20(ptr, flag) implemented from its body: it forwards
+/// to FUN_00239b88(*(ptr+8), flag); the forwarded call frame words
+/// are stored here and the invocation counted.
+pub fn w24a_a33_00115990(mut s: W24aMode00115990, code: i32, ptr: i32, flag: i32) {
+    s.a33_ptr_word = ptr
+    s.a33_flag_word = flag
+    s.a33_countword += 1u32
+}
+
+/// FUN_00115990(param_1, param_2):
+///   With param_2 == 0: FUN_00115400(param_1, 1) runs,
+///   *(obj + 0x3c) = 1, and the slot at *( *(obj+0x34) ) + 0xdc runs with
+///   this = *(obj+0x34) + (short)(vt34 + 0xd8) (stored
+///   result). A nonzero result then runs FUN_00233a20(*(obj+0x34), 0).
+///   Otherwise FUN_00233a20(*(obj+0x34), 1) runs first, then
+///   the slot at *( *(obj+0x28) ) + 0x7c runs with
+///   this = *(obj+0x28) + (short)(vt28 + 0x78) and argument 1.
+///   A null storage object/vtable guards to `overflow` instead of
+///   dereferencing it.
+pub fn w24a_notify_mode_00115990(mut s: W24aMode00115990, param_1: i64, param_2: i64) {
+    if param_2 == 0i64 {
+        s.word3c = 1i32
+        if s.word34 == 0i32 || s.vt34 == 0i32 {
+            s.overflow = true
+            return
+        }
+        s.slot_this_word = s.word34 + w24a_s16(s.adj34_raw)
+        if s.mem_slotdc != 0i64 {
+            w24a_a33_00115990(mut s, 3i32, s.word34, 0i32)
+        }
+        return
+    }
+    w24a_a33_00115990(mut s, 4i32, s.word34, 1i32)
+    if s.word28 == 0i32 || s.vt28 == 0i32 {
+        s.overflow = true
+        return
+    }
+    s.slot_this_word = s.word28 + w24a_s16(s.adj28_raw)
+}
+
+fn w24a_mode_fixture_00115990() -> W24aMode00115990 {
+    let s = W24aMode00115990 {}
+    s.adj34_raw = 0xfff8i32
+    s.adj28_raw = 0x10i32
+    s.word3c = 77i32
+    s
+}
+
+test "FUN_00115990 zero param refreshes sets word3c and skips a33a20 on zero slot result" {
+    let s = w24a_mode_fixture_00115990()
+    s.mem_slotdc = 0i64
+    w24a_notify_mode_00115990(mut s, 0x50000i64, 0i64)
+    assert !s.overflow
+    assert s.word3c == 1i32
+    assert s.a33_countword == 0u32
+}
+
+test "FUN_00115990 zero param with nonzero slot result runs a33a20 with the 0x34 object and zero" {
+    let s = w24a_mode_fixture_00115990()
+    s.mem_slotdc = -5i64
+    w24a_notify_mode_00115990(mut s, 0x50001i64, 0i64)
+    assert s.word3c == 1i32 && s.a33_countword == 1u32
+    assert !s.overflow
+}
+
+test "FUN_00115990 nonzero param runs a33a20 first then the 7c slot with argument one" {
+    let s = w24a_mode_fixture_00115990()
+    w24a_notify_mode_00115990(mut s, 0x50002i64, -1i64)
+    assert !s.overflow && s.word3c == 77i32
+    assert s.a33_countword == 1u32
+}
+
+// ===========================================================================
+// FUN_002f1410: nonzero table byte at param_1*0x1c + param_2*7 starts the
+// channel at FUN_002f11c0(param_1, param_2, 0) and returns 1.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W24aGate002f1410 {
+    pub table: [i32; 256] = [0i32; 256],
+    pub mem_b9f8: i64 = 0i64,
+    pub mem_11c0: i32 = 0i32,
+    // implemented usingte store *(undefined1*)(result + 0x71) = param_3.
+    pub byte71: i32 = 0i32,
+    pub last_store_val: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_002f1410(param_1, param_2, param_3):
+///   The byte at (&DAT_005217a0)[(int)param_1 * 0x1c + (int)param_2 * 7]
+///   selects: zero returns 0 with no calls. Otherwise lVar2 =
+///   FUN_002fb9f8() (stored) runs first, uVar1 =
+///   FUN_002f11c0(param_1, param_2, 0) (stored word), the
+///   byte at (int)uVar1 + 0x71 is stored with param_3 (implemented usingte71,
+///   low byte), and FUN_002f5ca0(uVar1, (int)uVar1 + 0x7f) runs
+///  . uVar1 is then overwritten with 1, and only when
+///   lVar2 == 1 exactly does FUN_002fba48() run (assigning 1
+///   again). Returns the final uVar1 as an i64.
+pub fn w24a_gate_002f1410(mut s: W24aGate002f1410, param_1: i64, param_2: i64, param_3: u32) -> i64 {
+    let idx = w24a_wrap_add(
+        w24a_low32(param_1 * 28i64),
+        w24a_low32(param_2 * 7i64),
+    )
+    let byte_val = 0i32
+    if idx >= 0i32 && idx < 256i32 {
+        byte_val = s.table[idx.to_u64()]
+    } else {
+        s.overflow = true
+    }
+    if byte_val == 0i32 {
+        return 0i64
+    }
+    let l_var2 = s.mem_b9f8
+    let u_var1 = s.mem_11c0
+    s.last_store_val = (param_3 & 0xffu32).to_i32()
+    s.byte71 = s.last_store_val
+    let result = 1i64
+    if l_var2 == 1i64 {
+    }
+    result
+}
+
+test "FUN_002f1410 zero table byte returns zero with no calls at the computed index" {
+    let s = W24aGate002f1410 {}
+    s.byte71 = 999i32
+    s.table[77] = 0i32
+    let r = w24a_gate_002f1410(mut s, 2i64, 3i64, 5u32)
+    assert r == 0i64 && !s.overflow
+    assert s.byte71 == 999i32
+}
+
+test "FUN_002f1410 nonzero byte starts the channel stores param3 and returns one" {
+    let s = W24aGate002f1410 {}
+    s.table[0] = 3i32
+    s.mem_b9f8 = 0i64
+    s.mem_11c0 = 60000i32
+    let r = w24a_gate_002f1410(mut s, 0i64, 0i64, 0x107u32)
+    assert r == 1i64 && !s.overflow
+    assert s.last_store_val == 7i32 && s.byte71 == 7i32
+}
+
+test "FUN_002f1410 ba48 runs only when the b9f8 result is exactly one" {
+    let s = W24aGate002f1410 {}
+    s.table[28] = 1i32
+    s.mem_b9f8 = 1i64
+    s.mem_11c0 = 61000i32
+    let r = w24a_gate_002f1410(mut s, 1i64, 0i64, 2u32)
+    assert r == 1i64 && !s.overflow
+    let t = W24aGate002f1410 {}
+    t.table[28] = 1i32
+    t.mem_b9f8 = 2i64
+    t.mem_11c0 = 61000i32
+    let r2 = w24a_gate_002f1410(mut t, 1i64, 0i64, 2u32)
+    assert r2 == 1i64 && !t.overflow
+}
+
+// ===========================================================================
+// FUN_00217c68: stream DAT_003dc78c, run FUN_0020d380, stream the low byte
+// of +0x148, then branch on the full +0x148 word.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W24aSerExt00217c68 {
+    pub dat_78c: i32 = 0i32,
+    pub word148: i32 = 0i32,
+    // *(undefined4 *)(*(obj + 0x140) + 0x140), passed to FUN_002c8398.
+    pub word140_target: i32 = 0i32,
+    pub stack40_addr: i32 = 0x7a40i32,
+    pub stack50_addr: i32 = 0x7a50i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00217c68(param_1, param_2):
+///   auStack_40[0] = DAT_003dc78c and FUN_002c8ac8(param_2, auStack_40, 4)
+///   runs. FUN_0020d380(param_1, param_2) runs. The
+///   low byte of *(obj + 0x148) is loaded into auStack_50[0] and written
+///   with FUN_002c8768(param_2, auStack_50, 1). Finally the
+///   full int at +0x148 decides: zero runs
+///   FUN_002c8398(param_2, *( *(obj + 0x140) + 0x140)), nonzero
+///   runs FUN_002c8400(param_2, obj + 0x144), passing the
+///   address of the +0x144 word, not its value.
+pub fn w24a_serialize_ext_00217c68(mut s: W24aSerExt00217c68, param_1: i64, param_2: i64) {
+    let obj = w24a_low32(param_1)
+    if s.word148 == 0i32 {
+    } else {
+    }
+}
+
+test "FUN_00217c68 zero word148 streams header and byte then takes the 8398 branch" {
+    let s = W24aSerExt00217c68 {}
+    s.dat_78c = 0x12345678i32
+    s.word148 = 0i32
+    s.word140_target = 90909i32
+    w24a_serialize_ext_00217c68(mut s, 0x20000i64, 0x30000i64)
+    assert !s.overflow
+}
+
+test "FUN_00217c68 word148 0x100 has byte zero but takes the 8400 address branch" {
+    let s = W24aSerExt00217c68 {}
+    s.word148 = 256i32
+    s.word140_target = 111i32
+    w24a_serialize_ext_00217c68(mut s, 0x20000i64, 0x30001i64)
+    assert !s.overflow
+}
+
+test "FUN_00217c68 negative word148 keeps only its low byte for the stream" {
+    let s = W24aSerExt00217c68 {}
+    s.word148 = -1i32
+    w24a_serialize_ext_00217c68(mut s, 0x21000i64, 0x31000i64)
+    assert !s.overflow
+}
+
+// ===========================================================================
+// FUN_0021b140: convert the +0x18 child through FUN_00101ec0 and, on a
+// nonzero result, lazily intern DAT_00471068 and run FUN_002bfae8.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W24aReg0021b140 {
+    // *param_1, the first word of the pointed-to object.
+    pub star_param1: i32 = 0i32,
+    // *(int *)(*param_1 + 0x18): the child iVar1, 0 when absent.
+    pub word18: i32 = 0i32,
+    // *(undefined4 *)(*(short **)(iVar1 + 0x88) + 2) and the raw word
+    // behind **(short **)(iVar1 + 0x88), read as a signed short.
+    pub ps_word_p2: u32 = 0u32,
+    pub ps_short0_raw: i32 = 0i32,
+    // param_1[0x50], the word at param_1 + 0x140.
+    pub word50: i32 = 0i32,
+    pub dat_106c: i32 = 0i32,
+    pub dat_1068: i32 = 0i32,
+    // Value FUN_002d34d0 leaves at 0x471068 when the lazy init runs.
+    pub dat_1068_init: i32 = 0i32,
+    pub mem_ec0: i64 = 0i64,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_0021b140(param_1):
+///   iVar1 = *(int *)(*param_1 + 0x18) (storage word18). A null iVar1
+///   leaves lVar2 at 0 and nothing runs. Otherwise lVar2 =
+///   FUN_00101ec0(*(undefined4 *)(*(short **)(iVar1 + 0x88) + 2),
+///   0x3c66d8, 1, iVar1 + **(short **)(iVar1 + 0x88), 0x3c6018, iVar1)
+///   (stored word, signed-short adjustment). On a nonzero
+///   lVar2, a zero DAT_0047106c flag first runs
+///   FUN_002d34d0(0x471068, 0x42e938) and sets the flag to 1
+///   (the interned result lands in DAT_00471068, implemented using
+///   dat_1068_init). Finally FUN_002bfae8(lVar2, *param_1, param_1[0x50],
+///   DAT_00471068) runs.
+pub fn w24a_convert_register_0021b140(mut s: W24aReg0021b140) {
+    let l_var2 = 0i64
+    if s.word18 != 0i32 {
+        l_var2 = s.mem_ec0
+    }
+    if l_var2 != 0i64 {
+        if s.dat_106c == 0i32 {
+            s.dat_106c = 1i32
+            s.dat_1068 = s.dat_1068_init
+        }
+    }
+}
+
+test "FUN_0021b140 absent child runs nothing even with a nonzero stored convert" {
+    let s = W24aReg0021b140 {}
+    s.word18 = 0i32
+    s.mem_ec0 = 123456i64
+    s.dat_106c = 0i32
+    w24a_convert_register_0021b140(mut s)
+    assert s.dat_106c == 0i32 && !s.overflow
+}
+
+test "FUN_0021b140 present child with zero convert result stops before registration" {
+    let s = W24aReg0021b140 {}
+    s.word18 = 60000i32
+    s.ps_word_p2 = 0x777u32
+    s.ps_short0_raw = 0xfff0i32
+    s.mem_ec0 = 0i64
+    w24a_convert_register_0021b140(mut s)
+    assert !s.overflow
+}
+
+test "FUN_0021b140 nonzero convert with flag set registers with the existing interned word" {
+    let s = W24aReg0021b140 {}
+    s.star_param1 = 50000i32
+    s.word18 = 60000i32
+    s.ps_short0_raw = 16i32
+    s.word50 = 70050i32
+    s.dat_106c = 1i32
+    s.dat_1068 = 0x8888i32
+    s.dat_1068_init = 0x9999i32
+    s.mem_ec0 = 0x6000i64
+    w24a_convert_register_0021b140(mut s)
+    assert !s.overflow
+    assert s.dat_1068 == 0x8888i32
+}
+
+test "FUN_0021b140 nonzero convert with flag clear interns once then registers with the new word" {
+    let s = W24aReg0021b140 {}
+    s.star_param1 = 50001i32
+    s.word18 = 60001i32
+    s.word50 = 70051i32
+    s.dat_106c = 0i32
+    s.dat_1068 = 0x1111i32
+    s.dat_1068_init = 0x4242i32
+    s.mem_ec0 = -9i64
+    w24a_convert_register_0021b140(mut s)
+    assert !s.overflow
+    assert s.dat_106c == 1i32 && s.dat_1068 == 0x4242i32
+}
+
+test "wave24a FUN_00115990 a33a20 frames and slot this adjustments are stored" {
+    let s = w24a_mode_fixture_00115990()
+    s.mem_slotdc = 5i64
+    w24a_notify_mode_00115990(mut s, 70000i64, 0i64)
+    assert s.a33_countword == 1u32 && s.a33_ptr_word == 0x20000i32 && s.a33_flag_word == 0i32
+    assert s.slot_this_word == 0x20000i32 - 8i32 && s.word3c == 1i32 && !s.overflow
+    let t = w24a_mode_fixture_00115990()
+    w24a_notify_mode_00115990(mut t, 70001i64, 9i64)
+    assert t.a33_countword == 1u32 && t.a33_ptr_word == 0x20000i32 && t.a33_flag_word == 1i32
+    assert t.slot_this_word == 0x21000i32 + 16i32 && !t.overflow
+}

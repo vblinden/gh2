@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Guitar Hero II</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #09050a; color: #f4ecdf; font-family: system-ui, -apple-system, Segoe UI, sans-serif; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; gap: 10px; padding: 12px; box-sizing: border-box; }
+  #wrap { width: min(100vw - 24px, calc((100vh - 80px) * 16 / 9), 1280px); aspect-ratio: 16 / 9; position: relative; box-shadow: 0 20px 80px rgba(0,0,0,.65), 0 0 0 1px rgba(255,196,72,.18); border-radius: 6px; overflow: hidden; background: #120a10; }
+  canvas { width: 100%; height: 100%; display: block; image-rendering: auto; cursor: default; outline: none; }
+  #hint { font-size: 12px; color: #9a8a86; text-align: center; line-height: 1.5; max-width: 960px; }
+  #hint b { color: #e6c26a; font-weight: 600; }
+  #status { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(9,5,10,.9); color: #e6c26a; font-size: 16px; letter-spacing: .08em; z-index: 2; }
+  #status.hidden { display: none; }
+  #status.error { color: #ff6b6b; padding: 24px; text-align: center; }
+</style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="game" width="960" height="540" tabindex="0" aria-label="Guitar Hero II"></canvas>
+    <div id="status">LOADING GUITAR HERO II…</div>
+  </div>
+  <div id="hint">
+
+    <b>Menu:</b> ↑/↓ song · ←/→ difficulty · Tab Career/Bonus · Enter/click play<br>
+    <b>Gameplay:</b> A S D F G = green/red/yellow/blue/orange · Space/Shift = strum · X = star power · hold ↓ (ArrowDown) on a sustain = whammy pitch bend · Esc = pause · R = restart<br>
+    <b>2-Player (Multiplayer menu):</b> Player 2: U I O J K = frets · / = strum · . = star power · , = whammy (numpad 1-5 / 0 / Enter also work)
+    <b>Practice:</b> ←/→ speed · R restart section · Esc practice pause (section/speed/new song)
+    <br><b>Tutorials:</b> Training menu → pick a lesson → Enter/Start Lesson · Enter skips VO lines · follow the on-screen task (frets + strum, X star power, ↓ whammy) · Esc tutorial pause · R restart lesson
+  </div>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

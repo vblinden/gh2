@@ -1,0 +1,305 @@
+namespace gh.orig
+
+// Goal-2 cleanup: dedicated translations for FUN_0039ea98 and FUN_00388778,
+// the last two addresses with no standalone implementation. Node and bucket
+// storage lives in fixed index arrays in the state structs; node ids are
+// array slots, -1 is the null link, and callee entry points are recorded in
+// steps in call order.
+
+// ---------------------------------------------------------------------------
+// FUN_00388778: RB-tree hint insertion for a map node (0x24 bytes) whose
+// value is a word vector copied into freshly allocated node storage.
+// Tree header words: +0x8 root, +0xc rightmost, +0x10 leftmost, +0x14 size.
+// Node words: +0x4 parent, +0x8 left, +0xc right, +0x10 key, +0x14/+0x18/
+// +0x20 the value vector begin/end/capacity ends. The hint node is tree+4
+// (the header) for the is_end branch, otherwise pos_id. Callee addresses
+// (node allocation FUN_002cec58, value copy FUN_003039a4, rebalance
+// FUN_0031c258) are recorded in steps in order.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct Goal2TreeMap {
+    pub node_key: [i32; 32] = [0i32; 32],
+    pub node_left: [i32; 32] = [-1i32; 32],
+    pub node_right: [i32; 32] = [-1i32; 32],
+    pub node_parent: [i32; 32] = [-1i32; 32],
+    pub vec_begin_idx: [i32; 32] = [-1i32; 32],
+    pub vec_len: [u32; 32] = [0u32; 32],
+    pub vec_cap_len: [u32; 32] = [0u32; 32],
+    pub vals: [i32; 512] = [0i32; 512],
+    pub root: i32 = -1i32,
+    pub rightmost: i32 = -1i32,
+    pub leftmost: i32 = -1i32,
+    pub treecount: u32 = 0u32,
+    pub out_node: i32 = -1i32,
+    pub rebalanced: bool = false,
+    pub steps: [i32; 8] = [0i32; 8],
+    pub step_len: u32 = 0u32,
+}
+
+/// FUN_00388778(out, tree, pos, value, param_5, param_6): insert a new node
+/// for (*value, value vector) at the hint position pos.
+/// Branch order follows the original: pos == tree+4 first (the new node is
+/// the root, rightmost and leftmost, parented on the header); else a right
+/// insert when param_6 != 0 or (param_5 == 0 and pos key <= new key), which
+/// updates leftmost when pos was the leftmost node; else a left insert,
+/// which updates rightmost when pos was the rightmost node. The right/left
+/// child slot of pos and the parent word of the new node are set in every
+/// branch. When the node allocation fails (alloc_fail, the -0x10 sentinel
+/// return), the key and value stores are skipped and the new node's value
+/// vector stays empty, but its links are still installed. The value copy
+/// copies value_count words (the (end-begin)/4 word count) into node storage
+/// at stride 16 and sets begin/end/capacity lengths to that count. Finally
+/// FUN_0031c258 rebalances from the new node, the size word at tree+0x14
+/// increments, and the new node id is stored through out and returned.
+pub fn treemap_insert_00388778(mut s: Goal2TreeMap, is_end: bool, right_hint: bool, param5_zero: bool, pos_key_le: bool, key: i32, value_words: [i32; 16], value_count: u32, node_id: i32, pos_id: i32, alloc_fail: bool) -> i32 {
+    if s.step_len < 8u32 {
+        s.steps[s.step_len.to_u64()] = 0x2cec58i32
+        s.step_len = s.step_len + 1u32
+    }
+    let node_ok = node_id >= 0i32 && node_id < 32i32
+    if node_ok && !alloc_fail {
+        s.node_key[node_id.to_u64()] = key
+        s.vec_begin_idx[node_id.to_u64()] = node_id * 16i32
+        s.vec_len[node_id.to_u64()] = value_count
+        s.vec_cap_len[node_id.to_u64()] = value_count
+        if value_count > 0u32 {
+            if s.step_len < 8u32 {
+                s.steps[s.step_len.to_u64()] = 0x3039a4i32
+                s.step_len = s.step_len + 1u32
+            }
+            let j = 0u32
+            while j < value_count && j < 16u32 {
+                s.vals[(node_id * 16i32).to_u64() + j.to_u64()] = value_words[j.to_u64()]
+                j = j + 1u32
+            }
+        }
+    }
+    if node_ok {
+        s.node_left[node_id.to_u64()] = -1i32
+        s.node_right[node_id.to_u64()] = -1i32
+    }
+    if is_end {
+        s.rightmost = node_id
+        s.root = node_id
+        s.leftmost = node_id
+    } else if right_hint || (param5_zero && pos_key_le) {
+        if pos_id >= 0i32 && pos_id < 32i32 && node_ok {
+            s.node_right[pos_id.to_u64()] = node_id
+        }
+        if pos_id == s.leftmost {
+            s.leftmost = node_id
+        }
+    } else {
+        if pos_id >= 0i32 && pos_id < 32i32 && node_ok {
+            s.node_left[pos_id.to_u64()] = node_id
+        }
+        if pos_id == s.rightmost {
+            s.rightmost = node_id
+        }
+    }
+    if node_ok {
+        s.node_parent[node_id.to_u64()] = pos_id
+    }
+    if s.step_len < 8u32 {
+        s.steps[s.step_len.to_u64()] = 0x31c258i32
+        s.step_len = s.step_len + 1u32
+    }
+    s.rebalanced = true
+    s.treecount = s.treecount + 1u32
+    s.out_node = node_id
+    node_id
+}
+
+test "FUN_00388778 treemap hint insert branches" {
+    let value_words: [i32; 16] = [10i32, 20i32, 30i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+    let t = Goal2TreeMap {}
+    assert treemap_insert_00388778(mut t, true, false, false, false, 42i32, value_words, 3u32, 5i32, -1i32, false) == 5i32
+    assert t.root == 5i32 && t.rightmost == 5i32 && t.leftmost == 5i32 && t.treecount == 1u32 && t.out_node == 5i32
+    assert t.node_key[5] == 42i32 && t.node_parent[5] == -1i32 && t.node_left[5] == -1i32 && t.node_right[5] == -1i32
+    assert t.vec_len[5] == 3u32 && t.vec_cap_len[5] == 3u32 && t.vec_begin_idx[5] == 80i32
+    assert t.vals[80] == 10i32 && t.vals[81] == 20i32 && t.vals[82] == 30i32
+    assert t.rebalanced == true && t.step_len == 3u32 && t.steps[0] == 0x2cec58i32 && t.steps[1] == 0x3039a4i32 && t.steps[2] == 0x31c258i32
+    let t2 = Goal2TreeMap {}
+    t2.root = 2i32
+    t2.leftmost = 2i32
+    t2.rightmost = 7i32
+    t2.node_key[2] = 10i32
+    assert treemap_insert_00388778(mut t2, false, false, true, true, 15i32, value_words, 0u32, 3i32, 2i32, false) == 3i32
+    assert t2.node_right[2] == 3i32 && t2.node_parent[3] == 2i32 && t2.leftmost == 3i32 && t2.root == 2i32 && t2.rightmost == 7i32
+    assert t2.node_key[3] == 15i32 && t2.vec_len[3] == 0u32 && t2.vec_cap_len[3] == 0u32 && t2.treecount == 1u32
+    assert t2.step_len == 2u32 && t2.steps[0] == 0x2cec58i32 && t2.steps[1] == 0x31c258i32
+    let t3 = Goal2TreeMap {}
+    t3.root = 4i32
+    t3.leftmost = 1i32
+    t3.rightmost = 9i32
+    t3.node_key[9] = 90i32
+    assert treemap_insert_00388778(mut t3, false, false, false, false, 80i32, value_words, 2u32, 6i32, 9i32, false) == 6i32
+    assert t3.node_left[9] == 6i32 && t3.node_parent[6] == 9i32 && t3.rightmost == 6i32 && t3.leftmost == 1i32 && t3.root == 4i32
+    assert t3.node_key[6] == 80i32 && t3.vals[96] == 10i32 && t3.vals[97] == 20i32 && t3.vec_len[6] == 2u32
+    let t4 = Goal2TreeMap {}
+    t4.node_key[7] = 999i32
+    t4.vals[112] = 888i32
+    t4.vec_len[7] = 2u32
+    assert treemap_insert_00388778(mut t4, false, true, false, false, 50i32, value_words, 3u32, 7i32, 1i32, true) == 7i32
+    assert t4.node_key[7] == 999i32 && t4.vals[112] == 888i32 && t4.vec_len[7] == 2u32
+    assert t4.node_right[1] == 7i32 && t4.node_parent[7] == 1i32 && t4.treecount == 1u32 && t4.out_node == 7i32 && t4.rebalanced == true
+    assert t4.step_len == 2u32 && t4.steps[0] == 0x2cec58i32 && t4.steps[1] == 0x31c258i32
+}
+
+// ---------------------------------------------------------------------------
+// FUN_0039ea98: hashtable rehash. The object words are +0x4 (head pair),
+// +0x8 (first node), +0xc/+0x10 (bucket array begin/end), +0x14 (second
+// head pair) and +0x18 (size word carried into +0x14). A fresh bucket array
+// of param_2 + 1 words is allocated with FUN_002cec58 and zero filled, then
+// every node on the +0x8 list is spliced into its new bucket at
+// node_key % param_2 (the word at node+4) through FUN_0039ea60. The object
+// then swaps in the new bucket array, the old array is freed with
+// FUN_002cec98 at its ((end-begin)>>2)<<2 byte size, and FUN_0039e4e0 runs
+// over the head pair. Callee addresses are recorded in steps in call order.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct Goal2Hash {
+    pub buckets: [i32; 64] = [-1i32; 64],
+    pub bucket_count: i32 = 0i32,
+    pub node_key: [i32; 64] = [0i32; 64],
+    pub node_next: [i32; 64] = [-1i32; 64],
+    pub head: i32 = -1i32,
+    pub size_word18: i32 = 0i32,
+    pub word14: i32 = 0i32,
+    pub pair_hi: i32 = -1i32,
+    pub old_begin: i32 = 0i32,
+    pub old_end: i32 = 0i32,
+    pub new_begin: i32 = 0i32,
+    pub freed: bool = false,
+    pub freed_size: i32 = 0i32,
+    pub tail_done: bool = false,
+    pub last_bucket: i32 = -1i32,
+    pub overflow: bool = false,
+    pub steps: [i32; 16] = [0i32; 16],
+    pub step_len: u32 = 0u32,
+}
+
+/// FUN_0039ea98(obj, new_count): allocate and zero a new bucket array,
+/// relink every node of the head list into bucket node_key % new_count at
+/// the head of that bucket chain, free the old bucket array, and run the
+/// FUN_0039e4e0 tail over the head pair. new_count of zero with a live node
+/// traps on the bucket remainder in the original; here it sets overflow and
+/// leaves the buckets untouched. A new_count past the stored array capacity
+/// or a node link outside the stored tables also sets overflow.
+pub fn hash_rehash_0039ea98(mut s: Goal2Hash, new_count: i32) {
+    if s.step_len < 16u32 {
+        s.steps[s.step_len.to_u64()] = 0x2cec58i32
+        s.step_len = s.step_len + 1u32
+    }
+    if new_count <= 0i32 {
+        if s.head != -1i32 { s.overflow = true }
+        return
+    }
+    if new_count > 63i32 {
+        s.overflow = true
+        return
+    }
+    let order: [i32; 64] = [0i32; 64]
+    let order_len = 0u32
+    let cur = s.head
+    while cur != -1i32 {
+        if cur < 0i32 || cur >= 64i32 || order_len >= 64u32 {
+            s.overflow = true
+            break
+        }
+        let seen = 0u32
+        let dup = false
+        while seen < order_len {
+            if order[seen.to_u64()] == cur { dup = true }
+            seen = seen + 1u32
+        }
+        if dup {
+            s.overflow = true
+            break
+        }
+        order[order_len.to_u64()] = cur
+        order_len = order_len + 1u32
+        cur = s.node_next[cur.to_u64()]
+    }
+    if s.overflow { return }
+    let bi = 0i32
+    while bi <= new_count {
+        s.buckets[bi.to_u64()] = -1i32
+        bi = bi + 1i32
+    }
+    s.bucket_count = new_count
+    let oi = 0u32
+    while oi < order_len {
+        let node = order[oi.to_u64()]
+        let bucket = s.node_key[node.to_u64()] % new_count
+        let at = if bucket < 0i32 { bucket + new_count } else { bucket }
+        if s.step_len < 16u32 {
+            s.steps[s.step_len.to_u64()] = 0x39ea60i32
+            s.step_len = s.step_len + 1u32
+        }
+        s.node_next[node.to_u64()] = s.buckets[at.to_u64()]
+        s.buckets[at.to_u64()] = node
+        s.last_bucket = at
+        s.pair_hi = node
+        oi = oi + 1u32
+    }
+    s.word14 = s.size_word18
+    if s.old_begin != 0i32 {
+        if s.step_len < 16u32 {
+            s.steps[s.step_len.to_u64()] = 0x2cec98i32
+            s.step_len = s.step_len + 1u32
+        }
+        s.freed = true
+        s.freed_size = ((s.old_end - s.old_begin) >> 2i32) << 2i32
+    }
+    s.old_begin = s.new_begin
+    s.old_end = s.new_begin + (new_count + 1i32) * 4i32
+    if s.step_len < 16u32 {
+        s.steps[s.step_len.to_u64()] = 0x39e4e0i32
+        s.step_len = s.step_len + 1u32
+    }
+    s.tail_done = true
+}
+
+test "FUN_0039ea98 hash rehash relinks buckets and frees old array" {
+    let h = Goal2Hash {}
+    h.head = 0i32
+    h.node_key[0] = 5i32
+    h.node_key[1] = 13i32
+    h.node_key[2] = 5i32
+    h.node_key[3] = 20i32
+    h.node_next[0] = 1i32
+    h.node_next[1] = 2i32
+    h.node_next[2] = 3i32
+    h.node_next[3] = -1i32
+    h.size_word18 = 77i32
+    h.old_begin = 40000i32
+    h.old_end = 40016i32
+    h.new_begin = 50000i32
+    h.bucket_count = 11i32
+    hash_rehash_0039ea98(mut h, 7i32)
+    assert h.overflow == false && h.bucket_count == 7i32 && h.tail_done == true
+    assert h.buckets[5] == 2i32 && h.node_next[2] == 0i32 && h.node_next[0] == -1i32
+    assert h.buckets[6] == 3i32 && h.node_next[3] == 1i32 && h.node_next[1] == -1i32
+    assert h.buckets[0] == -1i32 && h.buckets[4] == -1i32 && h.buckets[7] == -1i32
+    assert h.word14 == 77i32 && h.pair_hi == 3i32 && h.last_bucket == 6i32
+    assert h.freed == true && h.freed_size == 16i32 && h.old_begin == 50000i32 && h.old_end == 50032i32
+    assert h.step_len == 7u32 && h.steps[0] == 0x2cec58i32 && h.steps[5] == 0x2cec98i32 && h.steps[6] == 0x39e4e0i32
+    let e = Goal2Hash {}
+    e.old_begin = 0i32
+    e.new_begin = 60000i32
+    e.size_word18 = 9i32
+    hash_rehash_0039ea98(mut e, 3i32)
+    assert e.overflow == false && e.bucket_count == 3i32 && e.buckets[0] == -1i32 && e.buckets[3] == -1i32
+    assert e.freed == false && e.freed_size == 0i32 && e.old_begin == 60000i32 && e.old_end == 60016i32
+    assert e.word14 == 9i32 && e.pair_hi == -1i32 && e.tail_done == true
+    assert e.step_len == 2u32 && e.steps[0] == 0x2cec58i32 && e.steps[1] == 0x39e4e0i32
+    let z = Goal2Hash {}
+    z.head = 0i32
+    z.bucket_count = 11i32
+    z.buckets[0] = 42i32
+    hash_rehash_0039ea98(mut z, 0i32)
+    assert z.overflow == true && z.bucket_count == 11i32 && z.buckets[0] == 42i32 && z.tail_done == false
+}

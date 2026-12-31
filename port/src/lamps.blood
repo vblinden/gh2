@@ -1,0 +1,480 @@
+namespace gh.lamps
+
+// The venues' lighting scenes (lamp_meta, built by tools/lamp_scene.py):
+// lamp cans with their lens, flare, beam and floor circle, cop lights and
+// other effect meshes, fire and electrical sparks. Each lamp's colour,
+// intensity and aim come from the LightPreset keyframe gh.lighting is on.
+// Math is in milo space (x right, y up-stage, z up).
+
+/// mesh_art scene of venue 0's lamp meshes (after the eight stages).
+pub const SCENE_START: u32 = 31u32
+const NO_TEX: u32 = 0xffffffffu32
+/// Conditions of props and emitters (tools/lamp_scene.py).
+const COND_FIRE: u32 = 1u32
+const COND_SPARK: u32 = 2u32
+// How strongly beams, floor circles and flares add to the picture: matched
+// by eye to PS2 footage, the data has no such number.
+const BEAM_GAIN: f32 = 0.75
+const CIRCLE_GAIN: f32 = 0.35
+const FLARE_GAIN: f32 = 0.85
+const MAX_SPRITE_PX: f32 = 70.0
+
+/// What a frame knows about the stage.
+@derive(Copy)
+pub struct View {
+    pub venue: u32,
+    pub view_proj: gh.r3d.Mat4,
+    pub eye: gh.r3d.Vec3,     // milo
+    pub kf: u32,              // light_meta keyframe fading in
+    pub from_kf: u32,         // and the one fading out
+    pub mix: f32,
+    pub anim_ms: u32,
+    pub excitement: u32,
+    pub star_power: bool,
+}
+
+/// One lamp under the current lighting.
+@derive(Copy)
+pub struct Lamp {
+    pub color: gh.r3d.Vec3,   // without intensity
+    pub level: f32,
+    pub pos: gh.r3d.Vec3,
+    pub aim: gh.r3d.Vec3,     // point
+    pub axis: gh.r3d.Vec3,    // unit, towards the aim
+}
+
+fn v3(x: f32, y: f32, z: f32) -> gh.r3d.Vec3 { gh.r3d.vec3(x, y, z) }
+fn add(a: gh.r3d.Vec3, b: gh.r3d.Vec3) -> gh.r3d.Vec3 { gh.r3d.vec3_add(a, b) }
+fn sub(a: gh.r3d.Vec3, b: gh.r3d.Vec3) -> gh.r3d.Vec3 { gh.r3d.vec3_sub(a, b) }
+fn scale(a: gh.r3d.Vec3, k: f32) -> gh.r3d.Vec3 { gh.r3d.vec3_scale(a, k) }
+fn unit(a: gh.r3d.Vec3) -> gh.r3d.Vec3 { gh.r3d.vec3_normalized(a) }
+fn cross(a: gh.r3d.Vec3, b: gh.r3d.Vec3) -> gh.r3d.Vec3 { gh.r3d.vec3_cross(a, b) }
+fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+fn world(p: gh.r3d.Vec3) -> gh.r3d.Vec3 { gh.scene_render.milo_pos(p.x, p.y, p.z) }
+
+fn byte(c: u32, shift: u32) -> f32 { ((c >> shift) & 255u32).to_f32() / 255.0 }
+
+fn chan(x: f32) -> u32 { if x >= 1.0 { 255u32 } else if x > 0.0 { (x * 255.0 + 0.5).to_u32() } else { 0u32 } }
+
+fn pack(c: gh.r3d.Vec3, k: f32) -> u32 { gh.r3d.pack_color_a(chan(c.x * k), chan(c.y * k), chan(c.z * k), 255u32) }
+
+fn aim_point(index: u32) -> gh.r3d.Vec3 {
+    let k = index.to_u64() * 3u64
+    v3(lamp_meta.AIM[k], lamp_meta.AIM[k + 1u64], lamp_meta.AIM[k + 2u64])
+}
+
+/// Spot `spot` (global index) of the view's venue.
+pub fn lamp(view: View, spot: u32) -> Lamp {
+    let n = (spot - lamp_meta.SPOT_START[view.venue.to_u64()]).to_u64()
+    let a = lamp_meta.STATE_START[view.from_kf.to_u64()].to_u64() + n
+    let b = lamp_meta.STATE_START[view.kf.to_u64()].to_u64() + n
+    let t = view.mix
+    let ca = lamp_meta.STATE_COLOUR[a]
+    let cb = lamp_meta.STATE_COLOUR[b]
+    let color = v3(lerp(byte(ca, 0u32), byte(cb, 0u32), t), lerp(byte(ca, 8u32), byte(cb, 8u32), t), lerp(byte(ca, 16u32), byte(cb, 16u32), t))
+    let pa = aim_point(lamp_meta.STATE_AIM[a])
+    let aim = gh.r3d.vec3_lerp(pa, aim_point(lamp_meta.STATE_AIM[b]), t)
+    let k = spot.to_u64() * 10u64
+    let pos = v3(lamp_meta.SPOT[k], lamp_meta.SPOT[k + 1u64], lamp_meta.SPOT[k + 2u64])
+    let to = sub(aim, pos)
+    let axis = if gh.r3d.vec3_len2(to) > 1.0 { unit(to) } else { v3(lamp_meta.SPOT[k + 3u64], lamp_meta.SPOT[k + 4u64], lamp_meta.SPOT[k + 5u64]) }
+    Lamp { color: color, level: lerp(byte(ca, 24u32), byte(cb, 24u32), t), pos: pos, aim: aim, axis: axis }
+}
+
+/// Right and up of a frame whose forward is the unit `axis`.
+fn side_of(axis: gh.r3d.Vec3) -> (gh.r3d.Vec3, gh.r3d.Vec3) {
+    let up = if std.f32.abs(axis.z) > 0.99 { v3(0.0, 1.0, 0.0) } else { v3(0.0, 0.0, 1.0) }
+    let x = unit(cross(axis, up))
+    (x, cross(x, axis))
+}
+
+/// Model matrix of a lamp can: its mouth, the mesh's +Y, faces the aim.
+fn can_matrix(l: Lamp) -> gh.r3d.Mat4 {
+    let (x, z) = side_of(l.axis)
+    gh.scene_render.mat4_from_milo_cols([x.x, x.y, x.z, l.axis.x, l.axis.y, l.axis.z, z.x, z.y, z.z, l.pos.x, l.pos.y, l.pos.z])
+}
+
+fn glow_material(additive: bool, alpha: u32) -> gh.r3d.Material {
+    gh.r3d.Material {
+        blend: if additive { gh.r3d.BLEND_ADDITIVE } else { gh.r3d.BLEND_ALPHA },
+        tex_filter: gh.r3d.FILTER_BILINEAR,
+        tex_wrap: gh.r3d.WRAP_CLAMP,
+        depth_test: gh.r3d.DEPTH_LEQUAL,
+        depth_write: false,
+        cull_back: false,
+        alpha_test: 0u32,
+        tint: 0xffffffffu32,
+        alpha: alpha,
+        has_texture: true,
+        tex_id: 0u32,
+    }
+}
+
+fn vertex(p: gh.r3d.Vec3, u: f32, v: f32, color: u32) -> gh.r3d.Vertex {
+    gh.r3d.vertex(world(p), u, v, color)
+}
+
+/// An additive quad in the world, corners in order round it.
+fn glow_quad(mut fb: [u32], mut zb: [f32], vp: gh.r3d.Viewport, view_proj: gh.r3d.Mat4, p: [gh.r3d.Vec3; 4], uv: [f32; 4], color: [u32; 4], filter: u32, tex: gh.r3d.TexImage) {
+    let mat = gh.r3d.Material { tex_filter: filter, ..glow_material(true, 255u32) }
+    let a = vertex(p[0], uv[0], uv[1], color[0])
+    let b = vertex(p[1], uv[2], uv[1], color[1])
+    let c = vertex(p[2], uv[2], uv[3], color[2])
+    let d = vertex(p[3], uv[0], uv[3], color[3])
+    let _ = gh.r3d.draw_tri_in(mut fb, mut zb, vp, view_proj, a, b, c, mat, tex)
+    let _ = gh.r3d.draw_tri_in(mut fb, mut zb, vp, view_proj, a, c, d, mat, tex)
+}
+
+/// A camera-facing sprite of world size `size` at milo point `p`, at the
+/// depth of a point `pull` units nearer the eye.
+fn sprite(mut fb: [u32], mut zb: [f32], vp: gh.r3d.Viewport, view: View, p: gh.r3d.Vec3, pixels: f32, pull: f32, color: u32, mat: gh.r3d.Material, tex: gh.r3d.TexImage) {
+    let (sx, sy, _z, _v) = gh.r3d.project_to_screen(view.view_proj, vp, world(p))
+    let near = add(p, scale(unit(sub(view.eye, p)), pull))
+    let clip = gh.r3d.mat4_transform_vec4(view.view_proj, gh.r3d.vec4_from_vec3(world(near), 1.0))
+    if clip.w <= 1.0 { return }
+    let z = clip.z / clip.w
+    let r = pixels * 0.5
+    if sx + r < 0.0 || sx - r > vp.w.to_f32() || sy + r < vp.y0.to_f32() || sy - r > vp.y1.to_f32() { return }
+    let tl = gh.r3d.screen_vertex_uv(sx - r, sy - r, z, 0.0, 0.0, color)
+    let bl = gh.r3d.screen_vertex_uv(sx - r, sy + r, z, 0.0, 1.0, color)
+    let br = gh.r3d.screen_vertex_uv(sx + r, sy + r, z, 1.0, 1.0, color)
+    let tr = gh.r3d.screen_vertex_uv(sx + r, sy - r, z, 1.0, 0.0, color)
+    let _ = gh.r3d.draw_quad_screen_in(mut fb, mut zb, vp, tl, bl, br, tr, mat, tex)
+}
+
+/// Screen pixels a world length `size` covers at milo point `p`, or 0
+/// behind the camera.
+fn pixels_of(view: View, vp: gh.r3d.Viewport, p: gh.r3d.Vec3, size: f32) -> f32 {
+    let q = world(p)
+    let m = view.view_proj.m
+    let w = m[12] * q.x + m[13] * q.y + m[14] * q.z + m[15]
+    if w <= 1.0 { return 0.0 }
+    size * std.f32.sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]) * vp.w.to_f32() * 0.5 / w
+}
+
+fn load(mut tex: gh.r3d.TexImage, milo: [u8], id: u32) -> bool {
+    if id == NO_TEX { return false }
+    gh.r3d.tex_milo_in_into(mut tex, milo, id)
+    gh.r3d.tex_is_valid(tex)
+}
+
+/// The cans of every lamp: solid, so before anything that glows.
+fn draw_cans(mut fb: [u32], mut zb: [f32], vp: gh.r3d.Viewport, art: [u8], milo: [u8], view: View, now: [f32]) {
+    for s in lamp_meta.SPOT_START[view.venue.to_u64()]..lamp_meta.SPOT_START[view.venue.to_u64() + 1u64] {
+        for c in 0..2u32 {
+            let mesh = lamp_meta.CAN[(s * 2u32 + c).to_u64()]
+            if mesh < 0i32 { continue }
+            let _ = gh.scene_render.draw_venue_mesh_in(mut fb, mut zb, vp, view.view_proj, art, milo, view.venue, now, mesh.to_u32(), can_matrix(lamp(view, s)), 0xffffffffu32, 255u32, false)
+        }
+    }
+}
+
+/// Lamp dressing and effect meshes, at their authored places.
+fn draw_props(mut fb: [u32], mut zb: [f32], vp: gh.r3d.Viewport, art: [u8], milo: [u8], view: View, now: [f32]) {
+    for p in lamp_meta.PROP_START[view.venue.to_u64()]..lamp_meta.PROP_START[view.venue.to_u64() + 1u64] {
+        let i = p.to_u64()
+        let mesh = lamp_meta.PROP_MESH[i]
+        if !shown(view, lamp_meta.PROP_COND[i], gh.meshart.mesh_flags_in(art, mesh)) { continue }
+        // Sparks jump only while the emitter is firing.
+        if lamp_meta.PROP_COND[i] == COND_SPARK && !sparking(view) { continue }
+        let spot = lamp_meta.PROP_SPOT[i]
+        let alpha = if spot < 0i32 { 255u32 } else { chan(lamp(view, spot.to_u32()).level) }
+        if alpha == 0u32 { continue }
+        let node = gh.meshart.mesh_node_in(art, mesh)
+        if node < 0i32 { continue }
+        let model = gh.scene_render.node_world_matrix_in(art, node.to_u32())
+        let _ = gh.venueanim.draw_mesh(mut fb, mut zb, vp, view.view_proj, art, milo, view.venue, now, mesh, model, alpha, view.excitement, view.star_power, view.anim_ms)
+    }
+}
+
+/// Whether a prop or emitter with `cond` and state bits `flags` shows.
+pub fn shown(view: View, cond: u32, flags: u32) -> bool {
+    // The fire burns at peak excitement (worldbase's peak_on), the sparks
+    // at great; star power runs both.
+    if cond == COND_FIRE { return view.excitement >= 4u32 || view.star_power }
+    if cond == COND_SPARK { return view.excitement >= 3u32 || view.star_power }
+    gh.scene_render.venue_state_visible(flags, view.excitement, view.star_power)
+}
+
+/// The floor circle, beams and lens of one lit lamp.
+fn draw_light(mut fb: [u32], mut zb: [f32], vp: gh.r3d.Viewport, milo: [u8], view: View, s: u32, l: Lamp) {
+    let k = s.to_u64() * 10u64
+    let lens = lamp_meta.SPOT[k + 6u64]
+    let offset = lamp_meta.SPOT[k + 7u64]
+    let radius = lamp_meta.SPOT[k + 9u64]
+    let t = s.to_u64() * 4u64
+    let black = 0xff000000u32
+    let tex = gh.r3d.tex_none()
+    if l.aim.z < l.pos.z && load(mut tex, milo, lamp_meta.SPOT_TEX[t + 3u64]) {
+        let c = pack(l.color, l.level * CIRCLE_GAIN)
+        let z = l.aim.z + 1.0
+        let p = [v3(l.aim.x - radius, l.aim.y - radius, z), v3(l.aim.x + radius, l.aim.y - radius, z), v3(l.aim.x + radius, l.aim.y + radius, z), v3(l.aim.x - radius, l.aim.y + radius, z)]
+        glow_quad(mut fb, mut zb, vp, view.view_proj, p, [0.0, 0.0, 1.0, 1.0], [c, c, c, c], gh.r3d.FILTER_NEAREST, tex)
+    }
+    if load(mut tex, milo, lamp_meta.SPOT_TEX[t + 2u64]) {
+        for b in lamp_meta.BEAM_START[s.to_u64()]..lamp_meta.BEAM_START[s.to_u64() + 1u64] {
+            draw_beam(mut fb, mut zb, vp, view, l, b.to_u64() * 6u64, pack(l.color, l.level * BEAM_GAIN), tex)
+        }
+    }
+    let at = add(l.pos, scale(l.axis, offset))
+    if lens > 0.0 && load(mut tex, milo, lamp_meta.SPOT_TEX[t + 1u64]) {
+        let (x, z) = side_of(l.axis)
+        let h = scale(x, lens * 0.5)
+        let w = scale(z, lens * 0.5)
+        let c = pack(l.color, l.level)
+        let p = [add(sub(at, h), w), add(add(at, h), w), sub(add(at, h), w), sub(sub(at, h), w)]
+        glow_quad(mut fb, mut zb, vp, view.view_proj, p, [0.0, 0.0, 1.0, 1.0], [c, c, c, c], gh.r3d.FILTER_BILINEAR, tex)
+    }
+    let flare = lamp_meta.SPOT[k + 8u64]
+    if flare > 0.0 && load(mut tex, milo, lamp_meta.SPOT_TEX[t]) {
+        // Brightest looking into the lamp.
+        let facing = std.f32.max(gh.r3d.vec3_dot(l.axis, unit(sub(view.eye, at))), 0.0)
+        let c = pack(l.color, l.level * FLARE_GAIN * (0.45 + 0.55 * facing))
+        if pixels_of(view, vp, at, 1.0) > 0.0 {
+            sprite(mut fb, mut zb, vp, view, at, flare * vp.h.to_f32(), 25.0, c, glow_material(true, 255u32), tex)
+        }
+    }
+}
+
+/// One beam: a camera-facing cone section, bright along its axis at the
+/// lamp and fading out towards its sides and far end.
+fn draw_beam(mut fb: [u32], mut zb: [f32], vp: gh.r3d.Viewport, view: View, l: Lamp, k: u64, color: u32, tex: gh.r3d.TexImage) {
+    let length = lamp_meta.BEAM[k]
+    let far = lamp_meta.BEAM[k + 1u64]
+    let near = lamp_meta.BEAM[k + 2u64]
+    let start = add(l.pos, scale(l.axis, lamp_meta.BEAM[k + 3u64]))
+    let pitch = lamp_meta.BEAM[k + 4u64] * std.f32.PI / 180.0
+    let yaw = lamp_meta.BEAM[k + 5u64] * std.f32.PI / 180.0
+    let axis = l.axis
+    if pitch != 0.0 || yaw != 0.0 {
+        let (x, z) = side_of(l.axis)
+        axis = unit(add(l.axis, add(scale(z, std.f32.sin(pitch)), scale(x, std.f32.sin(yaw)))))
+    }
+    let end = add(start, scale(axis, length))
+    let across = cross(axis, sub(view.eye, add(start, scale(axis, length * 0.5))))
+    if gh.r3d.vec3_len2(across) < 0.0001 { return }
+    let side = unit(across)
+    let a = scale(side, near)
+    let b = scale(side, far)
+    let black = 0xff000000u32
+    glow_quad(mut fb, mut zb, vp, view.view_proj, [sub(start, a), start, end, sub(end, b)], [0.0, 0.0, 0.5, 1.0], [black, color, black, black], gh.r3d.FILTER_NEAREST, tex)
+    glow_quad(mut fb, mut zb, vp, view.view_proj, [start, add(start, a), add(end, b), end], [0.5, 0.0, 1.0, 1.0], [color, black, black, black], gh.r3d.FILTER_NEAREST, tex)
+}
+
+// ---- fire and sparks ------------------------------------------------------
+
+const EMIT_STRIDE: u64 = 61u64
+const EMIT_INTS: u64 = 9u64
+
+@overflow(wrap)
+fn hash01(seed: u32, k: u32) -> f32 {
+    let x = seed * 0x9e3779b1u32 + k * 0x85ebca77u32
+    let y = (x ^ (x >> 15u32)) * 0x2c1b3c6du32
+    let z = (y ^ (y >> 12u32)) * 0x297a2d39u32
+    (z >> 8u32).to_f32() / 16777216.0
+}
+
+/// Particles emitter `e` gives per frame at `frame`: the rate keys over the
+/// sparks' loop, or the authored pair.
+pub fn emit_rate(e: u32, frame: u32) -> f32 {
+    let i = e.to_u64() * EMIT_INTS
+    let count = lamp_meta.EMIT_INT[i + 8u64]
+    let f = e.to_u64() * EMIT_STRIDE
+    if count == 0u32 { return (lamp_meta.EMIT[f + 26u64] + lamp_meta.EMIT[f + 27u64]) * 0.5 }
+    let first = lamp_meta.EMIT_INT[i + 7u64]
+    let at = (frame % lamp_meta.SPARK_LOOP.to_u32()).to_f32()
+    let rate = 0.0f32
+    for k in 0..count {
+        let r = (first + k).to_u64() * 3u64
+        if lamp_meta.RATE_KEY[r + 2u64] <= at { rate = (lamp_meta.RATE_KEY[r] + lamp_meta.RATE_KEY[r + 1u64]) * 0.5 }
+    }
+    rate
+}
+
+/// Whether a keyed spark emitter of the venue has just fired.
+pub fn sparking(view: View) -> bool {
+    let frame = view.anim_ms / 33u32
+    for e in lamp_meta.EMIT_START[view.venue.to_u64()]..lamp_meta.EMIT_START[view.venue.to_u64() + 1u64] {
+        let i = e.to_u64() * EMIT_INTS
+        if lamp_meta.EMIT_INT[i + 1u64] != COND_SPARK || lamp_meta.EMIT_INT[i + 8u64] == 0u32 { continue }
+        for back in 0..5u32 {
+            if frame >= back && emit_rate(e, frame - back) > 0.0 { return true }
+        }
+    }
+    false
+}
+
+/// One live particle, in milo space.
+@derive(Copy)
+pub struct Particle {
+    pub pos: gh.r3d.Vec3,
+    pub size: f32,
+    pub color: gh.r3d.Vec3,
+    pub alpha: f32,
+    pub alive: bool,
+}
+
+/// Particle `seed` of emitter `e`, `age` frames (1/30 s) after its birth.
+/// The model is gh.hudart.track_particle's, in the emitter's own frame,
+/// with the colour in mid life that the track systems do not use.
+pub fn particle(e: u32, seed: u32, age: f32) -> Particle {
+    let f = e.to_u64() * EMIT_STRIDE
+    let life = lerp(lamp_meta.EMIT[f + 12u64], lamp_meta.EMIT[f + 13u64], hash01(seed, 1u32))
+    if age < 0.0 || age >= life { return Particle { pos: v3(0.0, 0.0, 0.0), size: 0.0, color: v3(0.0, 0.0, 0.0), alpha: 0.0, alive: false } }
+    let t = age / life
+    let travel = lerp(lamp_meta.EMIT[f + 20u64], lamp_meta.EMIT[f + 21u64], hash01(seed, 2u32)) * age
+    let pitch = lerp(lamp_meta.EMIT[f + 22u64], lamp_meta.EMIT[f + 23u64], hash01(seed, 3u32))
+    let yaw = lerp(lamp_meta.EMIT[f + 24u64], lamp_meta.EMIT[f + 25u64], hash01(seed, 4u32))
+    let dir: [f32; 3] = [std.f32.sin(yaw) * std.f32.cos(pitch), std.f32.cos(yaw) * std.f32.cos(pitch), std.f32.sin(pitch)]
+    let local: [f32; 3] = [0.0f32; 3]
+    for i in 0..3u64 {
+        local[i] = lerp(lamp_meta.EMIT[f + 14u64 + i], lamp_meta.EMIT[f + 17u64 + i], hash01(seed, 5u32 + i.to_u32())) + dir[i] * travel
+    }
+    let at: [f32; 3] = [0.0f32; 3]
+    for i in 0..3u64 {
+        at[i] = lamp_meta.EMIT[f + 9u64 + i] + lamp_meta.EMIT[f + i] * local[0] + lamp_meta.EMIT[f + 3u64 + i] * local[1] + lamp_meta.EMIT[f + 6u64 + i] * local[2]
+            + 0.5 * lamp_meta.EMIT[f + 58u64 + i] * age * age
+    }
+    let shrink = lamp_meta.EMIT[f + 57u64]
+    let k = if t > shrink { (1.0 - t) / (1.0 - shrink) } else { 1.0 }
+    let size = (lerp(lamp_meta.EMIT[f + 28u64], lamp_meta.EMIT[f + 29u64], hash01(seed, 8u32)) + lerp(lamp_meta.EMIT[f + 30u64], lamp_meta.EMIT[f + 31u64], hash01(seed, 9u32)) * t) * k
+    // Start, mid and end colour ranges at 32, 40 and 48.
+    let r = hash01(seed, 10u32)
+    let mid = lamp_meta.EMIT[f + 56u64]
+    let from = 32u64
+    let to = 48u64
+    let u = t
+    if mid > 0.0 && mid < 1.0 {
+        if t < mid {
+            to = 40u64
+            u = t / mid
+        } else {
+            from = 40u64
+            u = (t - mid) / (1.0 - mid)
+        }
+    }
+    let c: [f32; 4] = [0.0f32; 4]
+    for i in 0..4u64 {
+        c[i] = lerp(lerp(lamp_meta.EMIT[f + from + i], lamp_meta.EMIT[f + from + 4u64 + i], r), lerp(lamp_meta.EMIT[f + to + i], lamp_meta.EMIT[f + to + 4u64 + i], r), u)
+    }
+    Particle { pos: v3(at[0], at[1], at[2]), size: size, color: v3(c[0], c[1], c[2]), alpha: c[3], alive: c[3] > 0.02 && size > 0.0 }
+}
+
+fn draw_emitter(mut fb: [u32], mut zb: [f32], vp: gh.r3d.Viewport, milo: [u8], view: View, e: u32) {
+    let i = e.to_u64() * EMIT_INTS
+    let f = e.to_u64() * EMIT_STRIDE
+    let now = (view.anim_ms % 3600000u32).to_f32() * 0.03
+    let frame = now.to_u32()
+    let textures = lamp_meta.EMIT_INT[i + 5u64]
+    let tex_at = lamp_meta.EMIT_INT[i + 4u64]
+    let period = lamp_meta.EMIT_INT[i + 6u64]
+    // A flipbook's frames follow the loop.
+    let step = if period == 0u32 { 0u32 } else { (frame % period) * textures / period }
+    let tex = gh.r3d.tex_none()
+    if !load(mut tex, milo, lamp_meta.EMIT_TEX[(tex_at + step).to_u64()]) { return }
+    let additive = lamp_meta.EMIT_INT[i + 3u64] == 1u32
+    let longest = std.f32.max(lamp_meta.EMIT[f + 12u64], lamp_meta.EMIT[f + 13u64]).to_u32() + 1u32
+    let count = 0u32
+    for back in 0..longest {
+        if back > frame { return }
+        let born = frame - back
+        // Whole particles due in that frame.
+        let rate = emit_rate(e, born)
+        if rate <= 0.0 { continue }
+        let n = ((born + 1u32).to_f32() * rate).to_u32() - (born.to_f32() * rate).to_u32()
+        for j in 0..n {
+            if count >= lamp_meta.EMIT_INT[i] { return }
+            count += 1u32
+            let p = particle(e, born * 61u32 + j * 7u32 + e * 104729u32, now - born.to_f32())
+            if !p.alive { continue }
+            let px = std.f32.min(pixels_of(view, vp, p.pos, p.size), MAX_SPRITE_PX)
+            if px < 1.0 { continue }
+            sprite(mut fb, mut zb, vp, view, p.pos, px, 0.0, pack(p.color, 1.0), glow_material(additive, chan(p.alpha)), tex)
+        }
+    }
+}
+
+/// The lighting scene of the view's venue, over the stage already drawn.
+/// `now` is the lighting of the stage (gh.lighting.Cue.now).
+pub fn draw(mut fb: [u32], mut zb: [f32], vp: gh.r3d.Viewport, art: [u8], milo: [u8], view: View, now: [f32]) {
+    if view.venue >= 8u32 { return }
+    draw_cans(mut fb, mut zb, vp, art, milo, view, now)
+    draw_props(mut fb, mut zb, vp, art, milo, view, now)
+    for s in lamp_meta.SPOT_START[view.venue.to_u64()]..lamp_meta.SPOT_START[view.venue.to_u64() + 1u64] {
+        let l = lamp(view, s)
+        if l.level > 0.02 { draw_light(mut fb, mut zb, vp, milo, view, s, l) }
+    }
+    for e in lamp_meta.EMIT_START[view.venue.to_u64()]..lamp_meta.EMIT_START[view.venue.to_u64() + 1u64] {
+        let i = e.to_u64() * EMIT_INTS
+        if shown(view, lamp_meta.EMIT_INT[i + 1u64], lamp_meta.EMIT_INT[i + 2u64]) { draw_emitter(mut fb, mut zb, vp, milo, view, e) }
+    }
+}
+
+// ---- tests -----------------------------------------------------------------
+
+fn view_of(venue: u32, c: gh.lighting.Cue, excitement: u32) -> View {
+    View { venue: venue, view_proj: gh.r3d.mat4_identity(), eye: v3(0.0, 0.0, 0.0), kf: c.kf, from_kf: c.from_kf, mix: c.mix, anim_ms: 0u32, excitement: excitement, star_power: false }
+}
+
+test "lamp tables cover every venue and lighting keyframe" {
+    assert lamp_meta.STATE_START.len() == light_meta.KF_DATA.len()
+    for venue in 0..8u64 {
+        let spots = lamp_meta.SPOT_START[venue + 1u64] - lamp_meta.SPOT_START[venue]
+        assert spots > 0u32
+    }
+    assert lamp_meta.SPOT.len() == lamp_meta.SPOT_START[8].to_u64() * 10u64
+    assert lamp_meta.EMIT.len() == lamp_meta.EMIT_START[8].to_u64() * EMIT_STRIDE
+    for s in lamp_meta.STATE_START { assert s.to_u64() < lamp_meta.STATE_COLOUR.len() }
+}
+
+test "battle's lamps take their colour from the light preset" {
+    let c = gh.lighting.Cue {}
+    gh.lighting.step(mut c, 0u32, gh.lighting.VERSE, 54u32, 2u32, 0u32, 500u32)
+    let view = view_of(0u32, c, 2u32)
+    let lit = 0u32
+    for s in lamp_meta.SPOT_START[0]..lamp_meta.SPOT_START[1] {
+        let l = lamp(view, s)
+        // color1 is purple: blue well over green.
+        if l.level > 0.5 && l.color.z > l.color.y + 0.2 { lit += 1u32 }
+    }
+    assert lit >= 2u32
+    gh.lighting.step(mut c, 0u32, gh.lighting.VERSE, 52u32, 2u32, 100u32, 500u32)
+    gh.lighting.step(mut c, 0u32, gh.lighting.VERSE, 52u32, 2u32, 5000u32, 500u32)
+    let dark = view_of(0u32, c, 2u32)
+    for s in lamp_meta.SPOT_START[0]..(lamp_meta.SPOT_START[1] - 1u32) {
+        let k = s.to_u64() * 10u64
+        // The blackout preset turns every lamp with a lens off.
+        if lamp_meta.SPOT[k + 6u64] > 0.0 { assert lamp(dark, s).level < 0.02 }
+    }
+}
+
+test "fire waits for peak excitement and sparks for great" {
+    let c = gh.lighting.still(0u32)
+    assert !shown(view_of(0u32, c, 3u32), COND_FIRE, 0u32)
+    assert shown(view_of(0u32, c, 4u32), COND_FIRE, 0u32)
+    assert !shown(view_of(0u32, c, 2u32), COND_SPARK, 0u32)
+    assert shown(view_of(0u32, c, 3u32), COND_SPARK, 0u32)
+}
+
+test "battle's sparks come in bursts and its fire rises" {
+    let view = view_of(0u32, gh.lighting.still(0u32), 4u32)
+    let fire = 0u32
+    let burst = 0u32
+    for e in lamp_meta.EMIT_START[0]..lamp_meta.EMIT_START[1] {
+        let i = e.to_u64() * EMIT_INTS
+        if lamp_meta.EMIT_INT[i + 1u64] == COND_SPARK && lamp_meta.EMIT_INT[i + 8u64] > 0u32 {
+            let on = 0u32
+            for frame in 0..lamp_meta.SPARK_LOOP.to_u32() { if emit_rate(e, frame) > 0.0 { on += 1u32 } }
+            assert on > 0u32 && on < lamp_meta.SPARK_LOOP.to_u32() / 2u32
+            burst += 1u32
+        }
+        if lamp_meta.EMIT_INT[i + 1u64] == COND_FIRE && lamp_meta.EMIT_INT[i + 5u64] == 3u32 {
+            let a = particle(e, 7u32, 2.0)
+            let b = particle(e, 7u32, 25.0)
+            assert b.pos.z > a.pos.z && b.alive
+            assert !particle(e, 7u32, 90.0).alive
+            fire += 1u32
+        }
+    }
+    assert fire == 1u32 && burst >= 1u32 && sparking(view)
+}

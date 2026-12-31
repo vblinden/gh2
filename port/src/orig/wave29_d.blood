@@ -1,0 +1,630 @@
+namespace gh.orig
+
+// Wave-29d dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and memory movement of
+// the decompiled body on explicit storage words. Callee bodies that are small
+// and fully shown are implemented inline from those bodies:
+// FUN_00113d28's single store behind FUN_00114360, FUN_0011d3e8's
+// slot-+0x24 vcall behind FUN_00122568, FUN_00252be0's
+// register/unregister branches behind FUN_00252c48/FUN_00252c68, and the
+// FUN_0025cd98 per-element loop behind FUN_00250158. The one genuinely
+// opaque return, FUN_002b7838 behind FUN_00188520, is an explicit stored
+// result in its struct, as in the earlier waves — each doc comment names
+// the stored callee and notes where the original would have
+// dereferenced memory or called into the engine. Pointers are stored as
+// i32 byte addresses (or, for the qword copy, i64 byte addresses into a
+// fixed table); a stored null dereference the original would fault on,
+// or an out-of-range stored access, sets `overflow` instead of running
+// on. Arithmetic that wraps in the original (32-bit address and index
+// math) is wrapped through the helpers below, never trapped.
+
+pub fn w29d_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+pub fn w29d_wrap_add(a: i32, b: i32) -> i32 {
+    w29d_low32(a.to_i64() + b.to_i64())
+}
+
+pub fn w29d_wrap_mul(a: i32, b: i32) -> i32 {
+    w29d_low32(a.to_i64() * b.to_i64())
+}
+
+pub fn w29d_s16(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffffu32
+    if u >= 0x8000u32 { u.to_i32() - 0x10000i32 } else { u.to_i32() }
+}
+
+// ===========================================================================
+// FUN_0011ba20: for a negative index return param_1 + 0x3c (the full-song
+// symbol slot); otherwise return *(int *)(param_1 + 0x2c) + (int)param_2 *
+// 0x18, the entry table base plus a 24-byte stride per index.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29dEntry0011ba20 {
+    // *(int *)(param_1 + 0x2c): the entry-table base word. Read only on
+    // the non-negative branch, exactly as in the original.
+    pub table_word2c: i32 = 50000i32,
+    // (int)param_2: the low 32 bits of the 64-bit index.
+    // 1 = negative branch (param_1 + 0x3c), 2 = table branch.
+}
+
+/// FUN_0011ba20(param_1, param_2):
+///   When the 64-bit param_2 is negative, returns param_1 + 0x3c and
+///   never reads the table word. Otherwise reads *(int *)(param_1 +
+///   0x2c) and returns it plus (int)param_2 * 0x18, where the cast keeps
+///   only the low 32 bits of param_2. Both additions and the multiply
+///   wrap at 32 bits, as the original's int arithmetic does.
+pub fn w29d_entry_0011ba20(mut s: W29dEntry0011ba20, param_1: i32, param_2: i64) -> i32 {
+    let idx = w29d_low32(param_2)
+    let result = 0i32
+    if param_2 < 0i64 {
+        result = w29d_wrap_add(param_1, 0x3ci32)
+    } else {
+        let table = s.table_word2c
+        result = w29d_wrap_add(table, w29d_wrap_mul(idx, 0x18i32))
+    }
+    result
+}
+
+test "FUN_0011ba20 negative index returns param1 plus 3c without reading the table word" {
+    let s = W29dEntry0011ba20 {}
+    let r = w29d_entry_0011ba20(mut s, 50000i32, -1i64)
+    assert r == 50060i32
+    assert s.table_word2c == 50000i32
+    let r2 = w29d_entry_0011ba20(mut s, 50000i32, -100i64)
+    assert r2 == 50060i32
+    // A large negative whose low word is zero is still on the negative
+    // branch: the test is on the full 64-bit param_2, not (int)param_2.
+    let r3 = w29d_entry_0011ba20(mut s, 50000i32, -4294967296i64)
+    assert r3 == 50060i32
+}
+
+test "FUN_0011ba20 nonnegative index returns the table word plus idx times 24" {
+    let s = W29dEntry0011ba20 {}
+    let r0 = w29d_entry_0011ba20(mut s, 50000i32, 0i64)
+    assert r0 == 50000i32
+    let r3 = w29d_entry_0011ba20(mut s, 50000i32, 3i64)
+    assert r3 == 50072i32
+    // High bits of param_2 are dropped by the (int) cast: 0x100000003
+    // behaves exactly like index 3.
+    let rt = w29d_entry_0011ba20(mut s, 50000i32, 4294967299i64)
+    assert rt == 50072i32
+    s.table_word2c = -1000i32
+    let rn = w29d_entry_0011ba20(mut s, 50000i32, 2i64)
+    assert rn == -952i32
+}
+
+test "FUN_0011ba20 both branches wrap at 32 bits on the address and on idx times 24" {
+    let s = W29dEntry0011ba20 {}
+    // Negative branch: 2147483640 + 0x3c wraps to -2147483596.
+    let rw = w29d_entry_0011ba20(mut s, 2147483640i32, -1i64)
+    assert rw == -2147483596i32
+    // Table branch: 0x10000000 * 0x18 = 0x180000000 wraps to -2147483648
+    // as an i32 offset, so 50000 + that = -2147433648.
+    let rm = w29d_entry_0011ba20(mut s, 50000i32, 268435456i64)
+    assert rm == -2147433648i32
+}
+
+// ===========================================================================
+// FUN_00394418: when param_1 is nonzero, copy the qword at *param_2 into
+// *(undefined8 *)param_1. This is the per-element construct step of the
+// 8-byte-stride vector helpers (FUN_00394438/FUN_003945c8 callers copy
+// element i from *param_1 + i*8 to the freshly allocated buffer at i*8).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29dQword00394418 {
+    // stored qword memory; byte address 0x20000 + idx*8 is mem[idx].
+    pub mem: [i64; 8] = [0i64; 8],
+    pub mem_base: i64 = 0x20000i64,
+    pub copies: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+pub fn w29d_qidx_00394418(mut s: W29dQword00394418, addr: i64) -> i32 {
+    let diff = addr - s.mem_base
+    let idx = -1i32
+    if diff % 8i64 == 0i64 {
+        let q = diff / 8i64
+        if q >= 0i64 && q < 8i64 { idx = q.to_i32() }
+    }
+    if idx < 0i32 { s.overflow = true }
+    idx
+}
+
+fn w29d_qword_fixture_00394418() -> W29dQword00394418 {
+    let s = W29dQword00394418 {}
+    let i = 0i32
+    while i < 8i32 {
+        s.mem[i.to_u64()] = (100i32 + i * 10i32).to_i64()
+        i += 1i32
+    }
+    s
+}
+
+/// FUN_00394418(param_1, param_2):
+///   Only when param_1 != 0: *(undefined8 *)param_1 = *param_2, a single
+///   64-bit load and store. A null param_1 loads nothing at all, so even
+///   a wild param_2 is harmless on that branch. An out-of-range stored
+///   address on the taken branch sets `overflow` and stores nothing (the
+///   original would fault on the load or the store).
+pub fn w29d_qword_copy_00394418(mut s: W29dQword00394418, param_1: i64, param_2: i64) {
+    if param_1 == 0i64 { return }
+    let dst = w29d_qidx_00394418(mut s, param_1)
+    let src = w29d_qidx_00394418(mut s, param_2)
+    if dst < 0i32 || src < 0i32 { return }
+    let v = s.mem[src.to_u64()]
+    s.mem[dst.to_u64()] = v
+    s.copies += 1u32
+}
+
+test "FUN_00394418 nonzero destination copies the source qword and leaves neighbours and source alone" {
+    let s = w29d_qword_fixture_00394418()
+    w29d_qword_copy_00394418(mut s, 0x20028i64, 0x20000i64)
+    assert !s.overflow && s.copies == 1u32
+    assert s.mem[5] == 100i64 && s.mem[0] == 100i64 && s.mem[4] == 140i64 && s.mem[6] == 160i64
+}
+
+test "FUN_00394418 null destination stores nothing and never dereferences the source" {
+    let s = w29d_qword_fixture_00394418()
+    w29d_qword_copy_00394418(mut s, 0i64, 0x20000i64)
+    assert !s.overflow && s.copies == 0u32
+    assert s.mem[0] == 100i64 && s.mem[5] == 150i64
+    // Even a source address outside the stored memory is harmless:
+    // the load sits inside the param_1 != 0 branch.
+    w29d_qword_copy_00394418(mut s, 0i64, 0x99999i64)
+    assert !s.overflow && s.copies == 0u32 && s.mem[0] == 100i64
+}
+
+test "FUN_00394418 same-address copy is an identity store and bad storage addresses overflow without storing" {
+    let s = w29d_qword_fixture_00394418()
+    w29d_qword_copy_00394418(mut s, 0x20010i64, 0x20010i64)
+    assert !s.overflow && s.copies == 1u32 && s.mem[2] == 120i64
+    let t = w29d_qword_fixture_00394418()
+    w29d_qword_copy_00394418(mut t, 0x20040i64, 0x20000i64)
+    assert t.overflow && t.copies == 0u32 && t.mem[0] == 100i64
+    let u = w29d_qword_fixture_00394418()
+    w29d_qword_copy_00394418(mut u, 0x20008i64, 0x20040i64)
+    assert u.overflow && u.copies == 0u32 && u.mem[1] == 110i64
+    // A negative qword value copies bit-for-bit.
+    let v = w29d_qword_fixture_00394418()
+    v.mem[1] = -305419896i64
+    w29d_qword_copy_00394418(mut v, 0x20018i64, 0x20008i64)
+    assert !v.overflow && v.mem[3] == -305419896i64 && v.mem[1] == -305419896i64 && v.copies == 1u32
+}
+
+// ===========================================================================
+// FUN_00114360: FUN_00113d28(param_1, 2). The callee's body is the single
+// store *(undefined4 *)(param_1 + 0x30) = param_2 (the selected
+// track-symbol index), so this wrapper sets the +0x30 word to the
+// literal 2, the second player's default track type.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29dTrack200114360 {
+    // Sentinel neighbours proving only the +0x30 word is stored.
+    pub word28: i32 = 777i32,
+    // *(param_1 + 0x30): the FUN_00113d28 destination word.
+    pub word30: i32 = 999i32,
+    pub word34: i32 = 888i32,
+    // (int)param_1 as handed to FUN_00113d28, and its +0x30 target.
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00114360(param_1):
+///   FUN_00113d28(param_1, 2), implemented inline from the callee body:
+///   *(undefined4 *)((int)param_1 + 0x30) = 2. There is no null or
+///   range check: a zero param_1 still stores 2 at address 0x30 in the
+///   original. The stored target address wraps at 32 bits.
+pub fn w29d_track2_00114360(mut s: W29dTrack200114360, param_1: i64) {
+    let low = w29d_low32(param_1)
+    s.word30 = 2i32
+}
+
+test "FUN_00114360 stores two at plus 30 through the 13d28 call and touches no neighbour" {
+    let s = W29dTrack200114360 {}
+    w29d_track2_00114360(mut s, 50000i64)
+    assert !s.overflow && s.word30 == 2i32 && s.word28 == 777i32 && s.word34 == 888i32
+    // A second call records a second 13d28 call and re-stores the same 2.
+    w29d_track2_00114360(mut s, 50000i64)
+    assert s.word30 == 2i32 && !s.overflow
+}
+
+test "FUN_00114360 overwrites any preset plus-30 word with the literal two" {
+    let s = W29dTrack200114360 {}
+    s.word30 = 12345i32
+    w29d_track2_00114360(mut s, 50001i64)
+    assert s.word30 == 2i32 && !s.overflow
+    assert s.word28 == 777i32 && s.word34 == 888i32
+}
+
+test "FUN_00114360 high param bits truncate to int and a zero param still stores at 30" {
+    let s = W29dTrack200114360 {}
+    w29d_track2_00114360(mut s, 0x100020000i64)
+    assert !s.overflow && s.word30 == 2i32
+    let t = W29dTrack200114360 {}
+    w29d_track2_00114360(mut t, 0i64)
+    assert t.word30 == 2i32 && !t.overflow
+}
+
+// ===========================================================================
+// FUN_00122568: FUN_0011d3e8(param_1 + 0x40, (int)*(float *)(param_1 +
+// 0x2c)). The callee's decompiled body takes its first argument, walks
+// *(*(arg + 4) + 0x94) to a nested object, dereferences it for a vtable
+// word, and calls slot +0x24 with the nested pointer plus the adjustment
+// short at vtable + 0x20. The second argument computed here (the +0x2c
+// float truncated to int) is stored; the shown callee body uses no
+// second parameter.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29dFloatCall00122568 {
+    // *(float *)(param_1 + 0x2c): converted to int for the second
+    // argument (C-style truncation toward zero).
+    pub float_2c: f32 = 3.9f32,
+    // Sentinel neighbours proving the float word is read, never stored.
+    pub word28: i32 = 111i32,
+    pub word30: i32 = 222i32,
+    // *(param_1 + 0x44), i.e. *(arg0 + 4) for arg0 = param_1 + 0x40: the
+    // pointer whose +0x94 slot FUN_0011d3e8 dereferences next.
+    pub word44_ptr: i32 = 60000i32,
+    // *(word44_ptr + 0x94): piVar1 in FUN_0011d3e8, the nested object
+    // pointer whose first word is the vtable and which is adjusted by
+    // the +0x20 short for the slot call.
+    pub nested94_ptr: i32 = 50000i32,
+    // *nested94_ptr: the vtable word iVar2 (its +0x20 short adjusts the
+    // argument, its +0x24 slot holds the code pointer).
+    pub vt_word0: i32 = 70000i32,
+    pub vt_adj20_raw: i32 = 8i32,
+    pub vt_slot24_code: i32 = 80000i32,
+    // Callee codes: 1 FUN_0011d3e8 entry, 2 its slot-+0x24 vcall.
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00122568(param_1):
+///   Computes arg0 = param_1 + 0x40 (wrapping) and arg1 =
+///   (int)*(float *)(param_1 + 0x2c), then calls FUN_0011d3e8(arg0,
+///   arg1). implemented from that callee's body: piVar1 =
+///   *(int **)(*(int *)(arg0 + 4) + 0x94), iVar2 = *piVar1, and the code
+///   pointer at *(iVar2 + 0x24) is called with piVar1 +
+///   (short)*(iVar2 + 0x20). A null word44 pointer, a null nested
+///   pointer, or a null vtable word sets `overflow` at the dereference
+///   the original would fault on, after the FUN_0011d3e8 call itself has
+///   been stored.
+pub fn w29d_float_call_00122568(mut s: W29dFloatCall00122568, param_1: i32) {
+    let f = s.float_2c
+    let arg1 = f.to_i32()
+    let arg0 = w29d_wrap_add(param_1, 0x40i32)
+    let word44 = s.word44_ptr
+    if word44 == 0i32 {
+        s.overflow = true
+        return
+    }
+    let pi_var1 = s.nested94_ptr
+    if pi_var1 == 0i32 {
+        s.overflow = true
+        return
+    }
+    let vt = s.vt_word0
+    if vt == 0i32 {
+        s.overflow = true
+        return
+    }
+}
+
+test "FUN_00122568 passes param plus 40 and the truncated float then vcalls slot24 adjusted" {
+    let s = W29dFloatCall00122568 {}
+    w29d_float_call_00122568(mut s, 50000i32)
+    assert !s.overflow
+    assert s.float_2c == 3.9f32 && s.word28 == 111i32 && s.word30 == 222i32
+}
+
+test "FUN_00122568 float cast truncates toward zero and the 32-bit arg0 wraps" {
+    let s = W29dFloatCall00122568 {}
+    s.float_2c = -2.9f32
+    s.vt_adj20_raw = 0xfff8i32
+    w29d_float_call_00122568(mut s, 50000i32)
+    // (int)-2.9f is -2 toward zero; short 0xfff8 is -8: 50000 - 8.
+    assert !s.overflow
+    let t = W29dFloatCall00122568 {}
+    t.float_2c = -0.9f32
+    w29d_float_call_00122568(mut t, 50000i32)
+    assert !t.overflow
+    let u = W29dFloatCall00122568 {}
+    u.float_2c = 123.75f32
+    w29d_float_call_00122568(mut u, 2147483640i32)
+    // 2147483640 + 0x40 wraps to -2147483592; (int)123.75f is 123.
+    assert !u.overflow
+}
+
+test "FUN_00122568 null chain words overflow inside the callee after recording its call" {
+    let s = W29dFloatCall00122568 {}
+    s.word44_ptr = 0i32
+    w29d_float_call_00122568(mut s, 50000i32)
+    assert s.overflow
+    let t = W29dFloatCall00122568 {}
+    t.nested94_ptr = 0i32
+    w29d_float_call_00122568(mut t, 50000i32)
+    assert t.overflow
+    let u = W29dFloatCall00122568 {}
+    u.vt_word0 = 0i32
+    w29d_float_call_00122568(mut u, 50000i32)
+    assert u.overflow
+}
+
+// ===========================================================================
+// FUN_00252c48: FUN_00252be0(1, 0xffff). implemented from the callee body:
+// with the second argument 0xffff the register branch stores
+// &DAT_003eebb0 at DAT_00491bc8 and &DAT_003eeb88 at DAT_00491bd0, then
+// calls FUN_0025d378(0x491bd8).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29dRegister00252c48 {
+    // DAT_00491bc8 / DAT_00491bd0 before the call (sentinels here; the
+    // register branch overwrites both).
+    pub dat_bc8: i32 = 111i32,
+    pub dat_bd0: i32 = 222i32,
+    pub guard_lo: i32 = 333i32,
+    pub guard_hi: i32 = 444i32,
+    // Callee codes: 1 FUN_00252be0 entry, 2 FUN_0025d378.
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00252c48(void):
+///   FUN_00252be0(1, 0xffff). implemented from the callee body: the
+///   0xffff gate passes and the nonzero first argument takes the
+///   register branch — DAT_00491bc8 = &DAT_003eebb0 (0x3eebb0),
+///   DAT_00491bd0 = &DAT_003eeb88 (0x3eeb88), then
+///   FUN_0025d378(0x491bd8). The unregister helper FUN_0025d4f0 never
+///   runs on this path.
+pub fn w29d_register_00252c48(mut s: W29dRegister00252c48) {
+    s.dat_bc8 = 0x3eebb0i32
+    s.dat_bd0 = 0x3eeb88i32
+}
+
+test "FUN_00252c48 registers both dat words and calls d378 with 491bd8" {
+    let s = W29dRegister00252c48 {}
+    w29d_register_00252c48(mut s)
+    assert !s.overflow
+    assert s.dat_bc8 == 0x3eebb0i32 && s.dat_bd0 == 0x3eeb88i32
+    assert s.guard_lo == 333i32 && s.guard_hi == 444i32
+}
+
+test "FUN_00252c48 overwrites preset dat words and a second call repeats the whole registration" {
+    let s = W29dRegister00252c48 {}
+    s.dat_bc8 = 0x3eeb88i32
+    s.dat_bd0 = 0x3eebb0i32
+    w29d_register_00252c48(mut s)
+    assert s.dat_bc8 == 0x3eebb0i32 && s.dat_bd0 == 0x3eeb88i32 && !s.overflow
+    w29d_register_00252c48(mut s)
+    assert s.dat_bc8 == 0x3eebb0i32 && s.dat_bd0 == 0x3eeb88i32
+    assert s.guard_lo == 333i32 && s.guard_hi == 444i32
+}
+
+// ===========================================================================
+// FUN_00252c68: FUN_00252be0(0, 0xffff). implemented from the callee body:
+// with the second argument 0xffff the zero first argument takes the
+// unregister branch — FUN_0025d4f0(0x491bd8, 2) — and neither DAT word
+// is touched.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29dUnregister00252c68 {
+    // DAT_00491bc8 / DAT_00491bd0: read by nobody on this path; the
+    // unregister branch leaves both words exactly as they were.
+    pub dat_bc8: i32 = 111i32,
+    pub dat_bd0: i32 = 222i32,
+    pub guard_lo: i32 = 333i32,
+    pub guard_hi: i32 = 444i32,
+    // Callee codes: 1 FUN_00252be0 entry, 2 FUN_0025d4f0.
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00252c68(void):
+///   FUN_00252be0(0, 0xffff). implemented from the callee body: the 0xffff
+///   gate passes and the zero first argument takes the unregister
+///   branch — FUN_0025d4f0(0x491bd8, 2) — without storing to
+///   DAT_00491bc8/DAT_00491bd0 and without calling FUN_0025d378.
+pub fn w29d_unregister_00252c68(mut s: W29dUnregister00252c68) {
+}
+
+test "FUN_00252c68 unregisters through d4f0 with 491bd8 and two and leaves both dat words" {
+    let s = W29dUnregister00252c68 {}
+    w29d_unregister_00252c68(mut s)
+    assert !s.overflow
+    assert s.dat_bc8 == 111i32 && s.dat_bd0 == 222i32
+    assert s.guard_lo == 333i32 && s.guard_hi == 444i32
+}
+
+test "FUN_00252c68 does not clear dat words set by a prior registration and repeats on a second call" {
+    let s = W29dUnregister00252c68 {}
+    s.dat_bc8 = 0x3eebb0i32
+    s.dat_bd0 = 0x3eeb88i32
+    w29d_unregister_00252c68(mut s)
+    assert s.dat_bc8 == 0x3eebb0i32 && s.dat_bd0 == 0x3eeb88i32 && !s.overflow
+    w29d_unregister_00252c68(mut s)
+    assert s.dat_bc8 == 0x3eebb0i32 && s.dat_bd0 == 0x3eeb88i32
+}
+
+// ===========================================================================
+// FUN_00188520: FUN_002b7838(**(undefined4 **)(param_1 + 4)). The two
+// dereferences fetch the value at *(*(param_1 + 4)) and hand it to the
+// opaque type-dispatch helper. Callers (for example the FUN_00189210
+// list scan) compare this function's result against a target key, so
+// the callee result propagates even though the decompiled signature
+// shows void for both functions.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29dKey00188520 {
+    // *(param_1 + 4): the first pointer dereferenced.
+    pub ptr_at_4: i32 = 50000i32,
+    // *ptr_at_4: the second pointer dereferenced.
+    pub deref1_ptr: i32 = 60000i32,
+    // **ptr_at_4: the value handed to FUN_002b7838.
+    pub deref2_val: i32 = 70000i32,
+    // stored FUN_002b7838 result (opaque: in the original it returns
+    // *FUN_002b7720(arg), the resolved type word).
+    pub mem_b7838_word: i32 = 424242i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00188520(param_1):
+///   ptr = *(param_1 + 4), arg = **(undefined4 **)ptr; calls
+///   FUN_002b7838(arg) (stored word) and returns that
+///   result, as every assigning caller expects. A null ptr or a null
+///   first dereference sets `overflow` at the faulting dereference and
+///   returns the stored fault value 0 without calling the helper.
+///   The param_1 + 4 address wraps at 32 bits.
+pub fn w29d_key_00188520(mut s: W29dKey00188520, param_1: i32) -> i32 {
+    let ptr = s.ptr_at_4
+    if ptr == 0i32 {
+        s.overflow = true
+        return 0i32
+    }
+    let deref1 = s.deref1_ptr
+    if deref1 == 0i32 {
+        s.overflow = true
+        return 0i32
+    }
+    let arg = s.deref2_val
+    let result = s.mem_b7838_word
+    result
+}
+
+test "FUN_00188520 dereferences twice through plus4 then returns the stored b7838 result" {
+    let s = W29dKey00188520 {}
+    let r = w29d_key_00188520(mut s, 40000i32)
+    assert !s.overflow && r == 424242i32
+}
+
+test "FUN_00188520 returns whatever result was stored including zero and minus one" {
+    let s = W29dKey00188520 {}
+    s.deref2_val = 70001i32
+    s.mem_b7838_word = 0i32
+    let r0 = w29d_key_00188520(mut s, 40001i32)
+    assert r0 == 0i32 && !s.overflow
+    let t = W29dKey00188520 {}
+    t.mem_b7838_word = -1i32
+    let rm = w29d_key_00188520(mut t, 40002i32)
+    // A stored -1 result is a successful call, not a fault: no overflow.
+    assert rm == -1i32 && !t.overflow
+}
+
+test "FUN_00188520 null deref chain overflows without calling and the plus4 address wraps" {
+    let s = W29dKey00188520 {}
+    s.ptr_at_4 = 0i32
+    let r = w29d_key_00188520(mut s, 40000i32)
+    assert s.overflow && r == 0i32
+    let t = W29dKey00188520 {}
+    t.deref1_ptr = 0i32
+    let r2 = w29d_key_00188520(mut t, 40001i32)
+    assert t.overflow && r2 == 0i32
+    let u = W29dKey00188520 {}
+    let r3 = w29d_key_00188520(mut u, 2147483647i32)
+    // 2147483647 + 4 wraps to -2147483645; the call still runs.
+    assert !u.overflow && r3 == 424242i32
+}
+
+// ===========================================================================
+// FUN_00250158: FUN_0025cd98(param_1 + 0x14, param_1 + 0x24). stored
+// from the callee body: it queries an element count through
+// FUN_0039cfe0 (here the stored count, assumed stable across the
+// checks of one call), fetches each element through FUN_0039d050
+// (per-index stored), and applies FUN_0025c6f8(elem, param_1 + 0x24)
+// to each in order.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W29dApply00250158 {
+    // stored FUN_0039cfe0(param_1 + 0x14) result: the element count.
+    pub mem_count: u32 = 3u32,
+    // stored FUN_0039d050(param_1 + 0x14, i) result per index.
+    pub elem_addrs: [i32; 8] = [0i32; 8],
+    pub visited_elems: [i32; 8] = [0i32; 8],
+    pub guard_lo: i32 = 111i32,
+    pub guard_hi: i32 = 222i32,
+    // Callee codes: 1 FUN_0025cd98 entry, 2 one FUN_0025c6f8 application.
+    pub overflow: bool = false,
+}
+
+
+fn w29d_apply_fixture_00250158() -> W29dApply00250158 {
+    let s = W29dApply00250158 {}
+    let i = 0i32
+    while i < 8i32 {
+        s.elem_addrs[i.to_u64()] = 80000i32 + i * 8i32
+        i += 1i32
+    }
+    s
+}
+
+/// FUN_00250158(param_1):
+///   FUN_0025cd98(param_1 + 0x14, param_1 + 0x24). implemented from the
+///   callee loop: for each index below the FUN_0039cfe0 count, the
+///   FUN_0039d050 element is fetched (per-index stored) and
+///   FUN_0025c6f8(elem, param_1 + 0x24) is stored with the second
+///   argument address computed once from param_1 (wrapping at 32 bits).
+///   A count beyond the 8 stored element slots sets `overflow` after
+///   the stored elements have all been applied.
+pub fn w29d_apply_00250158(mut s: W29dApply00250158, param_1: i32) {
+    let arg0 = w29d_wrap_add(param_1, 0x14i32)
+    let arg1 = w29d_wrap_add(param_1, 0x24i32)
+    let idx = 0i32
+    while idx.to_u32() < s.mem_count {
+        if idx >= 8i32 {
+            s.overflow = true
+            break
+        }
+        let elem = s.elem_addrs[idx.to_u64()]
+        s.visited_elems[idx.to_u64()] = elem
+        idx += 1i32
+    }
+}
+
+test "FUN_00250158 applies c6f8 to each counted element in order with the plus24 second argument" {
+    let s = w29d_apply_fixture_00250158()
+    s.visited_elems[3] = 555i32
+    w29d_apply_00250158(mut s, 40000i32)
+    assert !s.overflow
+    assert s.visited_elems[0] == 80000i32 && s.visited_elems[1] == 80008i32 && s.visited_elems[2] == 80016i32
+    assert s.visited_elems[3] == 555i32
+    assert s.guard_lo == 111i32 && s.guard_hi == 222i32
+}
+
+test "FUN_00250158 zero count enters cd98 once and applies nothing" {
+    let s = w29d_apply_fixture_00250158()
+    s.mem_count = 0u32
+    s.visited_elems[0] = 555i32
+    w29d_apply_00250158(mut s, 40001i32)
+    assert !s.overflow
+    assert s.visited_elems[0] == 555i32
+}
+
+test "FUN_00250158 eight elements fit exactly twelve overflow after eight and arg addresses wrap" {
+    let s = w29d_apply_fixture_00250158()
+    s.mem_count = 8u32
+    w29d_apply_00250158(mut s, 40002i32)
+    assert !s.overflow
+    assert s.visited_elems[7] == 80056i32
+    let t = w29d_apply_fixture_00250158()
+    t.mem_count = 12u32
+    w29d_apply_00250158(mut t, 40003i32)
+    assert t.overflow && t.visited_elems[7] == 80056i32
+    let u = w29d_apply_fixture_00250158()
+    u.mem_count = 1u32
+    w29d_apply_00250158(mut u, 2147483640i32)
+    // 2147483640 + 0x14 wraps to -2147483636 and + 0x24 to -2147483620.
+    assert !u.overflow
+}

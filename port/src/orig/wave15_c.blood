@@ -1,0 +1,1632 @@
+namespace gh.orig
+
+// Wave 15-C: dedicated faithful translations of eight previously
+// comment/callee-only originals. Pointer-heavy originals run on
+// explicit word storage: resolution registries for FUN_002b79d8
+// chains, bump arenas for allocations, parent child lists for
+// detach, and per-object refcount/destroyed tables.
+
+// ---------------------------------------------------------------------
+// FUN_002c96d0: walk outer elements 1..(short)word2-1 of the object.
+// For each, resolve the first child (FUN_002b79d8 on the pointer at
+// word0+idx*8), resolve its child (FUN_002b79d8 on the first child's
+// child pointer), and when the second child's (short)word2 is <
+// 0x11, collect its elements through FUN_002b7810 into a temporary
+// vector of u32s. An element > 0x17 invalidates the vector
+// (collection stops). A valid vector is then inserted at the global
+// DAT_003dcb28 +0x2c end pointer when that equals +0x34, otherwise
+// assigned over the slot at +0x2c (when non-zero) and +0x2c advances
+// by 0x14 either way. The temporary is destroyed (mode 2) for every
+// element whose inner count is < 0x11.
+@repr(C) @derive(Copy)
+pub struct W15cReg96d0 {
+    pub param_word0: i32 = 0x5000i32,
+    pub param_count_word: i32 = 0i32,
+    // First-child pointer word of each outer element (the value at
+    // word0+idx*8 that FUN_002b79d8 resolves).
+    pub outer_ptrs: [i32; 16] = [0i32; 16],
+    // FUN_002b79d8 resolution registry: pointer -> entry holding the
+    // object's child pointer and its (short)word2 count.
+    pub reg_ptrs: [i32; 16] = [0i32; 16],
+    pub reg_child_ptrs: [i32; 16] = [0i32; 16],
+    pub reg_counts: [i32; 16] = [0i32; 16],
+    pub reg_count: u32 = 0u32,
+    // FUN_002b7810 element values of the second child, by
+    // (outer index, j).
+    pub inner_elems: [i64; 256] = [0i64; 256],
+    pub global_base: i32 = 0x9000i32,
+    pub global_2c: i32 = 0x9000i32,
+    pub global_34: i32 = 0x9000i32,
+    pub global_vals: [i32; 64] = [0i32; 64],
+    pub global_lens: [i32; 16] = [0i32; 16],
+    pub global_count: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+fn w15c_s16_96d0(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffffu32
+    if u >= 0x8000u32 { u.to_i32() - 0x10000i32 } else { u.to_i32() }
+}
+
+fn w15c_reg_resolve_96d0(s: W15cReg96d0, ptr: i32) -> i32 {
+    if ptr == 0i32 { return -1i32 }
+    let cap = if s.reg_count > 16u32 { 16u32 } else { s.reg_count }
+    let i = 0u32
+    while i < cap {
+        if s.reg_ptrs[i.to_u64()] == ptr { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+/// FUN_002c96d0: register the inner lists as described on W15cReg96d0.
+pub fn register_inner_lists_002c96d0(mut s: W15cReg96d0) {
+    if w15c_s16_96d0(s.param_count_word) < 2i32 { return }
+    let idx = 1i32
+    while true {
+        let first_idx = w15c_reg_resolve_96d0(s, s.outer_ptrs[idx.to_u64()])
+        let inner_count = 0i32
+        if first_idx >= 0i32 {
+            let second_idx = w15c_reg_resolve_96d0(s, s.reg_child_ptrs[first_idx.to_u64()])
+            if second_idx >= 0i32 {
+                inner_count = w15c_s16_96d0(s.reg_counts[second_idx.to_u64()])
+            }
+        }
+        if inner_count < 0x11i32 {
+            let vec_vals: [i32; 16] = [0i32; 16]
+            let vec_len = 0i32
+            let vec_cap = 0i32
+            let valid = true
+            let j = 0i32
+            while j < inner_count {
+                let res = s.inner_elems[(idx * 16i32 + j).to_u64()]
+                if res.to_u32() > 0x17u32 {
+                    valid = false
+                    break
+                }
+                if vec_len == vec_cap {
+                    if vec_cap == 0i32 { vec_cap = 1i32 } else { vec_cap = vec_cap * 2i32 }
+                    if vec_cap < vec_len + 1i32 { vec_cap = vec_len + 1i32 }
+                }
+                if vec_len < 16i32 {
+                    vec_vals[vec_len.to_u64()] = res.to_i32()
+                } else {
+                    s.overflow = true
+                }
+                vec_len += 1i32
+                j += 1i32
+            }
+            if valid {
+                let pos = s.global_2c
+                let do_insert = pos == s.global_34
+                if do_insert || pos != 0i32 {
+                    let entry = if pos >= s.global_base { (pos - s.global_base) / 0x14i32 } else { s.global_count }
+                    if entry >= 0i32 && entry < 16i32 {
+                        let e = 0i32
+                        while e < vec_len && e < 16i32 {
+                            s.global_vals[(entry * 16i32 + e).to_u64()] = vec_vals[e.to_u64()]
+                            e += 1i32
+                        }
+                        s.global_lens[entry.to_u64()] = vec_len
+                        if entry + 1i32 > s.global_count { s.global_count = entry + 1i32 }
+                    }
+                }
+                s.global_2c = pos + 0x14i32
+            }
+            // Destroy the temporary vector (mode 2): clear every slot.
+            let z = 0i32
+            while z < 16i32 {
+                vec_vals[z.to_u64()] = 0i32
+                z += 1i32
+            }
+            vec_len = 0i32
+        }
+        idx += 1i32
+        if w15c_s16_96d0(s.param_count_word) <= idx { return }
+    }
+}
+
+test "wave15c FUN_002c96d0 count below two returns immediately" {
+    let s = W15cReg96d0 {}
+    s.param_count_word = 1i32
+    register_inner_lists_002c96d0(mut s)
+    assert s.global_2c == 0x9000i32 && s.global_count == 0i32 && s.reg_count == 0u32
+}
+
+test "wave15c FUN_002c96d0 valid lists insert then assign at the global end" {
+    let s = W15cReg96d0 {}
+    s.param_count_word = 3i32
+    s.outer_ptrs[1] = 8101i32
+    s.outer_ptrs[2] = 8301i32
+    s.reg_ptrs[0] = 8101i32
+    s.reg_child_ptrs[0] = 8201i32
+    s.reg_ptrs[1] = 8201i32
+    s.reg_counts[1] = 2i32
+    s.reg_ptrs[2] = 8301i32
+    s.reg_child_ptrs[2] = 8401i32
+    s.reg_ptrs[3] = 8401i32
+    s.reg_counts[3] = 1i32
+    s.reg_count = 4u32
+    s.inner_elems[16] = 3i64
+    s.inner_elems[17] = 0x17i64
+    s.inner_elems[32] = 9i64
+    register_inner_lists_002c96d0(mut s)
+    assert s.global_2c == 0x9000i32 + 0x28i32 && s.global_count == 2i32
+    assert s.global_lens[0] == 2i32 && s.global_vals[0] == 3i32 && s.global_vals[1] == 0x17i32
+    assert s.global_lens[1] == 1i32 && s.global_vals[16] == 9i32
+}
+
+test "wave15c FUN_002c96d0 over-range element invalidates and large inner count skips" {
+    let s = W15cReg96d0 {}
+    s.param_count_word = 3i32
+    s.outer_ptrs[1] = 8101i32
+    s.outer_ptrs[2] = 8301i32
+    s.reg_ptrs[0] = 8101i32
+    s.reg_child_ptrs[0] = 8201i32
+    s.reg_ptrs[1] = 8201i32
+    s.reg_counts[1] = 3i32
+    s.reg_ptrs[2] = 8301i32
+    s.reg_child_ptrs[2] = 8401i32
+    s.reg_ptrs[3] = 8401i32
+    s.reg_counts[3] = 0x11i32
+    s.reg_count = 4u32
+    s.inner_elems[16] = 1i64
+    s.inner_elems[17] = 0x18i64
+    s.inner_elems[18] = 2i64
+    s.inner_elems[32] = 4i64
+    register_inner_lists_002c96d0(mut s)
+    assert s.global_count == 0i32 && s.global_2c == 0x9000i32 && s.global_lens[0] == 0i32
+}
+
+// ---------------------------------------------------------------------
+// FUN_0023bd68: when *(obj+0x2c) is non-zero, split the input string
+// at the first space (or NUL) into the 68-byte first-token buffer,
+// parse each following integer with FUN_00235f20 (decimal digits,
+// advancing the cursor) into a temporary vector, release the old
+// *(obj+0x28) object through vtable slot +0xc with argument 3 (this
+// adjusted by the short at object+8), allocate 0x14, construct the
+// replacement from (allocation, *(obj+0x2c), first token, vector),
+// store 1 at +0x1c and the result at +0x28, then free the vector
+// buffer ((end-begin)>>2<<2 bytes) when the begin pointer is set.
+@repr(C) @derive(Copy)
+pub struct W15cTokbd68 {
+    pub field_2c: i32 = 0i32,
+    pub field_28: i32 = 0i32,
+    pub field_1c: i32 = 0i32,
+    pub old_short8: i32 = 0i32,
+    pub name_in: [u8; 128] = [0u8; 128],
+    pub first_token: [u8; 68] = [0u8; 68],
+    pub first_token_len: i32 = 0i32,
+    pub vec_vals: [i32; 32] = [0i32; 32],
+    pub vec_len: i32 = 0i32,
+    pub vec_cap: i32 = 0i32,
+    pub vec_buffer_id: i32 = 0x7000i32,
+    // Bump allocator for the 0x14 replacement object.
+    pub next_obj_id: i32 = 8002i32,
+    // Destroyed-object registry: the old +0x28 object destroyed
+    // through its slot +0xc (this adjusted by the short at +8).
+    pub destroyed_ids: [i32; 8] = [0i32; 8],
+    pub destroyed_flags: [bool; 8] = [false; 8],
+    pub destroyed_count: u32 = 0u32,
+    // Fields of the constructed replacement object arena slot.
+    pub constructed_from_2c: i32 = 0i32,
+    pub constructed_token_len: i32 = 0i32,
+    // Vector buffer freed after construction: address and size.
+    pub freed_addrs: [i32; 8] = [0i32; 8],
+    pub freed_sizes: [i32; 8] = [0i32; 8],
+    pub freed_len: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+/// FUN_0023bd68: tokenise the input string and rebuild +0x28 as
+/// described on W15cTokbd68. The digit parser runs inline over
+/// name_in (FUN_00235f20), the temporary vector grows by doubling,
+/// the old object is destroyed through its slot +0xc, the
+/// replacement is bump-allocated and constructed from field_2c,
+/// the first token and the vector, and the vector buffer is pushed
+/// on the freed list at its (len*4) byte size.
+pub fn parse_and_construct_0023bd68(mut s: W15cTokbd68) {
+    if s.field_2c != 0i32 {
+        s.vec_len = 0i32
+        s.vec_cap = 0x14i32
+        let vec_begin = s.vec_buffer_id
+        let scan_pos = 0i32
+        if s.name_in[0] != 0u8 {
+            while true {
+                if scan_pos >= 128i32 { break }
+                let c = s.name_in[scan_pos.to_u64()]
+                if c == 32u8 { break }
+                scan_pos += 1i32
+                if scan_pos >= 128i32 { break }
+                if s.name_in[scan_pos.to_u64()] == 0u8 { break }
+            }
+        }
+        let tok_len = scan_pos
+        s.first_token_len = tok_len
+        let i = 0i32
+        while i < tok_len && i < 68i32 {
+            s.first_token[i.to_u64()] = s.name_in[i.to_u64()]
+            i += 1i32
+        }
+        if tok_len < 68i32 { s.first_token[tok_len.to_u64()] = 0u8 } else { s.overflow = true }
+        let pos = scan_pos
+        while true {
+            while pos < 128i32 && s.name_in[pos.to_u64()] == 32u8 { pos += 1i32 }
+            if pos >= 128i32 || s.name_in[pos.to_u64()] == 0u8 { break }
+            let val = 0i32
+            while pos < 128i32 {
+                let d = (s.name_in[pos.to_u64()].to_i32() - 0x30i32).to_u32()
+                if d > 9u32 { break }
+                val = val * 10i32 + d.to_i32()
+                pos += 1i32
+            }
+            if s.vec_len == s.vec_cap {
+                if s.vec_cap == 0i32 { s.vec_cap = 1i32 } else { s.vec_cap = s.vec_cap * 2i32 }
+            }
+            if s.vec_len < 32i32 { s.vec_vals[s.vec_len.to_u64()] = val } else { s.overflow = true }
+            s.vec_len += 1i32
+        }
+        if s.field_28 != 0i32 {
+            let _slot_this = s.field_28 + s.old_short8
+            let di = 0u32
+            let found = false
+            while di < s.destroyed_count && di < 8u32 {
+                if s.destroyed_ids[di.to_u64()] == s.field_28 {
+                    s.destroyed_flags[di.to_u64()] = true
+                    found = true
+                    break
+                }
+                di += 1u32
+            }
+            if !found {
+                if s.destroyed_count < 8u32 {
+                    s.destroyed_ids[s.destroyed_count.to_u64()] = s.field_28
+                    s.destroyed_flags[s.destroyed_count.to_u64()] = true
+                    s.destroyed_count += 1u32
+                } else {
+                    s.overflow = true
+                }
+            }
+        }
+        s.field_28 = 0i32
+        let new_id = s.next_obj_id
+        s.next_obj_id += 1i32
+        s.constructed_from_2c = s.field_2c
+        s.constructed_token_len = s.first_token_len
+        s.field_1c = 1i32
+        s.field_28 = new_id
+        if vec_begin != 0i32 {
+            if s.freed_len < 8u32 {
+                s.freed_addrs[s.freed_len.to_u64()] = vec_begin
+                s.freed_sizes[s.freed_len.to_u64()] = (((vec_begin + s.vec_len * 4i32) - vec_begin) >> 2i32) << 2i32
+                s.freed_len += 1u32
+            } else {
+                s.overflow = true
+            }
+        }
+    }
+}
+
+test "wave15c FUN_0023bd68 zero field 2c does nothing" {
+    let s = W15cTokbd68 {}
+    s.name_in[0] = 65u8
+    parse_and_construct_0023bd68(mut s)
+    assert s.field_1c == 0i32 && s.freed_len == 0u32 && s.next_obj_id == 8002i32
+}
+
+test "wave15c FUN_0023bd68 first token and integers rebuild the object" {
+    let s = W15cTokbd68 {}
+    s.field_2c = 4242i32
+    s.field_28 = 1000i32
+    s.old_short8 = 16i32
+    s.name_in[0] = 72u8
+    s.name_in[1] = 69u8
+    s.name_in[2] = 76u8
+    s.name_in[3] = 76u8
+    s.name_in[4] = 79u8
+    s.name_in[5] = 32u8
+    s.name_in[6] = 49u8
+    s.name_in[7] = 50u8
+    s.name_in[8] = 32u8
+    s.name_in[9] = 51u8
+    s.name_in[10] = 52u8
+    s.name_in[11] = 53u8
+    s.name_in[12] = 32u8
+    parse_and_construct_0023bd68(mut s)
+    assert s.first_token_len == 5i32 && s.first_token[0] == 72u8 && s.first_token[4] == 79u8 && s.first_token[5] == 0u8
+    assert s.vec_len == 2i32 && s.vec_vals[0] == 12i32 && s.vec_vals[1] == 345i32
+    assert s.destroyed_count == 1u32 && s.destroyed_ids[0] == 1000i32 && s.destroyed_flags[0] == true
+    assert s.field_1c == 1i32 && s.field_28 == 8002i32 && s.next_obj_id == 8003i32
+    assert s.constructed_from_2c == 4242i32 && s.constructed_token_len == 5i32
+    assert s.freed_len == 1u32 && s.freed_sizes[0] == 8i32 && s.freed_addrs[0] == 0x7000i32
+    assert s.vec_cap == 0x14i32
+}
+
+test "wave15c FUN_0023bd68 leading space gives empty token and no old object skips destroy" {
+    let s = W15cTokbd68 {}
+    s.field_2c = 77i32
+    s.name_in[0] = 32u8
+    s.name_in[1] = 55u8
+    parse_and_construct_0023bd68(mut s)
+    assert s.first_token_len == 0i32 && s.first_token[0] == 0u8
+    assert s.vec_len == 1i32 && s.vec_vals[0] == 7i32
+    assert s.destroyed_count == 0u32 && s.field_28 == 8002i32 && s.freed_sizes[0] == 4i32
+}
+
+// ---------------------------------------------------------------------
+// FUN_00156f10: store clock*1000 through FUN_00159db8, then walk
+// elements start=word8 .. end=word9-1 (32-byte stride, flags at
+// +0x1c, floats at +0x10/+0x14). Bit 8 set requires f10 < f14 to be
+// eligible; then bit 9 or bit 10 set makes it ineligible. Eligible
+// elements call FUN_00157b60: with param2 == 0 the argument is
+// (lookup bit from FUN_0011da90 != 0 && bit8 clear &&
+// *(param3+0x10) != 1), otherwise 2. Finally (also when the range is
+// empty) FUN_0015d470(word0xbb, param2) runs, word0xbd = param2, and
+// FUN_00157560 runs when param2 != 0.
+@repr(C) @derive(Copy)
+pub struct W15cTick56f10 {
+    pub start_idx: i32 = 0i32,
+    pub end_idx: i32 = 0i32,
+    pub obj_bb: i32 = 0i32,
+    pub obj_bd: i32 = 0i32,
+    pub time_ms: f32 = 0.0f32,
+    pub clock_value: f32 = 0.0f32,
+    pub param3_word10: i32 = 0i32,
+    pub group_id: i32 = 0i32,
+    // FUN_0011da90 lookup bit per element index.
+    pub elem_lookup_bit: [i32; 16] = [0i32; 16],
+    pub elem_flags: [u32; 16] = [0u32; 16],
+    pub elem_f10: [f32; 16] = [0.0f32; 16],
+    pub elem_f14: [f32; 16] = [0.0f32; 16],
+    // Argument FUN_00157b60 applied to each element (per-element
+    // applied state, set when the walk reaches the element).
+    pub elem_applied: [bool; 16] = [false; 16],
+    pub elem_applied_arg: [i32; 16] = [0i32; 16],
+    // Word FUN_0015d470 stores param2 into in the obj_bb object, and
+    // whether FUN_00157560 refreshed the owner.
+    pub bb_state: i32 = 0i32,
+    pub refreshed: bool = false,
+    pub overflow: bool = false,
+}
+
+fn w15c_apply_56f10(mut s: W15cTick56f10, idx: i32, arg: i32) {
+    if idx >= 0i32 && idx < 16i32 {
+        s.elem_applied[idx.to_u64()] = true
+        s.elem_applied_arg[idx.to_u64()] = arg
+    } else {
+        s.overflow = true
+    }
+}
+
+/// Finish tail of FUN_00156f10: FUN_0015d470(obj_bb, param2) stores
+/// param2 into the obj_bb object's word, obj_bd (+0xbd) takes
+/// param2, and when param2 is nonzero FUN_00157560(param_1) runs
+/// (refresh).
+fn w15c_finish_56f10(mut s: W15cTick56f10, param2: i32) {
+    s.bb_state = param2
+    s.obj_bd = param2
+    if param2 != 0i32 { s.refreshed = true }
+}
+
+/// FUN_00156f10: timed element walk as described on W15cTick56f10.
+pub fn tick_update_00156f10(mut s: W15cTick56f10, param2: i32) {
+    s.time_ms = s.clock_value * 1000.0f32
+    let mode = s.param3_word10
+    let idx = s.start_idx
+    if s.end_idx <= idx {
+        w15c_finish_56f10(mut s, param2)
+        return
+    }
+    while true {
+        let flags = if idx >= 0i32 && idx < 16i32 { s.elem_flags[idx.to_u64()] } else { 0u32 }
+        let eligible = false
+        if ((flags >> 8u32) & 1u32) == 0u32 {
+            eligible = true
+        } else if idx >= 0i32 && idx < 16i32 && s.elem_f10[idx.to_u64()] < s.elem_f14[idx.to_u64()] {
+            eligible = true
+        }
+        if eligible {
+            if ((flags >> 9u32) & 1u32) == 0u32 && ((flags >> 10u32) & 1u32) == 0u32 {
+                if param2 == 0i32 {
+                    let bit = if idx >= 0i32 && idx < 16i32 { s.elem_lookup_bit[idx.to_u64()] } else { 0i32 }
+                    let cur_flags = if idx >= 0i32 && idx < 16i32 { s.elem_flags[idx.to_u64()] } else { 0u32 }
+                    let arg = 0i32
+                    if bit != 0i32 && ((cur_flags >> 8u32) & 1u32) == 0u32 && mode != 1i32 { arg = 1i32 }
+                    w15c_apply_56f10(mut s, idx, arg)
+                } else {
+                    w15c_apply_56f10(mut s, idx, 2i32)
+                }
+            }
+        }
+        idx += 1i32
+        if s.end_idx <= idx {
+            w15c_finish_56f10(mut s, param2)
+            return
+        }
+    }
+}
+
+test "wave15c FUN_00156f10 empty range only finishes" {
+    let s = W15cTick56f10 {}
+    s.start_idx = 3i32
+    s.end_idx = 3i32
+    s.obj_bb = 9001i32
+    s.clock_value = 1.5f32
+    tick_update_00156f10(mut s, 0i32)
+    assert s.time_ms == 1500.0f32
+    assert s.bb_state == 0i32 && s.obj_bd == 0i32 && s.refreshed == false
+    assert s.elem_applied[0] == false && s.elem_applied[3] == false
+}
+
+test "wave15c FUN_00156f10 flag and float eligibility with lookup mode zero" {
+    let s = W15cTick56f10 {}
+    s.start_idx = 0i32
+    s.end_idx = 4i32
+    s.param3_word10 = 2i32
+    s.group_id = 5150i32
+    s.elem_lookup_bit[0] = 1i32
+    s.elem_lookup_bit[2] = 0i32
+    s.elem_flags[1] = 1u32 << 9u32
+    s.elem_flags[2] = 1u32 << 8u32
+    s.elem_f10[2] = 1.0f32
+    s.elem_f14[2] = 2.0f32
+    s.elem_flags[3] = 1u32 << 8u32
+    s.elem_f10[3] = 5.0f32
+    s.elem_f14[3] = 5.0f32
+    tick_update_00156f10(mut s, 0i32)
+    assert s.elem_applied[0] == true && s.elem_applied_arg[0] == 1i32
+    assert s.elem_applied[2] == true && s.elem_applied_arg[2] == 0i32
+    assert s.elem_applied[1] == false && s.elem_applied[3] == false
+    assert s.refreshed == false && s.bb_state == 0i32
+}
+
+test "wave15c FUN_00156f10 nonzero param2 applies arg 2, mode 1 suppresses lookup arg" {
+    let s = W15cTick56f10 {}
+    s.start_idx = 0i32
+    s.end_idx = 2i32
+    s.param3_word10 = 1i32
+    s.elem_lookup_bit[0] = 1i32
+    s.elem_flags[1] = 1u32 << 10u32
+    s.obj_bb = 777i32
+    tick_update_00156f10(mut s, 9i32)
+    assert s.elem_applied[0] == true && s.elem_applied_arg[0] == 2i32 && s.elem_applied[1] == false
+    assert s.obj_bd == 9i32 && s.refreshed == true && s.bb_state == 9i32
+    let a = W15cTick56f10 {}
+    a.end_idx = 1i32
+    a.param3_word10 = 1i32
+    a.elem_lookup_bit[0] = 1i32
+    tick_update_00156f10(mut a, 0i32)
+    assert a.elem_applied[0] == true && a.elem_applied_arg[0] == 0i32 && a.refreshed == false
+}
+
+// ---------------------------------------------------------------------
+// FUN_002dcb50: store *param2 at obj+0xc, allocate count*0x18 into
+// obj+0x10 and (only on success) count*0x24 into obj+8. For each of
+// the count triples, read three u32s from the param2[1] table (12
+// byte stride) when param2[1] != 0, else three u16s from the
+// param2[2] table (6 byte stride) when param2[2] != 0, else the
+// constant triple (0,1,2); pass each triple to FUN_002dccd0, which
+// stores (a,b,c,-1,-1,-1) at obj+4 index in the first allocation,
+// appends the three sorted pairs (lo,hi,index) to the second
+// allocation through FUN_002dce50 (incrementing obj word0), then
+// increments obj+4. Returns 1 only when both allocations succeed.
+@repr(C) @derive(Copy)
+pub struct W15cTri2dcb50 {
+    pub in_count: i32 = 0i32,
+    pub count_field: i32 = 0i32,
+    pub word0_edge_idx: i32 = 0i32,
+    pub word4_elem_idx: i32 = 0i32,
+    pub alloc2_id: i32 = 0i32,
+    pub alloc1_id: i32 = 0i32,
+    // Bump arena both allocations come from: alloc1 takes
+    // count*0x18 bytes, alloc2 count*0x24; exhaustion of either
+    // fails the build.
+    pub arena_next: i32 = 8000i32,
+    pub arena_limit: i32 = 100000i32,
+    pub src_words: [u32; 64] = [0u32; 64],
+    pub src_h: [u16; 96] = [0u16; 96],
+    pub alloc1_words: [i32; 96] = [0i32; 96],
+    pub alloc2_words: [i32; 144] = [0i32; 144],
+    pub overflow: bool = false,
+}
+
+fn w15c_edge_2dcb50(mut s: W15cTri2dcb50, lo: u32, hi: u32, elem_idx: i32) {
+    let idx = s.word0_edge_idx
+    if idx >= 0i32 && idx * 3i32 + 2i32 < 144i32 {
+        s.alloc2_words[(idx * 3i32).to_u64()] = lo.to_i32()
+        s.alloc2_words[(idx * 3i32 + 1i32).to_u64()] = hi.to_i32()
+        s.alloc2_words[(idx * 3i32 + 2i32).to_u64()] = elem_idx
+    } else {
+        s.overflow = true
+    }
+    s.word0_edge_idx += 1i32
+}
+
+fn w15c_add_triplet_2dcb50(mut s: W15cTri2dcb50, a: u32, b: u32, c: u32) {
+    let ei = s.word4_elem_idx
+    if ei >= 0i32 && ei * 6i32 + 5i32 < 96i32 {
+        s.alloc1_words[(ei * 6i32).to_u64()] = a.to_i32()
+        s.alloc1_words[(ei * 6i32 + 1i32).to_u64()] = b.to_i32()
+        s.alloc1_words[(ei * 6i32 + 2i32).to_u64()] = c.to_i32()
+        s.alloc1_words[(ei * 6i32 + 3i32).to_u64()] = -1i32
+        s.alloc1_words[(ei * 6i32 + 4i32).to_u64()] = -1i32
+        s.alloc1_words[(ei * 6i32 + 5i32).to_u64()] = -1i32
+    } else {
+        s.overflow = true
+    }
+    if a < b { w15c_edge_2dcb50(mut s, a, b, ei) } else { w15c_edge_2dcb50(mut s, b, a, ei) }
+    if a < c { w15c_edge_2dcb50(mut s, a, c, ei) } else { w15c_edge_2dcb50(mut s, c, a, ei) }
+    if b < c { w15c_edge_2dcb50(mut s, b, c, ei) } else { w15c_edge_2dcb50(mut s, c, b, ei) }
+    s.word4_elem_idx = ei + 1i32
+}
+
+/// FUN_002dcb50: allocate both buffers and emit every triple as
+/// described on W15cTri2dcb50. param_mode is param2[1] and
+/// param_ptr2 is param2[2] (only zero/non-zero matters).
+pub fn build_triangles_002dcb50(mut s: W15cTri2dcb50, param_mode: i32, param_ptr2: i32) -> i32 {
+    s.count_field = s.in_count
+    let alloc1_bytes = s.in_count * 0x18i32
+    let alloc1_ok = s.arena_next + alloc1_bytes <= s.arena_limit
+    s.alloc1_id = if alloc1_ok { s.arena_next } else { 0i32 }
+    if alloc1_ok { s.arena_next += alloc1_bytes }
+    if alloc1_ok {
+        let alloc2_bytes = s.count_field * 0x24i32
+        let alloc2_ok = s.arena_next + alloc2_bytes <= s.arena_limit
+        s.alloc2_id = if alloc2_ok { s.arena_next } else { 0i32 }
+        if alloc2_ok {
+            s.arena_next += alloc2_bytes
+            if s.count_field != 0i32 {
+                let idx = 0u32
+                let off0 = 0i32
+                let off1 = 0i32
+                let off2 = 0i32
+                let offh0 = 0i32
+                let offh1 = 0i32
+                let offh2 = 0i32
+                while idx < s.count_field.to_u32() {
+                    if idx >= 48u32 {
+                        s.overflow = true
+                        break
+                    }
+                    let a = 0u32
+                    let b = 0u32
+                    let c = 0u32
+                    if param_mode == 0i32 {
+                        if param_ptr2 == 0i32 {
+                            a = 0u32
+                            b = 1u32
+                            c = 2u32
+                        } else {
+                            let ia = offh0 / 2i32
+                            let ib = (offh1 + 2i32) / 2i32
+                            let ic = (offh2 + 4i32) / 2i32
+                            if ia >= 0i32 && ia < 96i32 { a = s.src_h[ia.to_u64()].to_u32() }
+                            if ib >= 0i32 && ib < 96i32 { b = s.src_h[ib.to_u64()].to_u32() }
+                            if ic >= 0i32 && ic < 96i32 { c = s.src_h[ic.to_u64()].to_u32() }
+                        }
+                    } else {
+                        let ia = off0 / 4i32
+                        let ib = (off1 + 4i32) / 4i32
+                        let ic = (off2 + 8i32) / 4i32
+                        if ia >= 0i32 && ia < 64i32 { a = s.src_words[ia.to_u64()] }
+                        if ib >= 0i32 && ib < 64i32 { b = s.src_words[ib.to_u64()] }
+                        if ic >= 0i32 && ic < 64i32 { c = s.src_words[ic.to_u64()] }
+                    }
+                    idx += 1u32
+                    w15c_add_triplet_2dcb50(mut s, a, b, c)
+                    offh0 += 6i32
+                    offh1 += 6i32
+                    offh2 += 6i32
+                    off0 += 12i32
+                    off1 += 12i32
+                    off2 += 12i32
+                }
+            }
+            return 1i32
+        }
+    }
+    0i32
+}
+
+test "wave15c FUN_002dcb50 allocation failures return zero in order" {
+    let a = W15cTri2dcb50 {}
+    a.in_count = 4i32
+    a.arena_next = 8000i32
+    a.arena_limit = 8000i32
+    let ra = build_triangles_002dcb50(mut a, 1i32, 1i32)
+    assert ra == 0i32 && a.count_field == 4i32 && a.alloc1_id == 0i32 && a.alloc2_id == 0i32
+    assert a.arena_next == 8000i32 && a.word4_elem_idx == 0i32
+    let b = W15cTri2dcb50 {}
+    b.in_count = 2i32
+    b.arena_next = 8000i32
+    b.arena_limit = 8000i32 + 48i32
+    let rb = build_triangles_002dcb50(mut b, 1i32, 1i32)
+    assert rb == 0i32 && b.alloc1_id == 8000i32 && b.alloc2_id == 0i32 && b.arena_next == 8048i32 && b.word4_elem_idx == 0i32
+}
+
+test "wave15c FUN_002dcb50 u32 table mode writes triples and sorted edges" {
+    let s = W15cTri2dcb50 {}
+    s.in_count = 2i32
+    s.src_words[0] = 30u32
+    s.src_words[1] = 10u32
+    s.src_words[2] = 20u32
+    s.src_words[3] = 5u32
+    s.src_words[4] = 5u32
+    s.src_words[5] = 9u32
+    let r = build_triangles_002dcb50(mut s, 123i32, 0i32)
+    assert r == 1i32 && s.alloc1_id == 8000i32 && s.alloc2_id == 8048i32 && s.arena_next == 8120i32
+    assert s.alloc1_words[0] == 30i32 && s.alloc1_words[1] == 10i32 && s.alloc1_words[2] == 20i32
+    assert s.alloc1_words[3] == -1i32 && s.alloc1_words[4] == -1i32 && s.alloc1_words[5] == -1i32
+    assert s.alloc1_words[6] == 5i32 && s.alloc1_words[7] == 5i32 && s.alloc1_words[8] == 9i32
+    assert s.alloc2_words[0] == 10i32 && s.alloc2_words[1] == 30i32 && s.alloc2_words[2] == 0i32
+    assert s.alloc2_words[3] == 20i32 && s.alloc2_words[6] == 10i32 && s.alloc2_words[8] == 0i32
+    assert s.alloc2_words[9] == 5i32 && s.alloc2_words[11] == 1i32 && s.alloc2_words[13] == 9i32
+    assert s.word0_edge_idx == 6i32 && s.word4_elem_idx == 2i32
+}
+
+test "wave15c FUN_002dcb50 u16 mode, constant triples and zero count" {
+    let s = W15cTri2dcb50 {}
+    s.in_count = 2i32
+    s.src_h[0] = 100u16
+    s.src_h[1] = 20u16
+    s.src_h[2] = 3u16
+    s.src_h[3] = 7u16
+    s.src_h[4] = 8u16
+    s.src_h[5] = 9u16
+    let r = build_triangles_002dcb50(mut s, 0i32, 555i32)
+    assert r == 1i32 && s.alloc1_words[0] == 100i32 && s.alloc1_words[1] == 20i32 && s.alloc1_words[2] == 3i32
+    assert s.alloc1_words[6] == 7i32 && s.alloc1_words[8] == 9i32 && s.alloc2_words[0] == 20i32 && s.alloc2_words[1] == 100i32
+    let a = W15cTri2dcb50 {}
+    a.in_count = 1i32
+    let ra = build_triangles_002dcb50(mut a, 0i32, 0i32)
+    assert ra == 1i32 && a.alloc1_words[0] == 0i32 && a.alloc1_words[1] == 1i32 && a.alloc1_words[2] == 2i32
+    assert a.alloc2_words[0] == 0i32 && a.alloc2_words[1] == 1i32 && a.alloc2_words[4] == 2i32
+    let z = W15cTri2dcb50 {}
+    let rz = build_triangles_002dcb50(mut z, 1i32, 1i32)
+    assert rz == 1i32 && z.alloc1_id == 8000i32 && z.alloc2_id == 8000i32 && z.arena_next == 8000i32 && z.word4_elem_idx == 0i32
+}
+
+// ---------------------------------------------------------------------
+// FUN_002bf740: destructor-style teardown. Clear +0x68, point +0x14
+// at DAT_003f1620, call FUN_002bf4e0(obj,0) when FUN_002be128() is
+// zero, clear the +0x58 word of the *(obj+0x5c) node, point +0x70 at
+// DAT_003ef7d0 then (after releasing **(+0x78) through FUN_002c17e0
+// when +0x78 is set, and pointing +0x44 at DAT_003e6730) at
+// DAT_003e1350. Then repeatedly take pi = *(head+8): release *pi via
+// FUN_002c17e0(*pi, obj+0x44) when non-zero, re-read the head, and
+// unlink pi (head case, head-next case, or middle case), decrement
+// +0x48 and free pi with FUN_002d1710(0xc, pi), until +0x48 is zero.
+// Finally +0x44 = DAT_003e1350, FUN_002d23e0(obj+0x20, 2),
+// FUN_002cc150(obj, 0), and FUN_002d1710(0x7c, obj) when param2&1.
+// Nodes are index arrays: word0 value, word1 prev (-1 = null),
+// word2 next (-1 = null). FUN_002c17e0 detach removes the child id
+// from the parent's child list (parent_child_ids), which the tests
+// set up alongside the node list. FUN_002be128(obj) is computed
+// from the tag shorts at +0x1a/+0x1c against the expected words;
+// FUN_002bf4e0(obj,0) runs the same node teardown loop first.
+@repr(C) @derive(Copy)
+pub struct W15cDtorf740 {
+    pub base_id: i32 = 0x20000i32,
+    pub field_68: i32 = 99i32,
+    pub field_14: i32 = 0i32,
+    pub field_70: i32 = 0i32,
+    pub field_44: i32 = 0i32,
+    pub field_48: i32 = 0i32,
+    pub field_4c: i32 = -1i32,
+    pub field_78: i32 = 0i32,
+    pub field_78_deref: i32 = 0i32,
+    pub field_5c_id: i32 = 0i32,
+    pub node58: i32 = 12345i32,
+    pub tag_short1a: i32 = 0i32,
+    pub want_short1a: i32 = 0i32,
+    pub tag_word1c: i32 = 0x451294i32,
+    pub want_word1c: i32 = 0x451294i32,
+    pub node_word0: [i32; 16] = [0i32; 16],
+    pub node_prev: [i32; 16] = [-1i32; 16],
+    pub node_next: [i32; 16] = [-1i32; 16],
+    pub parent_child_ids: [i32; 16] = [0i32; 16],
+    pub parent_child_len: i32 = 0i32,
+    pub freed_nodes: [i32; 16] = [0i32; 16],
+    pub freed_len: i32 = 0i32,
+    pub str20_len: i32 = 7i32,
+    pub glob_a: [i32; 16] = [0i32; 16],
+    pub glob_a_len: i32 = 0i32,
+    pub glob_b: [i32; 16] = [0i32; 16],
+    pub glob_b_len: i32 = 0i32,
+    pub self_freed: bool = false,
+    pub overflow: bool = false,
+}
+
+/// FUN_002c17e0(child, parent): remove child from the parent's
+/// child list (shift the tail down, shrink the length).
+fn w15c_detach_2bf740(mut s: W15cDtorf740, child: i32) {
+    let i = 0i32
+    while i < s.parent_child_len && i < 16i32 {
+        if s.parent_child_ids[i.to_u64()] == child {
+            let j = i
+            while j + 1i32 < s.parent_child_len && j + 1i32 < 16i32 {
+                s.parent_child_ids[j.to_u64()] = s.parent_child_ids[(j + 1i32).to_u64()]
+                j += 1i32
+            }
+            s.parent_child_len -= 1i32
+            return
+        }
+        i += 1i32
+    }
+}
+
+/// Unlink node pi from the +0x48/+0x4c list (head case, head-next
+/// case, or middle case), decrement +0x48, and push pi onto the
+/// freed-node list.
+fn w15c_unlink_pi_2bf740(mut s: W15cDtorf740, pi: i32) {
+    let head2 = s.field_4c
+    if pi == head2 {
+        if pi >= 0i32 && pi < 16i32 && s.node_prev[pi.to_u64()] != -1i32 {
+            let pv = s.node_prev[pi.to_u64()]
+            if pv >= 0i32 && pv < 16i32 { s.node_next[pv.to_u64()] = s.node_next[pi.to_u64()] }
+            s.field_4c = s.node_prev[head2.to_u64()]
+        } else {
+            s.field_4c = -1i32
+        }
+    } else if head2 >= 0i32 && head2 < 16i32 && pi == s.node_next[head2.to_u64()] {
+        if pi >= 0i32 && pi < 16i32 { s.node_next[head2.to_u64()] = s.node_next[pi.to_u64()] }
+        let nn = s.node_next[s.field_4c.to_u64()]
+        if nn >= 0i32 && nn < 16i32 { s.node_prev[nn.to_u64()] = -1i32 }
+    } else if pi >= 0i32 && pi < 16i32 {
+        let nx = s.node_next[pi.to_u64()]
+        let pv = s.node_prev[pi.to_u64()]
+        if nx >= 0i32 && nx < 16i32 { s.node_prev[nx.to_u64()] = pv }
+        if pv >= 0i32 && pv < 16i32 { s.node_next[pv.to_u64()] = nx }
+    }
+    s.field_48 = s.field_48 - 1i32
+    if s.freed_len >= 0i32 && s.freed_len < 16i32 {
+        s.freed_nodes[s.freed_len.to_u64()] = pi
+    } else {
+        s.overflow = true
+    }
+    s.freed_len += 1i32
+}
+
+/// FUN_002be128(obj): 1 when the tag short at +0x1a equals the
+/// expected global short and the word at +0x1c equals either the
+/// expected pointer or &LAB_002bf4d8 (0x2bf4d8); else 0.
+fn w15c_be128_2bf740(s: W15cDtorf740) -> i32 {
+    if s.tag_short1a == s.want_short1a && (s.tag_word1c == s.want_word1c || s.tag_word1c == 0x2bf4d8i32) {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+/// FUN_002bf4e0(obj, 0) node teardown: with param_2 == 0 the
+/// slot+0x14 release is skipped; the loop then repeatedly takes
+/// pi = *(head+8), detaches *pi through FUN_002c17e0 when non-zero,
+/// unlinks pi, decrements +0x48 and frees pi, until the count hits
+/// zero. The tail object releases at +0x34/+0x38/+0x5c have no
+/// fields in this struct and are not represented.
+fn w15c_bf4e0_2bf740(mut s: W15cDtorf740) {
+    while s.field_48 != 0i32 {
+        let head = s.field_4c
+        if head < 0i32 || head >= 16i32 { break }
+        let pi = s.node_next[head.to_u64()]
+        if pi >= 0i32 && pi < 16i32 && s.node_word0[pi.to_u64()] != 0i32 {
+            w15c_detach_2bf740(mut s, s.node_word0[pi.to_u64()])
+        }
+        w15c_unlink_pi_2bf740(mut s, pi)
+    }
+}
+
+fn w15c_glob_remove_2bf740(mut s: W15cDtorf740, which: i32, id: i32) {
+    if which == 0i32 {
+        let i = 0i32
+        while i < s.glob_a_len && i < 16i32 {
+            if s.glob_a[i.to_u64()] == id {
+                let j = i
+                while j + 1i32 < s.glob_a_len && j + 1i32 < 16i32 {
+                    s.glob_a[j.to_u64()] = s.glob_a[(j + 1i32).to_u64()]
+                    j += 1i32
+                }
+                s.glob_a_len -= 1i32
+                return
+            }
+            i += 1i32
+        }
+    } else {
+        let i = 0i32
+        while i < s.glob_b_len && i < 16i32 {
+            if s.glob_b[i.to_u64()] == id {
+                let j = i
+                while j + 1i32 < s.glob_b_len && j + 1i32 < 16i32 {
+                    s.glob_b[j.to_u64()] = s.glob_b[(j + 1i32).to_u64()]
+                    j += 1i32
+                }
+                s.glob_b_len -= 1i32
+                return
+            }
+            i += 1i32
+        }
+    }
+}
+
+/// FUN_002cc150(obj, 0): point +0x14 at DAT_003f1c98, unlink obj
+/// from both global lists, and destroy the +0x20 string
+/// (FUN_002d23e0(obj, 2) clears its length).
+fn w15c_cc150_2bf740(mut s: W15cDtorf740) {
+    s.field_14 = 0x3f1c98i32
+    w15c_glob_remove_2bf740(mut s, 0i32, s.base_id)
+    w15c_glob_remove_2bf740(mut s, 1i32, s.base_id)
+    s.str20_len = 0i32
+}
+
+/// FUN_002bf740: tear down the object and its +0x48/+0x4c list as
+/// described on W15cDtorf740.
+pub fn destroy_obj_002bf740(mut s: W15cDtorf740, param2: i32) {
+    s.field_68 = 0i32
+    s.field_14 = 0x3f1620i32
+    if w15c_be128_2bf740(s) == 0i32 {
+        w15c_bf4e0_2bf740(mut s)
+    }
+    if s.field_5c_id != 0i32 { s.node58 = 0i32 }
+    s.field_70 = 0x3ef7d0i32
+    if s.field_78 != 0i32 { w15c_detach_2bf740(mut s, s.field_78_deref) }
+    s.field_44 = 0x3e6730i32
+    s.field_70 = 0x3e1350i32
+    if s.field_48 != 0i32 {
+        let cur = s.field_4c
+        while true {
+            if cur < 0i32 || cur >= 16i32 { break }
+            let pi = s.node_next[cur.to_u64()]
+            if pi >= 0i32 && pi < 16i32 && s.node_word0[pi.to_u64()] != 0i32 {
+                w15c_detach_2bf740(mut s, s.node_word0[pi.to_u64()])
+            }
+            w15c_unlink_pi_2bf740(mut s, pi)
+            if s.field_48 == 0i32 { break }
+            cur = s.field_4c
+        }
+    }
+    s.field_44 = 0x3e1350i32
+    s.str20_len = 0i32
+    w15c_cc150_2bf740(mut s)
+    if (param2 & 1i32) != 0i32 {
+        s.self_freed = true
+    }
+}
+
+test "wave15c FUN_002bf740 sentinel list unwinds head-next nodes and frees them" {
+    let s = W15cDtorf740 {}
+    s.field_78 = 6001i32
+    s.field_78_deref = 6002i32
+    s.field_5c_id = 7001i32
+    s.field_4c = 0i32
+    s.field_48 = 3i32
+    s.node_next[0] = 1i32
+    s.node_prev[1] = 0i32
+    s.node_next[1] = 2i32
+    s.node_word0[1] = 111i32
+    s.node_prev[2] = 1i32
+    s.node_next[2] = 3i32
+    s.node_word0[2] = 222i32
+    s.node_prev[3] = 2i32
+    s.parent_child_ids[0] = 6002i32
+    s.parent_child_ids[1] = 111i32
+    s.parent_child_ids[2] = 222i32
+    s.parent_child_len = 3i32
+    s.glob_a[0] = 0x20000i32
+    s.glob_a[1] = 999i32
+    s.glob_a_len = 2i32
+    s.glob_b[0] = 0x20000i32
+    s.glob_b_len = 1i32
+    destroy_obj_002bf740(mut s, 0i32)
+    assert s.field_68 == 0i32 && s.field_70 == 0x3e1350i32 && s.field_44 == 0x3e1350i32
+    assert s.field_14 == 0x3f1c98i32 && s.str20_len == 0i32
+    assert s.node58 == 0i32 && s.parent_child_len == 0i32
+    assert s.glob_a_len == 1i32 && s.glob_a[0] == 999i32 && s.glob_b_len == 0i32
+    assert s.field_48 == 0i32 && s.node_next[0] == -1i32 && s.node_prev[2] == -1i32 && s.node_prev[3] == -1i32
+    assert s.freed_len == 3i32 && s.freed_nodes[0] == 1i32 && s.freed_nodes[2] == 3i32
+    assert s.self_freed == false
+}
+
+test "wave15c FUN_002bf740 zero be128 result, empty list and odd param frees self" {
+    let s = W15cDtorf740 {}
+    s.tag_word1c = 0i32
+    destroy_obj_002bf740(mut s, 1i32)
+    assert s.node58 == 12345i32 && s.str20_len == 0i32 && s.field_14 == 0x3f1c98i32
+    assert s.parent_child_len == 0i32 && s.freed_len == 0i32 && s.field_70 == 0x3e1350i32
+    assert s.self_freed == true
+}
+
+test "wave15c FUN_002bf740 bf4e0 empties the node list before the owner loop" {
+    let s = W15cDtorf740 {}
+    s.tag_word1c = 0i32
+    s.field_4c = 0i32
+    s.field_48 = 2i32
+    s.node_next[0] = 1i32
+    s.node_prev[1] = 0i32
+    s.node_next[1] = 2i32
+    s.node_word0[1] = 111i32
+    s.node_prev[2] = 1i32
+    s.node_next[2] = -1i32
+    s.node_word0[2] = 222i32
+    s.parent_child_ids[0] = 111i32
+    s.parent_child_ids[1] = 222i32
+    s.parent_child_len = 2i32
+    destroy_obj_002bf740(mut s, 2i32)
+    assert s.field_48 == 0i32 && s.freed_len == 2i32 && s.parent_child_len == 0i32
+    assert s.node_next[0] == -1i32 && s.field_4c == 0i32 && s.self_freed == false
+}
+
+test "wave15c FUN_002bf740 head self-loop drives the head unlink case" {
+    let s = W15cDtorf740 {}
+    s.field_4c = 0i32
+    s.field_48 = 1i32
+    s.node_next[0] = 0i32
+    s.node_prev[0] = 2i32
+    s.node_word0[0] = 111i32
+    s.node_next[2] = 3i32
+    s.parent_child_ids[0] = 111i32
+    s.parent_child_len = 1i32
+    destroy_obj_002bf740(mut s, 0i32)
+    assert s.node_next[2] == 0i32 && s.field_4c == 2i32 && s.freed_nodes[0] == 0i32
+    assert s.field_48 == 0i32 && s.parent_child_len == 0i32 && s.self_freed == false
+}
+
+// ---------------------------------------------------------------------
+// FUN_002fb4d0: when FUN_002fb330() >= 0 and FUN_002fb430() == 0,
+// copy 0xfc bytes of param1 to 0x52af48 (zeroing its last byte at
+// 0x52b043), then either clear the 0x52b044 buffer byte and the
+// 0x52af40 length (param3 null), memcpy param3 for param2 < 0xfd
+// bytes (length = param2), or copy exactly 0xfc bytes (length =
+// 0xfc). Issue FUN_002f8b98(0x52b140, param5, 0, 0x52af40, 0x200,
+// 0x52af40, 8, 0); on success write *param4 = word at 0x52af44 and
+// return the (possibly callee-updated) 0x52af40 length, on failure
+// return 0xfffeffff. Early failures return 0xffff0000 (first check)
+// or 0xfffefffc (second check).
+@repr(C) @derive(Copy)
+pub struct W15cRpcb4d0 {
+    // FUN_002fb330 state: DAT_003deea8 (init state) and the ready
+    // word at 0x52b164 the init path polls.
+    pub init_state: i32 = 0i32,
+    pub init_ready_word: i32 = 0i32,
+    // The three words FUN_002fb430 memcmps pairwise (0x52b168,
+    // 0x3dedec and *PTR_DAT_003deeac).
+    pub cmp_w168: i32 = 0i32,
+    pub cmp_wec: i32 = 0i32,
+    pub cmp_wptr: i32 = 0i32,
+    // Server clock for FUN_002f8b98: each dispatch ticks the clock
+    // and fails while it is below server_busy_until; on success the
+    // server writes its reply len (when its slot is configured to)
+    // and its reply word into the 0x52af44 slot.
+    pub server_clock: i64 = 0i64,
+    pub server_busy_until: i64 = 0i64,
+    pub server_len_valid: bool = false,
+    pub server_reply_len: i32 = 0i32,
+    pub server_word44: i32 = 0i32,
+    pub in_bytes: [u8; 256] = [0u8; 256],
+    pub src_bytes: [u8; 256] = [0u8; 256],
+    pub dest_buf: [u8; 256] = [0u8; 256],
+    pub buf48: [u8; 256] = [0u8; 256],
+    pub len_field: i32 = 0i32,
+    pub word44: i32 = 0i32,
+    pub out_word: i32 = 0i32,
+}
+
+/// FUN_002fb330: when the init state DAT_003deea8 >= 0 return 0 at
+/// once; otherwise poll the ready word at 0x52b164 (the init RPC
+/// FUN_002f8b98 runs when it appears, clearing the state) and
+/// return -1 when it never appears.
+fn w15c_rpc_check1_002fb4d0(mut s: W15cRpcb4d0) -> i64 {
+    if s.init_state >= 0i32 { return 0i64 }
+    if s.init_ready_word != 0i32 {
+        s.init_state = 0i32
+        return 0i64
+    }
+    -1i64
+}
+
+/// FUN_002fb430: true exactly when all three memcmp(…,4) pairs
+/// differ (the chained short-circuit in the original); the owner
+/// proceeds only when it returns false.
+fn w15c_rpc_check2_002fb4d0(s: W15cRpcb4d0) -> bool {
+    s.cmp_w168 != s.cmp_wec && s.cmp_w168 != s.cmp_wptr && s.cmp_wec != s.cmp_wptr
+}
+
+/// FUN_002f8b98 dispatch against the server slot: tick the server
+/// clock, fail while it is busy, else write the reply word (and
+/// the reply length when the slot updates it) and succeed.
+fn w15c_rpc_dispatch_002fb4d0(mut s: W15cRpcb4d0) -> i64 {
+    s.server_clock += 1i64
+    if s.server_clock < s.server_busy_until { return -1i64 }
+    if s.server_len_valid { s.len_field = s.server_reply_len }
+    s.word44 = s.server_word44
+    0i64
+}
+
+/// FUN_002fb4d0: guarded submit as described on W15cRpcb4d0.
+pub fn rpc_submit_002fb4d0(mut s: W15cRpcb4d0, param2_len: i32, src_is_null: bool, param5: i32) -> i32 {
+    let _param5 = param5
+    let result = (0xffff0000u32).to_i32()
+    let check1 = w15c_rpc_check1_002fb4d0(mut s)
+    if check1 >= 0i64 {
+        if !w15c_rpc_check2_002fb4d0(s) {
+            let i = 0i32
+            while i < 0xfci32 {
+                s.buf48[i.to_u64()] = s.in_bytes[i.to_u64()]
+                i += 1i32
+            }
+            s.buf48[251] = 0u8
+            if src_is_null {
+                s.dest_buf[0] = 0u8
+                s.len_field = 0i32
+            } else if param2_len < 0xfdi32 {
+                let j = 0i32
+                while j < param2_len && j < 256i32 {
+                    s.dest_buf[j.to_u64()] = s.src_bytes[j.to_u64()]
+                    j += 1i32
+                }
+                s.len_field = param2_len
+            } else {
+                let p = 0i32
+                while p < 224i32 {
+                    let q = 0i32
+                    while q < 32i32 {
+                        s.dest_buf[(p + q).to_u64()] = s.src_bytes[(p + q).to_u64()]
+                        q += 1i32
+                    }
+                    p += 32i32
+                }
+                let t = 224i32
+                while t < 0xfci32 {
+                    s.dest_buf[t.to_u64()] = s.src_bytes[t.to_u64()]
+                    t += 1i32
+                }
+                s.len_field = 0xfci32
+            }
+            let rpc_rc = w15c_rpc_dispatch_002fb4d0(mut s)
+            result = s.len_field
+            if rpc_rc < 0i64 {
+                result = (0xfffeffffu32).to_i32()
+            } else {
+                s.out_word = s.word44
+            }
+        } else {
+            result = (0xfffefffcu32).to_i32()
+        }
+    }
+    result
+}
+
+test "wave15c FUN_002fb4d0 early check failures return their codes" {
+    let a = W15cRpcb4d0 {}
+    a.init_state = -1i32
+    a.out_word = 777i32
+    let ra = rpc_submit_002fb4d0(mut a, 5i32, false, 1i32)
+    assert ra == (0xffff0000u32).to_i32() && a.buf48[0] == 0u8 && a.out_word == 777i32
+    let b = W15cRpcb4d0 {}
+    b.cmp_w168 = 11i32
+    b.cmp_wec = 22i32
+    b.cmp_wptr = 33i32
+    let rb = rpc_submit_002fb4d0(mut b, 5i32, false, 1i32)
+    assert rb == (0xfffefffcu32).to_i32() && b.buf48[0] == 0u8 && b.server_clock == 0i64
+}
+
+test "wave15c FUN_002fb4d0 null source clears buffer byte and length" {
+    let s = W15cRpcb4d0 {}
+    s.dest_buf[0] = 99u8
+    s.server_word44 = 31337i32
+    s.in_bytes[0] = 65u8
+    s.in_bytes[251] = 66u8
+    let r = rpc_submit_002fb4d0(mut s, 10i32, true, 42i32)
+    assert r == 0i32 && s.dest_buf[0] == 0u8 && s.len_field == 0i32 && s.out_word == 31337i32
+    assert s.buf48[0] == 65u8 && s.buf48[251] == 0u8 && s.server_clock == 1i64
+}
+
+test "wave15c FUN_002fb4d0 short memcpy uses server-updated length on success" {
+    let s = W15cRpcb4d0 {}
+    s.server_word44 = 2024i32
+    s.server_len_valid = true
+    s.server_reply_len = 7i32
+    s.src_bytes[0] = 68u8
+    s.src_bytes[4] = 81u8
+    s.src_bytes[5] = 90u8
+    let r = rpc_submit_002fb4d0(mut s, 5i32, false, 3i32)
+    assert r == 7i32 && s.len_field == 7i32 && s.out_word == 2024i32
+    assert s.dest_buf[0] == 68u8 && s.dest_buf[4] == 81u8 && s.dest_buf[5] == 0u8
+}
+
+test "wave15c FUN_002fb4d0 long source copies 252 bytes and busy server skips output" {
+    let s = W15cRpcb4d0 {}
+    s.out_word = 555i32
+    s.server_busy_until = 100i64
+    s.src_bytes[0] = 65u8
+    s.src_bytes[251] = 66u8
+    s.src_bytes[252] = 67u8
+    let r = rpc_submit_002fb4d0(mut s, 300i32, false, 8i32)
+    assert r == (0xfffeffffu32).to_i32() && s.out_word == 555i32 && s.len_field == 0xfci32
+    assert s.dest_buf[0] == 65u8 && s.dest_buf[251] == 66u8 && s.dest_buf[252] == 0u8
+}
+
+// ---------------------------------------------------------------------
+// FUN_00133920: call FUN_00133ea0(obj+0x28, obj), then walk the
+// 16-byte element array at obj+8..obj+0xc. Elements with bit 17 of
+// word+0xc clear resolve a three-step FUN_002afa10 chain (obj word4,
+// elem word4, strings 0x3fd6f8/0x3fd700), read value A through
+// FUN_002b7810 on the chain result, resolve the 0x3fd708 step from
+// the second chain value, read value B, and compare
+// FUN_00133f60(obj+0x28, B) against A. When compare >= A, set bit 17
+// (clearing it first with & 0xfffdffff, then | 0x20000) and, when
+// param2 is non-null, push elem word4 onto the vector at param2
+// (growing through FUN_00311dc0 when its end equals its capacity
+// end, otherwise storing and advancing end by 4).
+@repr(C) @derive(Copy)
+pub struct W15cMark3920 {
+    pub obj_id: i32 = 0x6000i32,
+    pub obj_word4: i32 = 0i32,
+    pub obj_begin: i32 = 0x8000i32,
+    pub obj_end: i32 = 0x8000i32,
+    pub elem_word4: [i32; 16] = [0i32; 16],
+    pub elem_flags: [u32; 16] = [0u32; 16],
+    // The three histogram words at obj+0x28 that FUN_00133ea0
+    // zeroes and accumulates into.
+    pub hist_counts: [i32; 3] = [0i32; 3],
+    // FUN_002afa10 resolution table: (from id, string id) -> resolved
+    // id, searched linearly by the chain steps.
+    pub resolve_from: [i32; 64] = [0i32; 64],
+    pub resolve_str: [i32; 64] = [0i32; 64],
+    pub resolve_to: [i32; 64] = [0i32; 64],
+    pub resolve_count: u32 = 0u32,
+    // FUN_002b7810 value table: object id -> its word value.
+    pub objval_ids: [i32; 64] = [0i32; 64],
+    pub objval_vals: [i64; 64] = [0i64; 64],
+    pub objval_count: u32 = 0u32,
+    pub out_vals: [i32; 16] = [0i32; 16],
+    pub out_len: i32 = 0i32,
+    pub out_cap_words: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+fn w15c_mark_resolve_00133920(s: W15cMark3920, from_id: i32, str_id: i32) -> i32 {
+    let cap = if s.resolve_count > 64u32 { 64u32 } else { s.resolve_count }
+    let i = 0u32
+    while i < cap {
+        if s.resolve_from[i.to_u64()] == from_id && s.resolve_str[i.to_u64()] == str_id {
+            return s.resolve_to[i.to_u64()]
+        }
+        i += 1u32
+    }
+    0i32
+}
+
+fn w15c_mark_obj_value_00133920(s: W15cMark3920, id: i32) -> i64 {
+    let cap = if s.objval_count > 64u32 { 64u32 } else { s.objval_count }
+    let i = 0u32
+    while i < cap {
+        if s.objval_ids[i.to_u64()] == id { return s.objval_vals[i.to_u64()] }
+        i += 1u32
+    }
+    0i64
+}
+
+/// FUN_00133ea0(obj+0x28, obj): zero the three histogram words,
+/// then for each element whose ushort at +0xe has bit 0 clear,
+/// increment bucket k-3 for k = 3,4,5 while k <= the byte at +0xc
+/// masked with 0x7f. Both fields live in the element flags word
+/// (byte at +0xc is its low byte, ushort at +0xe its high half).
+fn w15c_mark_hist_00133920(mut s: W15cMark3920) {
+    s.hist_counts = [0i32, 0i32, 0i32]
+    let count = ((s.obj_end - s.obj_begin).to_u32() >> 4u32).to_i32()
+    let idx = 0i32
+    while idx < count && idx < 16i32 {
+        let flags = s.elem_flags[idx.to_u64()]
+        if ((flags >> 16u32) & 1u32) == 0u32 {
+            let byte_c = (flags & 0x7fu32).to_i32()
+            let k = 3i32
+            while k < 6i32 {
+                if k <= byte_c {
+                    s.hist_counts[(k - 3i32).to_u64()] = s.hist_counts[(k - 3i32).to_u64()] + 1i32
+                }
+                k += 1i32
+            }
+        }
+        idx += 1i32
+    }
+}
+
+/// FUN_00133920: mark and collect ready elements as described on
+/// W15cMark3920. The compare value FUN_00133f60(obj+0x28, B) is the
+/// histogram word at (B-3) (0 outside the three words).
+pub fn mark_ready_00133920(mut s: W15cMark3920, out_is_nonnull: bool) {
+    w15c_mark_hist_00133920(mut s)
+    let count = ((s.obj_end - s.obj_begin).to_u32() >> 4u32).to_i32()
+    if count != 0i32 {
+        let idx = 0u32
+        while true {
+            if idx < 16u32 {
+                let flags = s.elem_flags[idx.to_u64()]
+                if ((flags >> 0x11u32) & 1u32) == 0u32 {
+                    let elem_w4 = s.elem_word4[idx.to_u64()]
+                    let c1 = w15c_mark_resolve_00133920(s, elem_w4, 0x3fd6f8i32)
+                    let c2 = w15c_mark_resolve_00133920(s, c1, 0x3fd700i32)
+                    let c3 = w15c_mark_resolve_00133920(s, c2, 0x3fd6f8i32)
+                    let va = w15c_mark_obj_value_00133920(s, c3)
+                    let c2b = w15c_mark_resolve_00133920(s, c2, 0x3fd708i32)
+                    let vb = w15c_mark_obj_value_00133920(s, c2b)
+                    let compare = if vb >= 3i64 && vb <= 5i64 {
+                        s.hist_counts[(vb - 3i64).to_u64()].to_i64()
+                    } else {
+                        0i64
+                    }
+                    if !(compare < va) {
+                        s.elem_flags[idx.to_u64()] = (flags & 0xfffdffffu32) | 0x20000u32
+                        if out_is_nonnull {
+                            if s.out_len == s.out_cap_words {
+                                s.out_cap_words = s.out_len + 1i32
+                            }
+                            if s.out_len < 16i32 {
+                                s.out_vals[s.out_len.to_u64()] = s.elem_word4[idx.to_u64()]
+                            } else {
+                                s.overflow = true
+                            }
+                            s.out_len += 1i32
+                        }
+                    }
+                }
+            }
+            idx += 1u32
+            let recount = ((s.obj_end - s.obj_begin).to_u32() >> 4u32)
+            if recount <= idx { break }
+        }
+    }
+}
+
+fn w15c_mark_add_chain_00133920(mut s: W15cMark3920, elem_w4: i32, base: i32, va: i64, vb: i64) -> W15cMark3920 {
+    let n = s.resolve_count
+    if n + 3u32 < 64u32 {
+        s.resolve_from[n.to_u64()] = elem_w4
+        s.resolve_str[n.to_u64()] = 0x3fd6f8i32
+        s.resolve_to[n.to_u64()] = base + 1i32
+        s.resolve_from[(n + 1u32).to_u64()] = base + 1i32
+        s.resolve_str[(n + 1u32).to_u64()] = 0x3fd700i32
+        s.resolve_to[(n + 1u32).to_u64()] = base + 2i32
+        s.resolve_from[(n + 2u32).to_u64()] = base + 2i32
+        s.resolve_str[(n + 2u32).to_u64()] = 0x3fd6f8i32
+        s.resolve_to[(n + 2u32).to_u64()] = base + 3i32
+        s.resolve_from[(n + 3u32).to_u64()] = base + 2i32
+        s.resolve_str[(n + 3u32).to_u64()] = 0x3fd708i32
+        s.resolve_to[(n + 3u32).to_u64()] = base + 4i32
+        s.resolve_count = n + 4u32
+    }
+    let m = s.objval_count
+    if m + 1u32 < 64u32 {
+        s.objval_ids[m.to_u64()] = base + 3i32
+        s.objval_vals[m.to_u64()] = va
+        s.objval_ids[(m + 1u32).to_u64()] = base + 4i32
+        s.objval_vals[(m + 1u32).to_u64()] = vb
+        s.objval_count = m + 2u32
+    }
+    s
+}
+
+test "wave15c FUN_00133920 empty array only refreshes" {
+    let s = W15cMark3920 {}
+    mark_ready_00133920(mut s, true)
+    assert s.hist_counts[0] == 0i32 && s.hist_counts[1] == 0i32 && s.hist_counts[2] == 0i32
+    assert s.out_len == 0i32 && s.elem_flags[0] == 0u32
+}
+
+test "wave15c FUN_00133920 marks ready elements, skips flagged and unready, grows output" {
+    let s = W15cMark3920 {}
+    s.obj_word4 = 4401i32
+    s.obj_end = s.obj_begin + 4i32 * 16i32
+    s.out_cap_words = 1i32
+    s.elem_flags[0] = 0x20000u32
+    s.elem_word4[0] = 100i32
+    s.elem_word4[1] = 101i32
+    s.elem_flags[1] = 0x1234u32
+    s.elem_word4[2] = 102i32
+    s.elem_word4[3] = 103i32
+    s.elem_flags[3] = 0x1u32
+    s = w15c_mark_add_chain_00133920(mut s, 101i32, 1100i32, 1i64, 3i64)
+    s = w15c_mark_add_chain_00133920(mut s, 102i32, 1200i32, 2i64, 3i64)
+    s = w15c_mark_add_chain_00133920(mut s, 103i32, 1300i32, 1i64, 4i64)
+    mark_ready_00133920(mut s, true)
+    assert s.hist_counts[0] == 1i32 && s.hist_counts[1] == 1i32 && s.hist_counts[2] == 1i32
+    assert s.elem_flags[0] == 0x20000u32 && s.elem_flags[1] == (0x1234u32 | 0x20000u32)
+    assert s.elem_flags[2] == 0u32 && s.elem_flags[3] == (0x20001u32)
+    assert s.out_len == 2i32 && s.out_vals[0] == 101i32 && s.out_vals[1] == 103i32
+    assert s.out_cap_words == 2i32
+}
+
+test "wave15c FUN_00133920 null output still marks bit 17" {
+    let s = W15cMark3920 {}
+    s.obj_end = s.obj_begin + 16i32
+    s.elem_word4[0] = 301i32
+    s = w15c_mark_add_chain_00133920(mut s, 301i32, 2100i32, 0i64, 3i64)
+    mark_ready_00133920(mut s, false)
+    assert s.elem_flags[0] == 0x20000u32 && s.out_len == 0i32 && s.hist_counts[0] == 0i32
+}
+
+// ---------------------------------------------------------------------
+// FUN_002aff40: clone an array object. Allocate the destination with
+// FUN_002d1688(0x10,0x10,0x44e778) and initialise it with
+// FUN_002b00b8(dest, (short)src word2): array of count 8-byte
+// elements zeroed, type word, refcount short at +10 = 1. For each
+// source element (word0 ptr, word1 tag): in flat mode (param2 == 0),
+// or when the tag is not 0x10, smart-assign it into the destination
+// with FUN_002b7c80. With a 0x10 tag in recursive mode, resolve the
+// element with FUN_002b79d8, clone it recursively with param2 = 1,
+// wrap the clone in a stack pair {clone, 0x10} with FUN_002b7af8
+// (incrementing its refcount), smart-assign that pair (incrementing
+// again), then release the stack pair: decrement twice across the
+// before/loaded steps, destroying through FUN_002b01b8(clone, 3)
+// only when the loaded refcount reaches the destroying paths, and
+// destroy the clone when the final refcount hits zero. Sources and
+// destination objects live in arenas of at most 8 objects with 16
+// elements each; resolved_src gives the source-arena index
+// FUN_002b79d8 resolves each tagged element to, and new object and
+// array ids come from bump allocation.
+@repr(C) @derive(Copy)
+pub struct W15cCloneff40 {
+    pub src_word0: [i32; 8] = [0i32; 8],
+    pub src_count_word: [i32; 8] = [0i32; 8],
+    pub src_elem_ptr: [i32; 128] = [0i32; 128],
+    pub src_elem_tag: [i32; 128] = [0i32; 128],
+    pub resolved_src: [i32; 128] = [-1i32; 128],
+    pub next_obj_id: i32 = 5000i32,
+    pub next_array_id: i32 = 6000i32,
+    pub type_word: i32 = 0x3dca08i32,
+    pub obj_ids: [i32; 8] = [0i32; 8],
+    pub obj_array: [i32; 8] = [0i32; 8],
+    pub obj_type: [i32; 8] = [0i32; 8],
+    pub obj_count: [i32; 8] = [0i32; 8],
+    pub obj_refcount: [i32; 8] = [0i32; 8],
+    pub obj_word3: [i32; 8] = [0i32; 8],
+    pub obj_elem_ptr: [i32; 128] = [0i32; 128],
+    pub obj_elem_tag: [i32; 128] = [0i32; 128],
+    pub obj_destroyed: [bool; 8] = [false; 8],
+    pub next_obj_slot: i32 = 0i32,
+    pub ext_ids: [i32; 16] = [0i32; 16],
+    pub ext_refs: [i32; 16] = [0i32; 16],
+    pub ext_used: i32 = 0i32,
+    pub destroy_ids: [i32; 16] = [0i32; 16],
+    pub destroy_modes: [i32; 16] = [0i32; 16],
+    pub destroy_len: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+fn w15c_s16_ff40(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffffu32
+    if u >= 0x8000u32 { u.to_i32() - 0x10000i32 } else { u.to_i32() }
+}
+
+fn w15c_find_obj_ff40(s: W15cCloneff40, id: i32) -> i32 {
+    if id == 0i32 { return -1i32 }
+    let i = 0i32
+    while i < 8i32 {
+        if s.obj_ids[i.to_u64()] == id { return i }
+        i += 1i32
+    }
+    -1i32
+}
+
+fn w15c_get_ref_ff40(s: W15cCloneff40, id: i32) -> i32 {
+    let slot = w15c_find_obj_ff40(s, id)
+    if slot >= 0i32 { return s.obj_refcount[slot.to_u64()] }
+    let i = 0i32
+    while i < s.ext_used && i < 16i32 {
+        if s.ext_ids[i.to_u64()] == id { return s.ext_refs[i.to_u64()] }
+        i += 1i32
+    }
+    0i32
+}
+
+fn w15c_set_ref_ff40(mut s: W15cCloneff40, id: i32, v: i32) {
+    if id == 0i32 { return }
+    let slot = w15c_find_obj_ff40(s, id)
+    if slot >= 0i32 {
+        s.obj_refcount[slot.to_u64()] = v
+        return
+    }
+    let i = 0i32
+    while i < s.ext_used && i < 16i32 {
+        if s.ext_ids[i.to_u64()] == id {
+            s.ext_refs[i.to_u64()] = v
+            return
+        }
+        i += 1i32
+    }
+    if s.ext_used < 16i32 {
+        s.ext_ids[s.ext_used.to_u64()] = id
+        s.ext_refs[s.ext_used.to_u64()] = v
+        s.ext_used += 1i32
+    } else {
+        s.overflow = true
+    }
+}
+
+fn w15c_destroy_ff40(mut s: W15cCloneff40, id: i32, mode: i32) {
+    if s.destroy_len >= 0i32 && s.destroy_len < 16i32 {
+        s.destroy_ids[s.destroy_len.to_u64()] = id
+        s.destroy_modes[s.destroy_len.to_u64()] = mode
+    } else {
+        s.overflow = true
+    }
+    s.destroy_len += 1i32
+    let slot = w15c_find_obj_ff40(s, id)
+    if slot >= 0i32 && !s.obj_destroyed[slot.to_u64()] {
+        let idx = 0i32
+        while idx < s.obj_count[slot.to_u64()] && idx < 16i32 {
+            let base = slot * 16i32 + idx
+            if (s.obj_elem_tag[base.to_u64()] & 0x10i32) != 0i32 {
+                let ptr = s.obj_elem_ptr[base.to_u64()]
+                let old = w15c_get_ref_ff40(s, ptr)
+                w15c_set_ref_ff40(mut s, ptr, old - 1i32)
+                if old == 1i32 && ptr != 0i32 { w15c_destroy_ff40(mut s, ptr, 3i32) }
+            }
+            idx += 1i32
+        }
+        s.obj_destroyed[slot.to_u64()] = true
+        s.obj_array[slot.to_u64()] = 0i32
+        if (mode & 1i32) != 0i32 { s.obj_ids[slot.to_u64()] = 0i32 }
+    }
+}
+
+fn w15c_assign_ff40(mut s: W15cCloneff40, dst_slot: i32, dst_idx: i32, src_ptr: i32, src_tag: i32) {
+    let base = dst_slot * 16i32 + dst_idx
+    let dst_ptr = s.obj_elem_ptr[base.to_u64()]
+    let dst_tag = s.obj_elem_tag[base.to_u64()]
+    let new_ptr = src_ptr
+    if (dst_tag & 0x10i32) != 0i32 && dst_ptr != 0i32 {
+        let old = w15c_get_ref_ff40(s, dst_ptr)
+        w15c_set_ref_ff40(mut s, dst_ptr, old - 1i32)
+        if old == 1i32 { w15c_destroy_ff40(mut s, dst_ptr, 3i32) }
+        new_ptr = src_ptr
+    }
+    s.obj_elem_ptr[base.to_u64()] = new_ptr
+    s.obj_elem_tag[base.to_u64()] = src_tag
+    if (src_tag & 0x10i32) != 0i32 && new_ptr != 0i32 {
+        w15c_set_ref_ff40(mut s, new_ptr, w15c_get_ref_ff40(s, new_ptr) + 1i32)
+    }
+}
+
+fn w15c_create_obj_ff40(mut s: W15cCloneff40, src_idx: i32) -> i32 {
+    let slot = s.next_obj_slot
+    if slot < 0i32 || slot >= 8i32 {
+        s.overflow = true
+        return -1i32
+    }
+    s.next_obj_slot = slot + 1i32
+    s.obj_ids[slot.to_u64()] = s.next_obj_id
+    s.next_obj_id += 1i32
+    let cnt = w15c_s16_ff40(s.src_count_word[src_idx.to_u64()])
+    s.obj_array[slot.to_u64()] = s.next_array_id
+    s.next_array_id += 1i32
+    s.obj_type[slot.to_u64()] = s.type_word
+    s.obj_count[slot.to_u64()] = (cnt.to_u32() & 0xffffu32).to_i32()
+    s.obj_refcount[slot.to_u64()] = 1i32
+    s.obj_word3[slot.to_u64()] = 0i32
+    let z = 0i32
+    while z < cnt && z < 16i32 {
+        let base = slot * 16i32 + z
+        s.obj_elem_ptr[base.to_u64()] = 0i32
+        s.obj_elem_tag[base.to_u64()] = 0i32
+        z += 1i32
+    }
+    slot
+}
+
+fn w15c_clone_from_src_ff40(mut s: W15cCloneff40, src_idx: i32, flag: i32) -> i32 {
+    let dest_slot = w15c_create_obj_ff40(mut s, src_idx)
+    if dest_slot < 0i32 { return dest_slot }
+    let cnt = w15c_s16_ff40(s.src_count_word[src_idx.to_u64()])
+    if cnt > 0i32 {
+        let idx = 0i32
+        while idx < cnt && idx < 16i32 {
+            let base = src_idx * 16i32 + idx
+            let src_ptr = s.src_elem_ptr[base.to_u64()]
+            let src_tag = s.src_elem_tag[base.to_u64()]
+            if flag == 0i32 || src_tag != 0x10i32 {
+                w15c_assign_ff40(mut s, dest_slot, idx, src_ptr, src_tag)
+            } else {
+                let child_src = s.resolved_src[base.to_u64()]
+                let child_slot = if child_src >= 0i32 && child_src < 8i32 { w15c_clone_from_src_ff40(mut s, child_src, 1i32) } else { -1i32 }
+                let clone_id = if child_slot >= 0i32 { s.obj_ids[child_slot.to_u64()] } else { 0i32 }
+                if clone_id != 0i32 { w15c_set_ref_ff40(mut s, clone_id, w15c_get_ref_ff40(s, clone_id) + 1i32) }
+                w15c_assign_ff40(mut s, dest_slot, idx, clone_id, 0x10i32)
+                let before = w15c_get_ref_ff40(s, clone_id)
+                if clone_id != 0i32 { w15c_set_ref_ff40(mut s, clone_id, before - 1i32) }
+                let loaded = 0i32
+                if before == 1i32 {
+                    if clone_id != 0i32 { w15c_destroy_ff40(mut s, clone_id, 3i32) }
+                    loaded = w15c_get_ref_ff40(s, clone_id)
+                } else {
+                    loaded = w15c_get_ref_ff40(s, clone_id)
+                }
+                if clone_id != 0i32 { w15c_set_ref_ff40(mut s, clone_id, loaded - 1i32) }
+                if w15c_s16_ff40(loaded - 1i32) == 0i32 && clone_id != 0i32 {
+                    w15c_destroy_ff40(mut s, clone_id, 3i32)
+                }
+            }
+            idx += 1i32
+        }
+    }
+    dest_slot
+}
+
+/// FUN_002aff40: clone source-arena object 0 (honouring the recursive
+/// flag) as described on W15cCloneff40; returns the clone object id.
+pub fn clone_array_002aff40(mut s: W15cCloneff40, param2: i32) -> i32 {
+    let slot = w15c_clone_from_src_ff40(mut s, 0i32, param2)
+    if slot >= 0i32 && slot < 8i32 { s.obj_ids[slot.to_u64()] } else { 0i32 }
+}
+
+test "wave15c FUN_002aff40 flat mode copies elements and bumps tagged refcount" {
+    let s = W15cCloneff40 {}
+    s.src_word0[0] = 4000i32
+    s.src_count_word[0] = 3i32
+    s.src_elem_ptr[0] = 101i32
+    s.src_elem_tag[0] = 0i32
+    s.src_elem_ptr[1] = 102i32
+    s.src_elem_tag[1] = 5i32
+    s.src_elem_ptr[2] = 103i32
+    s.src_elem_tag[2] = 0x10i32
+    s.ext_ids[0] = 103i32
+    s.ext_refs[0] = 2i32
+    s.ext_used = 1i32
+    let r = clone_array_002aff40(mut s, 0i32)
+    assert r == 5000i32 && s.next_obj_id == 5001i32 && s.next_array_id == 6001i32
+    assert s.obj_array[0] == 6000i32 && s.obj_elem_ptr[1] == 102i32
+    assert s.obj_count[0] == 3i32 && s.obj_refcount[0] == 1i32 && s.obj_type[0] == 0x3dca08i32 && s.obj_array[0] == 6000i32
+    assert s.obj_elem_ptr[0] == 101i32 && s.obj_elem_ptr[1] == 102i32 && s.obj_elem_tag[1] == 5i32
+    assert s.obj_elem_ptr[2] == 103i32 && s.obj_elem_tag[2] == 0x10i32 && s.ext_refs[0] == 3i32
+    assert s.destroy_len == 0i32 && s.obj_destroyed[0] == false
+}
+
+test "wave15c FUN_002aff40 recursive mode clones tagged element once at refcount one" {
+    let s = W15cCloneff40 {}
+    s.src_count_word[0] = 3i32
+    s.src_word0[0] = 4000i32
+    s.src_elem_ptr[0] = 201i32
+    s.src_elem_ptr[1] = 999i32
+    s.src_elem_tag[1] = 0x10i32
+    s.resolved_src[1] = 1i32
+    s.src_elem_ptr[2] = 203i32
+    s.src_elem_tag[2] = 9i32
+    s.src_word0[1] = 4100i32
+    s.src_count_word[1] = 2i32
+    s.src_elem_ptr[16] = 301i32
+    s.src_elem_ptr[17] = 302i32
+    s.src_elem_tag[17] = 7i32
+    let r = clone_array_002aff40(mut s, 1i32)
+    assert r == 5000i32 && s.next_obj_slot == 2i32 && s.next_obj_id == 5002i32 && s.next_array_id == 6002i32
+    assert s.obj_destroyed[1] == false && s.obj_refcount[1] == 1i32
+    assert s.obj_elem_ptr[1] == 5001i32 && s.obj_elem_tag[1] == 0x10i32 && s.obj_refcount[1] == 1i32
+    assert s.obj_elem_ptr[0] == 201i32 && s.obj_elem_ptr[2] == 203i32 && s.obj_elem_tag[2] == 9i32
+    assert s.obj_elem_ptr[16] == 301i32 && s.obj_elem_ptr[17] == 302i32 && s.obj_elem_tag[17] == 7i32
+    assert s.destroy_len == 0i32 && s.obj_destroyed[1] == false
+}
+
+test "wave15c FUN_002aff40 nested tagged elements recurse depth-first" {
+    let s = W15cCloneff40 {}
+    s.src_count_word[0] = 1i32
+    s.src_elem_tag[0] = 0x10i32
+    s.resolved_src[0] = 1i32
+    s.src_count_word[1] = 1i32
+    s.src_elem_tag[16] = 0x10i32
+    s.resolved_src[16] = 2i32
+    s.src_count_word[2] = 2i32
+    s.src_elem_ptr[32] = 701i32
+    s.src_elem_ptr[33] = 702i32
+    let r = clone_array_002aff40(mut s, 1i32)
+    assert r == 5000i32 && s.next_obj_slot == 3i32 && s.next_obj_id == 5003i32
+    assert s.obj_elem_ptr[0] == 5001i32 && s.obj_elem_ptr[16] == 5002i32
+    assert s.obj_elem_ptr[32] == 701i32 && s.obj_elem_ptr[33] == 702i32
+    assert s.obj_refcount[0] == 1i32 && s.obj_refcount[1] == 1i32 && s.obj_refcount[2] == 1i32
+    assert s.destroy_len == 0i32 && s.next_array_id == 6003i32
+}
+
+test "wave15c FUN_002aff40 zero count creates an empty clone" {
+    let s = W15cCloneff40 {}
+    s.src_count_word[0] = 0i32
+    let r = clone_array_002aff40(mut s, 1i32)
+    assert r == 5000i32 && s.obj_count[0] == 0i32 && s.obj_elem_ptr[0] == 0i32 && s.next_obj_id == 5001i32
+}

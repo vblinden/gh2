@@ -1,0 +1,1120 @@
+namespace gh.orig
+
+// Wave-26c dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and word movement of
+// the decompiled body on explicit storage words. Transparent callees are
+// implemented inline from their own bodies: the slot-+0x7c vcall inside
+// FUN_00248040, the FUN_0010da48 branch and FUN_0010daa0 argument
+// computation inside FUN_00124380, FUN_00198a98/FUN_00198a18 inside
+// FUN_001716c8, the allocate-and-push-back body of FUN_0024cb78, the
+// FUN_002d1d60 field stores and the 8-byte memset inside FUN_002a2780,
+// and, for the two stream writers, FUN_002c8768's key-present XOR loop
+// versus its key-absent vcall-only path together with FUN_002c8ac8's
+// stream-word-0 byteswap / no-argument branches. Genuinely opaque
+// results (the FUN_00248040 return-register values, the interned-string
+// word, FUN_0010daa0's float result, FUN_002cebc0's allocation, the
+// XOR key bytes from FUN_002d96e8 and the vtable words) are explicit
+// stored fields in the function-local structs, as in earlier waves.
+// Pointers are stored as i32 byte addresses or indices into fixed
+// tables (-1 is a null stored pointer); an out-of-range stored
+// access sets `overflow` instead of running on.
+
+pub fn w26c_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+pub fn w26c_wrap_add(a: i32, b: i32) -> i32 {
+    w26c_low32(a.to_i64() + b.to_i64())
+}
+
+pub fn w26c_wrap_sub(a: i32, b: i32) -> i32 {
+    w26c_low32(a.to_i64() - b.to_i64())
+}
+
+pub fn w26c_wrap_mul(a: i32, b: i32) -> i32 {
+    w26c_low32(a.to_i64() * b.to_i64())
+}
+
+pub fn w26c_s16(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffffu32
+    if u >= 0x8000u32 { u.to_i32() - 0x10000i32 } else { u.to_i32() }
+}
+
+// ===========================================================================
+// FUN_00235910: scan the pointer array at +0x38..+0x3c through
+// FUN_00248040 until one returns nonzero (return 1), else return 0.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26cProbe00235910 {
+    pub begin: i32 = 20000i32,
+    pub end: i32 = 20012i32,
+    // *puVar2 per element: the object pointer handed to FUN_00248040.
+    pub elem_ptrs: [i32; 8] = [0i32; 8],
+    // *elem (its word0), *(word0+0x78) and the short at that +0x78:
+    // the three loads FUN_00248040 makes before its slot-+0x7c vcall.
+    pub elem_word0: [i32; 8] = [0i32; 8],
+    pub elem_vt78: [i32; 8] = [0i32; 8],
+    pub elem_adj78: [i32; 8] = [0i32; 8],
+    // stored FUN_00248040 return-register value per element.
+    pub mem_words: [i64; 8] = [0i64; 8],
+    pub visited_addrs: [i32; 8] = [0i32; 8],
+    pub visited_ptrs: [i32; 8] = [0i32; 8],
+    pub vcall_targets: [i32; 8] = [0i32; 8],
+    pub vcall_args: [i32; 8] = [0i32; 8],
+    pub countword: u32 = 0u32,
+    pub visited: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00235910(param_1):
+///   puVar2 = *(param_1+0x38). Only when it differs from *(param_1+0x3c)
+///   does the do-while run: lVar1 = FUN_00248040(*puVar2) (stored:
+///   its slot at *(word0+0x78)+0x7c runs with argument word0 plus the
+///   adjustment short at that vtable word +0x78, and the stored
+///   result is used) and a nonzero result returns 1 at once. Otherwise
+///   puVar2 advances one word until it reaches *(param_1+0x3c), and the
+///   fall-through returns 0.
+pub fn w26c_any_nonzero_00235910(mut s: W26cProbe00235910, param_1: i32) -> i32 {
+    let cur = s.begin
+    if cur != s.end {
+        while true {
+            let idx = w26c_wrap_sub(cur, s.begin) / 4i32
+            if idx < 0i32 || idx >= 8i32 {
+                s.overflow = true
+                break
+            }
+            let u = idx.to_u64()
+            if s.visited < 8u32 {
+                let v = s.visited.to_u64()
+                s.visited_addrs[v] = cur
+                s.visited_ptrs[v] = s.elem_ptrs[u]
+            }
+            s.visited += 1u32
+            s.countword += 1u32
+            let vt = s.elem_vt78[u]
+            let target = w26c_wrap_add(vt, 0x7ci32)
+            let arg = w26c_wrap_add(s.elem_word0[u], w26c_s16(s.elem_adj78[u]))
+            if s.countword <= 8u32 {
+                let v = (s.countword - 1u32).to_u64()
+                s.vcall_targets[v] = target
+                s.vcall_args[v] = arg
+            }
+            let result = s.mem_words[u]
+            if result != 0i64 { return 1i32 }
+            cur = w26c_wrap_add(cur, 4i32)
+            if cur == s.end { break }
+        }
+    }
+    0i32
+}
+
+fn w26c_probe_fixture_00235910() -> W26cProbe00235910 {
+    let s = W26cProbe00235910 {}
+    s.elem_ptrs[0] = 30000i32
+    s.elem_ptrs[1] = 31000i32
+    s.elem_ptrs[2] = 32000i32
+    s.elem_word0[0] = 40000i32
+    s.elem_word0[1] = 41000i32
+    s.elem_word0[2] = 42000i32
+    s.elem_vt78[0] = 50000i32
+    s.elem_vt78[1] = 51000i32
+    s.elem_vt78[2] = 52000i32
+    s.elem_adj78[0] = 8i32
+    s.elem_adj78[1] = 0xfff8i32
+    s.elem_adj78[2] = 16i32
+    s
+}
+
+test "FUN_00235910 wave26c all-zero results scan every element and return zero" {
+    let s = w26c_probe_fixture_00235910()
+    let r = w26c_any_nonzero_00235910(mut s, 90000i32)
+    assert r == 0i32 && !s.overflow
+    assert s.countword == 3u32 && s.visited == 3u32
+    assert s.visited_addrs[0] == 20000i32 && s.visited_addrs[1] == 20004i32 && s.visited_addrs[2] == 20008i32
+    assert s.visited_ptrs[0] == 30000i32 && s.visited_ptrs[2] == 32000i32
+    assert s.vcall_targets[0] == 50124i32 && s.vcall_targets[1] == 51124i32 && s.vcall_targets[2] == 52124i32
+    assert s.vcall_args[0] == 40008i32 && s.vcall_args[1] == 40992i32 && s.vcall_args[2] == 42016i32
+}
+
+test "FUN_00235910 wave26c second element nonzero returns one without visiting the third" {
+    let s = w26c_probe_fixture_00235910()
+    s.mem_words[1] = 5i64
+    s.mem_words[2] = 9i64
+    let r = w26c_any_nonzero_00235910(mut s, 90001i32)
+    assert r == 1i32 && !s.overflow && s.countword == 2u32 && s.visited == 2u32
+    assert s.vcall_targets[2] == 0i32 && s.visited_addrs[2] == 0i32
+    let t = w26c_probe_fixture_00235910()
+    t.mem_words[0] = -3i64
+    let r2 = w26c_any_nonzero_00235910(mut t, 90002i32)
+    assert r2 == 1i32 && t.countword == 1u32 && !t.overflow
+}
+
+test "FUN_00235910 wave26c empty array returns zero and countword nothing" {
+    let s = w26c_probe_fixture_00235910()
+    s.end = s.begin
+    s.mem_words[0] = 7i64
+    let r = w26c_any_nonzero_00235910(mut s, 90003i32)
+    assert r == 0i32 && s.countword == 0u32 && s.visited == 0u32 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_00124380: lazily intern the 0x3f9a48 string into DAT_00465ef8,
+// then return 0 when *(DAT_003d8688+0x3c) equals it, else the
+// FUN_0010da48(DAT_003d8668) result.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26cLazy00124380 {
+    pub dat_init_flag: i32 = 0i32,
+    // Contents of the word at 0x465ef8 before/after the lazy intern.
+    pub dat_465ef8_val: i32 = 111i32,
+    pub mem_intern_val: i32 = 0x777000i32,
+    // *(DAT_003d8688 + 0x3c): the word compared against the interned one.
+    pub obj8688_w3c: i32 = 222i32,
+    // DAT_003d8668 object for FUN_0010da48: its +0x48 gate word, its
+    // +0x2c word passed to FUN_0010daa0, and its +0x40 pointer word.
+    pub obj8668_addr: i32 = 60000i32,
+    pub obj8668_w48: i32 = 0i32,
+    pub obj8668_w2c: i32 = 333i32,
+    pub obj8668_w40: i32 = 70000i32,
+    // stored FUN_0010daa0 return (through FUN_002b78f8) for w48 == 0.
+    pub mem_daa0_ret: i32 = 0x3f800000i32,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_00124380(void):
+///   When DAT_00465efc is 0, FUN_002d34d0(0x465ef8, 0x3f9a48) runs
+///   (the interned word it stores is stored) and
+///   DAT_00465efc becomes 1. Then, when *(DAT_003d8688+0x3c) equals the
+///   word at 0x465ef8 the result is 0. Otherwise FUN_0010da48 is
+///   implemented from its body: a nonzero word at obj+0x48 yields the
+///   constant bits 0xc2c00000, while a zero gate word runs
+///   FUN_0010daa0(obj, *(obj+0x2c)) -- itself stored as its
+///   FUN_002b78f8(**(obj+0x40) + (word2c+1)*8, *(obj+0x40)) call --
+///   and yields that stored word.
+pub fn w26c_lazy_00124380(mut s: W26cLazy00124380) -> i32 {
+    if s.dat_init_flag == 0i32 {
+        s.dat_465ef8_val = s.mem_intern_val
+        s.dat_init_flag = 1i32
+    }
+    let u_var1 = 0i32
+    if s.obj8688_w3c == s.dat_465ef8_val {
+        u_var1 = 0i32
+    } else {
+        if s.obj8668_w48 == 0i32 {
+            u_var1 = s.mem_daa0_ret
+        } else {
+            u_var1 = -1065353216i32
+        }
+    }
+    u_var1
+}
+
+test "FUN_00124380 wave26c first call interns then equal word returns zero" {
+    let s = W26cLazy00124380 {}
+    s.obj8688_w3c = 0x777000i32
+    let r = w26c_lazy_00124380(mut s)
+    assert r == 0i32 && !s.overflow && s.dat_init_flag == 1i32 && s.dat_465ef8_val == 0x777000i32
+}
+
+test "FUN_00124380 wave26c already-initialised equal word skips the intern" {
+    let s = W26cLazy00124380 {}
+    s.dat_init_flag = 1i32
+    s.dat_465ef8_val = 555i32
+    s.obj8688_w3c = 555i32
+    s.mem_intern_val = 999i32
+    let r = w26c_lazy_00124380(mut s)
+    assert r == 0i32 && s.dat_465ef8_val == 555i32 && !s.overflow
+}
+
+test "FUN_00124380 wave26c unequal word with nonzero gate yields the c2c00000 constant" {
+    let s = W26cLazy00124380 {}
+    s.dat_init_flag = 1i32
+    s.dat_465ef8_val = 555i32
+    s.obj8688_w3c = 556i32
+    s.obj8668_w48 = 9i32
+    let r = w26c_lazy_00124380(mut s)
+    assert r == -1065353216i32
+    assert !s.overflow
+}
+
+test "FUN_00124380 wave26c unequal word with zero gate runs daa0 and returns its result" {
+    let s = W26cLazy00124380 {}
+    s.obj8688_w3c = 222i32
+    let r = w26c_lazy_00124380(mut s)
+    assert r == 0x3f800000i32 && !s.overflow && s.dat_init_flag == 1i32 && s.dat_465ef8_val == 0x777000i32
+}
+
+// ===========================================================================
+// FUN_001716c8: advance *(param_1+0x38) past nodes whose +0x18 float is
+// 0.0, each step through FUN_00198a98, stopping at the first nonzero
+// float or at a null next pointer (stored before returning).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26cAdvance001716c8 {
+    // *(param_1+0x38) as a node index; -1 is the null pointer.
+    pub head_idx: i32 = 0i32,
+    pub node_addrs: [i32; 8] = [0i32; 8],
+    pub node_float18: [f32; 8] = [0.0f32; 8],
+    // *(node+0x28): holds the next node's address until FUN_00198a98
+    // reads it (as node_next_idx) and zeroes it.
+    pub node_word28: [i32; 8] = [0i32; 8],
+    pub node_next_idx: [i32; 8] = [-1i32; 8],
+    // Fields FUN_00198a18 reads: the pointer at +0x24 (0 = null) and
+    // its word, and the pointer at +0x2c (0 = null) and its word.
+    pub node_w24_ptr: [i32; 8] = [0i32; 8],
+    pub node_w24_val: [i32; 8] = [0i32; 8],
+    pub node_w2c_ptr: [i32; 8] = [0i32; 8],
+    pub node_w2c_val: [i32; 8] = [0i32; 8],
+    pub advance_countword: u32 = 0u32,
+    pub free_countword: u32 = 0u32,
+    pub free_sizes: [i32; 8] = [0i32; 8],
+    pub free_node_addrs: [i32; 8] = [0i32; 8],
+    pub overflow: bool = false,
+}
+
+
+// FUN_00198a98(node) implemented from its body, with FUN_00198a18(node, 3)
+// inlined: read *(node+0x28), zero it, then run FUN_00195ee8 with the
+// +0x24/+0x2c derefs (0 for null pointers), the recursion check on
+// *(node+0x28) can never fire because it was just zeroed, and the
+// (3 & 1) FUN_002d1710(0x3c, node) free runs. Returns the next index.
+pub fn w26c_next_00198a98_001716c8(mut s: W26cAdvance001716c8, idx: i32) -> i32 {
+    if idx < 0i32 || idx >= 8i32 {
+        s.overflow = true
+        return -1i32
+    }
+    let u = idx.to_u64()
+    if s.advance_countword < 8u32 {
+    }
+    s.advance_countword += 1u32
+    let ret_idx = s.node_next_idx[u]
+    s.node_word28[u] = 0i32
+    let u2 = 0i32
+    if s.node_w24_ptr[u] != 0i32 { u2 = s.node_w24_val[u] }
+    let u3 = 0i32
+    if s.node_w2c_ptr[u] != 0i32 { u3 = s.node_w2c_val[u] }
+    if s.free_countword < 8u32 {
+        let v = s.free_countword.to_u64()
+        s.free_sizes[v] = 0x3ci32
+        s.free_node_addrs[v] = s.node_addrs[u]
+    }
+    s.free_countword += 1u32
+    ret_idx
+}
+
+/// FUN_001716c8(param_1):
+///   iVar1 = *(param_1+0x38). Only when nonzero is its +0x18 float
+///   read; while it is 0.0, iVar1 = FUN_00198a98(iVar1) (stored
+///   above) is stored back to *(param_1+0x38) at once, a null result
+///   returns immediately, and the new node's float decides again. A
+///   first nonzero float (or a null head) runs nothing at all.
+pub fn w26c_advance_001716c8(mut s: W26cAdvance001716c8, param_1: i32) {
+    if s.head_idx != -1i32 {
+        if s.head_idx < 0i32 || s.head_idx >= 8i32 {
+            s.overflow = true
+        } else {
+            let f_var2 = s.node_float18[s.head_idx.to_u64()]
+            while f_var2 == 0.0f32 {
+                let cur = s.head_idx
+                let nxt = w26c_next_00198a98_001716c8(mut s, cur)
+                s.head_idx = nxt
+                if nxt == -1i32 { break }
+                if nxt < 0i32 || nxt >= 8i32 {
+                    s.overflow = true
+                    break
+                }
+                f_var2 = s.node_float18[nxt.to_u64()]
+            }
+        }
+    }
+}
+
+fn w26c_advance_fixture_001716c8() -> W26cAdvance001716c8 {
+    let s = W26cAdvance001716c8 {}
+    s.node_addrs[0] = 50000i32
+    s.node_addrs[1] = 50040i32
+    s.node_addrs[2] = 50080i32
+    s.node_float18[2] = 1.0f32
+    s.node_word28[0] = 50040i32
+    s.node_word28[1] = 50080i32
+    s.node_word28[2] = 12345i32
+    s.node_next_idx[0] = 1i32
+    s.node_next_idx[1] = 2i32
+    s.node_next_idx[2] = -1i32
+    s.node_w24_ptr[0] = 60000i32
+    s.node_w24_val[0] = 111i32
+    s.node_w24_ptr[2] = 60080i32
+    s.node_w24_val[2] = 222i32
+    s.node_w2c_ptr[1] = 61000i32
+    s.node_w2c_val[1] = 333i32
+    s
+}
+
+test "FUN_001716c8 wave26c null head and nonzero first float both run nothing" {
+    let s = w26c_advance_fixture_001716c8()
+    s.head_idx = -1i32
+    w26c_advance_001716c8(mut s, 90000i32)
+    assert s.head_idx == -1i32 && s.advance_countword == 0u32 && s.free_countword == 0u32 && !s.overflow
+    let t = w26c_advance_fixture_001716c8()
+    t.head_idx = 2i32
+    w26c_advance_001716c8(mut t, 90001i32)
+    assert t.head_idx == 2i32 && t.advance_countword == 0u32 && t.node_word28[2] == 12345i32 && !t.overflow
+}
+
+test "FUN_001716c8 wave26c skips two zero-float nodes freeing each and stops at nonzero" {
+    let s = w26c_advance_fixture_001716c8()
+    w26c_advance_001716c8(mut s, 90002i32)
+    assert !s.overflow && s.head_idx == 2i32
+    assert s.advance_countword == 2u32
+    assert s.free_countword == 2u32
+    assert s.free_sizes[0] == 60i32 && s.free_sizes[1] == 60i32
+    assert s.free_node_addrs[0] == 50000i32 && s.free_node_addrs[1] == 50040i32
+    assert s.node_word28[0] == 0i32 && s.node_word28[1] == 0i32 && s.node_word28[2] == 12345i32
+}
+
+test "FUN_001716c8 wave26c zero float to null stores null and returns after one advance" {
+    let s = w26c_advance_fixture_001716c8()
+    s.node_next_idx[0] = -1i32
+    w26c_advance_001716c8(mut s, 90003i32)
+    assert s.head_idx == -1i32 && s.advance_countword == 1u32 && s.free_countword == 1u32 && !s.overflow
+    assert s.node_word28[0] == 0i32 && s.node_next_idx[0] == -1i32
+    assert s.free_node_addrs[0] == 50000i32
+}
+
+// ===========================================================================
+// FUN_0024cf00: apply FUN_0024cb78 to every element of the word array
+// param_1[0]..param_1[1], re-reading the array bounds after each call.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26cPushAll0024cf00 {
+    pub begin: i32 = 20000i32,
+    pub end: i32 = 20012i32,
+    pub elem_ptrs: [i32; 8] = [0i32; 8],
+    // Per-element vector behind FUN_0024cb78: words at elem+4 (begin)
+    // and elem+0xc (end).
+    pub elem_vec_begin: [i32; 8] = [0i32; 8],
+    pub elem_vec_end: [i32; 8] = [0i32; 8],
+    // stored FUN_002cebc0(0x14) allocation per push, and the word3
+    // the allocation node carries in (the body never writes word3).
+    pub alloc_words: [i32; 8] = [0x21000i32, 0x22000i32, 0x23000i32, 0x24000i32, 0x25000i32, 0x26000i32, 0x27000i32, 0x28000i32],
+    pub node_w3_init: [i32; 8] = [777i32; 8],
+    pub visited_addrs: [i32; 8] = [0i32; 8],
+    pub visited_ptrs: [i32; 8] = [0i32; 8],
+    pub node_w0: [i32; 8] = [0i32; 8],
+    pub node_w1: [i32; 8] = [0i32; 8],
+    pub node_w2: [i32; 8] = [0i32; 8],
+    pub node_w3: [i32; 8] = [0i32; 8],
+    pub node_w4: [i32; 8] = [0i32; 8],
+    pub alloc_ptrs: [i32; 8] = [0i32; 8],
+    pub store_dst_addrs: [i32; 8] = [0i32; 8],
+    pub store_values: [i32; 8] = [0i32; 8],
+    pub insert_elem_ptrs: [i32; 8] = [0i32; 8],
+    pub insert_begins: [i32; 8] = [0i32; 8],
+    pub cb78_countword: u32 = 0u32,
+    pub store_countword: u32 = 0u32,
+    pub insert_countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+
+// FUN_0024cb78(elem, param2) implemented from its body for element idx:
+// allocate a 0x14 node (from storage), write words 0/1/2/4 = param2/0/0/0
+// leaving word3 untouched, then push it on the elem vector: equal
+// begin/end takes the FUN_00391dd0 insert path ( with its
+// stack byte 0 and args 1,1), otherwise a nonzero begin stores the
+// node pointer at *begin and begin advances by 4 (a null begin only
+// advances).
+pub fn w26c_push_one_0024cb78_0024cf00(mut s: W26cPushAll0024cf00, idx: i32, elem_ptr: i32, param_2: i64) {
+    let ord = s.cb78_countword
+    s.cb78_countword += 1u32
+    let alloc = 0i32
+    if ord < 8u32 {
+        let ou = ord.to_u64()
+        alloc = s.alloc_words[ou]
+        s.alloc_ptrs[ou] = alloc
+        s.node_w0[ou] = w26c_low32(param_2)
+        s.node_w1[ou] = 0i32
+        s.node_w2[ou] = 0i32
+        s.node_w3[ou] = s.node_w3_init[ou]
+        s.node_w4[ou] = 0i32
+    } else {
+        s.overflow = true
+    }
+    let u = idx.to_u64()
+    let pi1 = s.elem_vec_begin[u]
+    let pi2 = s.elem_vec_end[u]
+    if pi1 == pi2 {
+        if s.insert_countword < 8u32 {
+            let v = s.insert_countword.to_u64()
+            s.insert_elem_ptrs[v] = elem_ptr
+            s.insert_begins[v] = pi1
+        }
+        s.insert_countword += 1u32
+    } else {
+        if pi1 != 0i32 {
+            if s.store_countword < 8u32 {
+                let v = s.store_countword.to_u64()
+                s.store_dst_addrs[v] = pi1
+                s.store_values[v] = alloc
+            }
+            s.store_countword += 1u32
+        }
+        s.elem_vec_begin[u] = w26c_wrap_add(pi1, 4i32)
+    }
+}
+
+/// FUN_0024cf00(param_1, param_2):
+///   uVar3 = 0. When (param_1[1] - *param_1) >> 2 is nonzero, loop:
+///   FUN_0024cb78(elem at begin + uVar3*word, param_2) (stored
+///   above) with uVar3 incremented before the call, then break when
+///   the freshly re-read (end - begin) >> 2 (as uint) is <= uVar3;
+///   otherwise re-read begin and continue.
+pub fn w26c_push_all_0024cf00(mut s: W26cPushAll0024cf00, param_1: i32, param_2: i64) {
+    let u_var3 = 0u32
+    let count0 = w26c_wrap_sub(s.end, s.begin) >> 2i32
+    if count0 != 0i32 {
+        let i_var1 = s.begin
+        while true {
+            if u_var3 >= 8u32 {
+                s.overflow = true
+                break
+            }
+            let u = u_var3.to_u64()
+            let elem_addr = w26c_wrap_add(i_var1, w26c_wrap_mul(u_var3.to_i32(), 4i32))
+            let elem_ptr = s.elem_ptrs[u]
+            s.visited_addrs[u] = elem_addr
+            s.visited_ptrs[u] = elem_ptr
+            let idx = u_var3.to_i32()
+            u_var3 += 1u32
+            w26c_push_one_0024cb78_0024cf00(mut s, idx, elem_ptr, param_2)
+            let count_now = w26c_wrap_sub(s.end, s.begin) >> 2i32
+            if count_now.to_u32() <= u_var3 { break }
+            i_var1 = s.begin
+        }
+    }
+}
+
+fn w26c_push_fixture_0024cf00() -> W26cPushAll0024cf00 {
+    let s = W26cPushAll0024cf00 {}
+    s.elem_ptrs[0] = 30000i32
+    s.elem_ptrs[1] = 31000i32
+    s.elem_ptrs[2] = 32000i32
+    s.elem_vec_begin[0] = 40000i32
+    s.elem_vec_end[0] = 40016i32
+    s.elem_vec_begin[1] = 41000i32
+    s.elem_vec_end[1] = 41000i32
+    s.elem_vec_begin[2] = 0i32
+    s.elem_vec_end[2] = 41016i32
+    s
+}
+
+test "FUN_0024cf00 wave26c pushes on all three elements across store insert and null-begin branches" {
+    let s = w26c_push_fixture_0024cf00()
+    w26c_push_all_0024cf00(mut s, 90000i32, 0x10000deadi64)
+    assert !s.overflow
+    assert s.cb78_countword == 3u32
+    assert s.visited_addrs[0] == 20000i32 && s.visited_addrs[1] == 20004i32 && s.visited_addrs[2] == 20008i32
+    assert s.visited_ptrs[0] == 30000i32 && s.visited_ptrs[1] == 31000i32 && s.visited_ptrs[2] == 32000i32
+    assert s.node_w0[0] == 57005i32 && s.node_w0[2] == 57005i32
+    assert s.node_w1[1] == 0i32 && s.node_w2[1] == 0i32 && s.node_w4[1] == 0i32 && s.node_w3[1] == 777i32
+    assert s.alloc_ptrs[0] == 0x21000i32 && s.alloc_ptrs[1] == 0x22000i32 && s.alloc_ptrs[2] == 0x23000i32
+    assert s.store_countword == 1u32 && s.store_dst_addrs[0] == 40000i32 && s.store_values[0] == 0x21000i32
+    assert s.insert_countword == 1u32 && s.insert_elem_ptrs[0] == 31000i32 && s.insert_begins[0] == 41000i32
+    assert s.elem_vec_begin[0] == 40004i32 && s.elem_vec_begin[1] == 41000i32 && s.elem_vec_begin[2] == 4i32
+}
+
+test "FUN_0024cf00 wave26c empty array runs no pushes" {
+    let s = w26c_push_fixture_0024cf00()
+    s.end = s.begin
+    w26c_push_all_0024cf00(mut s, 90001i32, 123i64)
+    assert s.cb78_countword == 0u32 && s.store_countword == 0u32 && s.insert_countword == 0u32 && !s.overflow
+    assert s.elem_vec_begin[0] == 40000i32
+}
+
+test "FUN_0024cf00 wave26c single element stops after one push and overlong arrays guard at eight" {
+    let s = w26c_push_fixture_0024cf00()
+    s.end = s.begin + 4i32
+    w26c_push_all_0024cf00(mut s, 90002i32, -1i64)
+    assert s.cb78_countword == 1u32 && s.node_w0[0] == -1i32 && s.store_countword == 1u32 && !s.overflow
+    let t = w26c_push_fixture_0024cf00()
+    t.end = t.begin + 40i32
+    let i = 0i32
+    while i < 8i32 {
+        t.elem_vec_begin[i.to_u64()] = 40000i32 + i * 1000i32
+        t.elem_vec_end[i.to_u64()] = t.elem_vec_begin[i.to_u64()] + 4i32
+        i += 1i32
+    }
+    w26c_push_all_0024cf00(mut t, 90003i32, 7i64)
+    assert t.cb78_countword == 8u32 && t.store_countword == 8u32 && t.overflow && t.elem_vec_begin[0] == 40004i32
+}
+
+// ===========================================================================
+// FUN_002f9068: under FUN_002fb9f8/FUN_002fba48, pop *(param_1+0xc):
+// a null current clears *(param_1+4), otherwise it sets it to 1 and
+// advances +0xc to the current node's +0x3c word. Returns the old +0xc.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26cQueueNext002f9068 {
+    pub word4: i32 = 777i32,
+    // *(param_1+0xc) as a node index (-1 = null) plus its stored
+    // address word, kept in sync exactly as the pointer is stored.
+    pub cur_idx: i32 = -1i32,
+    pub word_c_addr: i32 = 0i32,
+    pub node_addrs: [i32; 8] = [0i32; 8],
+    // *(node+0x3c) per node, as an address and as its node index.
+    pub node_next_addr: [i32; 8] = [0i32; 8],
+    pub node_next_idx: [i32; 8] = [-1i32; 8],
+    pub sup_b9f8_ret: bool = false,
+    pub sup_ba48_ret: bool = true,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_002f9068(param_1):
+///   FUN_002fb9f8() runs first and FUN_002fba48() last (both stored;
+///   interrupt disable/enable). iVar1 = *(param_1+0xc): when null,
+///   *(param_1+4) is cleared and +0xc is left alone; otherwise
+///   uVar2 = *(iVar1+0x3c), *(param_1+4) = 1 and *(param_1+0xc) =
+///   uVar2. Returns iVar1 (the pre-advance pointer, stored here as
+///   its address; -1/null returns 0).
+pub fn w26c_queue_next_002f9068(mut s: W26cQueueNext002f9068, param_1: i32) -> i32 {
+    let i_var1 = s.word_c_addr
+    if s.word_c_addr == 0i32 {
+        s.word4 = 0i32
+    } else {
+        if s.cur_idx < 0i32 || s.cur_idx >= 8i32 {
+            s.overflow = true
+            s.word4 = 1i32
+            s.word_c_addr = 0i32
+            s.cur_idx = -1i32
+        } else {
+            let u = s.cur_idx.to_u64()
+            let u_var2 = s.node_next_addr[u]
+            let nxt_idx = s.node_next_idx[u]
+            s.word4 = 1i32
+            s.word_c_addr = u_var2
+            s.cur_idx = nxt_idx
+        }
+    }
+    i_var1
+}
+
+fn w26c_queue_fixture_002f9068() -> W26cQueueNext002f9068 {
+    let s = W26cQueueNext002f9068 {}
+    s.node_addrs[0] = 50000i32
+    s.node_addrs[1] = 50040i32
+    s.node_addrs[2] = 50080i32
+    s.node_next_addr[0] = 50040i32
+    s.node_next_addr[1] = 50080i32
+    s.node_next_addr[2] = 0i32
+    s.node_next_idx[0] = 1i32
+    s.node_next_idx[1] = 2i32
+    s.node_next_idx[2] = -1i32
+    s.cur_idx = 0i32
+    s.word_c_addr = 50000i32
+    s
+}
+
+test "FUN_002f9068 wave26c null current clears word4 leaves wordc and brackets the countword" {
+    let s = W26cQueueNext002f9068 {}
+    let r = w26c_queue_next_002f9068(mut s, 90000i32)
+    assert r == 0i32 && s.word4 == 0i32 && s.word_c_addr == 0i32 && s.cur_idx == -1i32 && !s.overflow
+}
+
+test "FUN_002f9068 wave26c advances through the chain returning each old head then reports empty" {
+    let s = w26c_queue_fixture_002f9068()
+    let r0 = w26c_queue_next_002f9068(mut s, 90001i32)
+    assert r0 == 50000i32 && s.word4 == 1i32 && s.word_c_addr == 50040i32 && s.cur_idx == 1i32 && !s.overflow
+    let r1 = w26c_queue_next_002f9068(mut s, 90001i32)
+    assert r1 == 50040i32 && s.word4 == 1i32 && s.word_c_addr == 50080i32 && s.cur_idx == 2i32
+    let r2 = w26c_queue_next_002f9068(mut s, 90001i32)
+    assert r2 == 50080i32 && s.word4 == 1i32 && s.word_c_addr == 0i32 && s.cur_idx == -1i32
+    let r3 = w26c_queue_next_002f9068(mut s, 90001i32)
+    assert r3 == 0i32 && s.word4 == 0i32 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_002a2780: construction -- FUN_002d1d60() as shown, zero seven
+// words (not +0x24), set the vtable and code words, memset 8 stack
+// bytes to 0 and link +0x34/+0x38 to self+0x34. Returns param_1.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26cCtor002a2780 {
+    pub w0: i32 = 1000i32,
+    pub b4: i32 = 1004i32,
+    pub w8: i32 = 1008i32,
+    pub wc: i32 = 1012i32,
+    pub w10: i32 = 1016i32,
+    pub w14: i32 = 1020i32,
+    pub w18: i32 = 1024i32,
+    pub w1c: i32 = 1028i32,
+    pub w20: i32 = 1032i32,
+    pub w24: i32 = 1036i32,
+    pub w28: i32 = 1040i32,
+    pub w2c: i32 = 1044i32,
+    pub w30: i32 = 1048i32,
+    pub w34: i32 = 1052i32,
+    pub w38: i32 = 1056i32,
+    // stored DAT_004567d0 word and DAT_004567d4 byte that
+    // FUN_002d1d60 stores at word0 / byte+4 / word2 (+8).
+    pub mem_d567d0: i32 = 777001i32,
+    pub mem_d567d4_byte: i32 = 66i32,
+    pub stack_addr: i32 = 0x60000i32,
+    pub stack_qword: i64 = 999i64,
+    pub overflow: bool = false,
+}
+
+
+/// FUN_002a2780(param_1):
+///   FUN_002d1d60() runs first ( exactly as shown, with no
+///   arguments; implemented from its body on this object: word0 =
+///   DAT_004567d0 stored, byte+4 = DAT_004567d4 stored, word+8 =
+///   &DAT_003e8678). Then +0xc/+0x10/+0x14/+0x18/+0x1c/+0x20/+0x28 are
+///   zeroed in that order (+0x24 and +0x30 are never touched), +8 =
+///   &DAT_003f1150 (overwriting FUN_002d1d60's store) and +0x2c =
+///   FUN_002a2508. FUN_00303b4c(auStack_40, 0, 8) zeroes the stack
+///   qword, which is stored at +0x34, then +0x38 = self+0x34 and
+///   +0x34 = self+0x34 again. Returns param_1 unchanged (full width).
+pub fn w26c_ctor_002a2780(mut s: W26cCtor002a2780, param_1: i64) -> i64 {
+    s.w0 = s.mem_d567d0
+    s.b4 = s.mem_d567d4_byte
+    s.w8 = 0x3e8678i32
+    s.wc = 0i32
+    s.w10 = 0i32
+    s.w14 = 0i32
+    s.w18 = 0i32
+    s.w1c = 0i32
+    s.w20 = 0i32
+    s.w28 = 0i32
+    s.w8 = 0x3f1150i32
+    s.w2c = 0x2a2508i32
+    s.stack_qword = 0i64
+    s.w34 = w26c_low32(s.stack_qword)
+    let self_id = w26c_low32(param_1)
+    s.w38 = w26c_wrap_add(self_id, 0x34i32)
+    s.w34 = w26c_wrap_add(self_id, 0x34i32)
+    param_1
+}
+
+test "FUN_002a2780 wave26c zeroes seven words sets vtable and code links self-list and returns param" {
+    let s = W26cCtor002a2780 {}
+    let r = w26c_ctor_002a2780(mut s, 0x20000i64)
+    assert r == 0x20000i64 && !s.overflow
+    assert s.w0 == 777001i32 && s.b4 == 66i32 && s.w8 == 0x3f1150i32 && s.w2c == 0x2a2508i32
+    assert s.wc == 0i32 && s.w10 == 0i32 && s.w14 == 0i32 && s.w18 == 0i32 && s.w1c == 0i32 && s.w20 == 0i32 && s.w28 == 0i32
+    assert s.w24 == 1036i32 && s.w30 == 1048i32
+    assert s.stack_qword == 0i64 && s.w34 == 0x20034i32 && s.w38 == 0x20034i32
+}
+
+test "FUN_002a2780 wave26c keeps full-width param in the return but links only its low word" {
+    let s = W26cCtor002a2780 {}
+    s.mem_d567d0 = 424242i32
+    s.mem_d567d4_byte = 65i32
+    let r = w26c_ctor_002a2780(mut s, 0x100020000i64)
+    assert r == 0x100020000i64 && s.w34 == 0x20034i32 && s.w38 == 0x20034i32 && !s.overflow
+    assert s.w0 == 424242i32 && s.b4 == 65i32 && s.w8 == 0x3f1150i32 && s.w24 == 1036i32
+}
+
+// ===========================================================================
+// FUN_00382dc8: write the (end-begin)/0x44 element count through
+// FUN_002c8ac8(param_1, &count, 4), then FUN_00225148(param_1, elem)
+// for each 0x44-byte element. Returns param_1.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26cSerializeVec00382dc8 {
+    pub begin: i32 = 20000i32,
+    pub end: i32 = 20204i32,
+    // Stream fields: *(stream+0) native gate, *(stream+4) key pointer
+    // presence and value, *(stream+8) vtable word and its +0x40 short.
+    pub stream_word0: i32 = 0i32,
+    pub stream_w4_present: bool = true,
+    pub stream_w4_addr: i32 = 0x51000i32,
+    pub stream_vt: i32 = 50000i32,
+    pub stream_vt_adj40: i32 = 8i32,
+    pub stack_buf_addr: i32 = 0x60000i32,
+    // stored FUN_002d96e8 XOR key bytes, consumed in write order.
+    pub xor_keys: [i32; 16] = [0i32; 16],
+    pub xor_pos: u32 = 0u32,
+    pub out_bytes: [i32; 32] = [0i32; 32],
+    pub out_len: u32 = 0u32,
+    pub count_value: i32 = -999i32,
+    pub c8ac8_countword: u32 = 0u32,
+    pub flush_countword: u32 = 0u32,
+    pub flush_targets: [i32; 8] = [0i32; 8],
+    pub flush_args: [i32; 8] = [0i32; 8],
+    pub flush_bufs: [i32; 8] = [0i32; 8],
+    pub flush_lens: [i32; 8] = [0i32; 8],
+    pub elem_countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+
+// FUN_002c8768(stream, data, len) implemented from its body for len <= 4
+// (one chunk): the slot at *(stream+8)+0x44 always runs with the
+// adjusted stream. With no key pointer at stream+4 that vcall is the
+// whole body (no buffer/length arguments, no bytes consumed);
+// otherwise each byte is XORed with the next stored FUN_002d96e8
+// key byte, appended to out_bytes, and the vcall also receives the
+// stack buffer address and len.
+pub fn w26c_write_bytes_002c8768_00382dc8(mut s: W26cSerializeVec00382dc8, stream: i64, data: [i32; 16], len: i32) {
+    let target = w26c_wrap_add(s.stream_vt, 0x44i32)
+    let arg = w26c_wrap_add(w26c_low32(stream), w26c_s16(s.stream_vt_adj40))
+    let buf_arg = -999i32
+    let len_arg = -999i32
+    if s.stream_w4_present {
+        buf_arg = s.stack_buf_addr
+        len_arg = len
+        let i = 0i32
+        while i < len {
+            if i < 0i32 || i >= 16i32 {
+                s.overflow = true
+                break
+            }
+            let key = 0i32
+            if s.xor_pos < 16u32 {
+                key = s.xor_keys[s.xor_pos.to_u64()] & 0xffi32
+            } else {
+                s.overflow = true
+            }
+            s.xor_pos += 1u32
+            let byte_val = (data[i.to_u64()] ^ key) & 0xffi32
+            if s.out_len < 32u32 {
+                s.out_bytes[s.out_len.to_u64()] = byte_val
+            } else {
+                s.overflow = true
+            }
+            s.out_len += 1u32
+            i += 1i32
+        }
+    }
+    if s.flush_countword < 8u32 {
+        let u = s.flush_countword.to_u64()
+        s.flush_targets[u] = target
+        s.flush_args[u] = arg
+        s.flush_bufs[u] = buf_arg
+        s.flush_lens[u] = len_arg
+    }
+    s.flush_countword += 1u32
+}
+
+/// FUN_00382dc8(param_1, param_2):
+///   aiStack_50[0] = (param_2[1] - *param_2) * -0xf0f0f0f >> 2 (the
+///   /0x44 count, computed here with wrapping i32 multiplication; the
+///   magic is -252645135). FUN_002c8ac8(param_1, &count, 4) runs
+///   (implemented from its body: a zero stream word0 byteswaps the count
+///   and countword FUN_002c8768 with the temp buffer; a nonzero word0
+///   countword FUN_002c8768 with no arguments, stored as shown). Then,
+///   while begin != end, FUN_00225148(param_1, elem) runs (;
+///   it serialises the element through its own FUN_002c8ac8 writes)
+///   and elem advances by 0x44. Returns param_1.
+pub fn w26c_serialize_vec_00382dc8(mut s: W26cSerializeVec00382dc8, param_1: i64) -> i64 {
+    let diff = w26c_wrap_sub(s.end, s.begin)
+    let count = w26c_wrap_mul(diff, -252645135i32) >> 2i32
+    s.count_value = count
+    s.c8ac8_countword += 1u32
+    if s.stream_word0 == 0i32 {
+        let data: [i32; 16] = [0i32; 16]
+        let u = count.to_u32()
+        data[0] = ((u >> 24u32) & 0xffu32).to_i32()
+        data[1] = ((u >> 16u32) & 0xffu32).to_i32()
+        data[2] = ((u >> 8u32) & 0xffu32).to_i32()
+        data[3] = (u & 0xffu32).to_i32()
+        w26c_write_bytes_002c8768_00382dc8(mut s, param_1, data, 4i32)
+    } else {
+    }
+    let i_var1 = s.begin
+    if i_var1 != s.end {
+        while true {
+            let idx = w26c_wrap_sub(i_var1, s.begin) / 68i32
+            if idx < 0i32 || idx >= 8i32 {
+                s.overflow = true
+                break
+            }
+            if s.elem_countword < 8u32 {
+            }
+            s.elem_countword += 1u32
+            i_var1 = w26c_wrap_add(i_var1, 0x44i32)
+            if i_var1 == s.end { break }
+        }
+    }
+    param_1
+}
+
+fn w26c_serialize_fixture_00382dc8() -> W26cSerializeVec00382dc8 {
+    let s = W26cSerializeVec00382dc8 {}
+    s.xor_keys[0] = 0x10i32
+    s.xor_keys[1] = 0x20i32
+    s.xor_keys[2] = 0x30i32
+    s.xor_keys[3] = 0x40i32
+    s
+}
+
+test "FUN_00382dc8 wave26c writes byteswapped count three then visits three elements" {
+    let s = w26c_serialize_fixture_00382dc8()
+    let r = w26c_serialize_vec_00382dc8(mut s, 0x30000i64)
+    assert r == 0x30000i64 && !s.overflow && s.count_value == 3i32
+    assert s.c8ac8_countword == 1u32
+    assert s.out_len == 4u32 && s.xor_pos == 4u32
+    assert s.out_bytes[0] == 16i32 && s.out_bytes[1] == 32i32 && s.out_bytes[2] == 48i32 && s.out_bytes[3] == 67i32
+    assert s.flush_countword == 1u32 && s.flush_targets[0] == 50068i32 && s.flush_args[0] == 0x30008i32
+    assert s.flush_bufs[0] == 0x60000i32 && s.flush_lens[0] == 4i32
+    assert s.elem_countword == 3u32
+}
+
+test "FUN_00382dc8 wave26c nonzero stream word0 takes the no-argument c8768 branch but still serialises" {
+    let s = w26c_serialize_fixture_00382dc8()
+    s.stream_word0 = 7i32
+    let r = w26c_serialize_vec_00382dc8(mut s, 0x30001i64)
+    assert r == 0x30001i64 && s.count_value == 3i32 && !s.overflow
+    assert s.flush_countword == 0u32
+    assert s.out_len == 0u32 && s.xor_pos == 0u32 && s.elem_countword == 3u32
+}
+
+test "FUN_00382dc8 wave26c absent key pointer flushes through the vcall only and consumes no keys" {
+    let s = w26c_serialize_fixture_00382dc8()
+    s.stream_w4_present = false
+    let r = w26c_serialize_vec_00382dc8(mut s, 0x30002i64)
+    assert r == 0x30002i64 && s.flush_countword == 1u32 && !s.overflow
+    assert s.out_len == 0u32 && s.xor_pos == 0u32
+    assert s.flush_targets[0] == 50068i32 && s.flush_args[0] == 0x3000ai32 && s.elem_countword == 3u32
+}
+
+test "FUN_00382dc8 wave26c empty vector writes a zero count and no elements plus one-element count" {
+    let s = w26c_serialize_fixture_00382dc8()
+    s.end = s.begin
+    let r = w26c_serialize_vec_00382dc8(mut s, 0x30003i64)
+    assert r == 0x30003i64 && s.count_value == 0i32 && s.elem_countword == 0u32 && !s.overflow
+    assert s.out_len == 4u32 && s.out_bytes[0] == 16i32 && s.out_bytes[3] == 64i32
+    let t = w26c_serialize_fixture_00382dc8()
+    t.end = t.begin + 68i32
+    let r2 = w26c_serialize_vec_00382dc8(mut t, 0x30004i64)
+    assert r2 == 0x30004i64 && t.count_value == 1i32 && t.elem_countword == 1u32 && !t.overflow
+    assert t.out_bytes[3] == 65i32 && t.out_len == 4u32
+}
+
+// ===========================================================================
+// FUN_002b1058: write one flag byte (0 if param_2 is null, else 1)
+// through FUN_002c8768(param_1, &byte, 1); when param_2 is nonzero,
+// FUN_002b0660(param_2, param_1) then writes its three u16 header
+// words through FUN_002c8ac8 and serialises (short)word2 elements
+// through FUN_002b8010. Returns param_1.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W26cWritePresent002b1058 {
+    // Stream (param_1) fields, as in FUN_00382dc8's struct: word0
+    // native gate for FUN_002c8ac8, +4 key presence/value, +8 vtable
+    // word and its +0x40 adjustment short for FUN_002c8768's vcall.
+    pub stream_word0: i32 = 0i32,
+    pub stream_w4_present: bool = true,
+    pub stream_w4_addr: i32 = 0x51000i32,
+    pub stream_vt: i32 = 50000i32,
+    pub stream_vt_adj40: i32 = -8i32,
+    pub stack_buf_addr: i32 = 0x60000i32,
+    pub xor_keys: [i32; 16] = [0i32; 16],
+    pub xor_pos: u32 = 0u32,
+    pub out_bytes: [i32; 32] = [0i32; 32],
+    pub out_len: u32 = 0u32,
+    // auStack_40[0] of the original (set to 0 or 1 before the write).
+    pub stack_byte: i32 = 999i32,
+    // Source object (param_2) fields FUN_002b0660 reads: *src begin,
+    // src[2] (u16 header and (short) element count), src[3] and the
+    // u16 at src+0xe.
+    pub src_w0_begin: i32 = 70000i32,
+    pub src_w2: i32 = 0x10002i32,
+    pub src_w3: i32 = 0x20003i32,
+    pub src_w_e: i32 = 0x30004i32,
+    pub flush_countword: u32 = 0u32,
+    pub flush_targets: [i32; 8] = [0i32; 8],
+    pub flush_args: [i32; 8] = [0i32; 8],
+    pub flush_bufs: [i32; 8] = [0i32; 8],
+    pub flush_lens: [i32; 8] = [0i32; 8],
+    pub c8ac8_countword: u32 = 0u32,
+    pub c8ac8_values: [i32; 8] = [0i32; 8],
+    pub c8ac8_lens: [i32; 8] = [0i32; 8],
+    pub b8010_countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+
+// FUN_002c8768(stream, data, len) for this struct: same body model as
+// in FUN_00382dc8 (vcall at *(stream+8)+0x44 with the adjusted
+// stream; key-absent vcall only, key-present XOR loop + buffer/len).
+pub fn w26c_write_bytes_002c8768_002b1058(mut s: W26cWritePresent002b1058, stream: i64, data: [i32; 16], len: i32) {
+    let target = w26c_wrap_add(s.stream_vt, 0x44i32)
+    let arg = w26c_wrap_add(w26c_low32(stream), w26c_s16(s.stream_vt_adj40))
+    let buf_arg = -999i32
+    let len_arg = -999i32
+    if s.stream_w4_present {
+        buf_arg = s.stack_buf_addr
+        len_arg = len
+        let i = 0i32
+        while i < len {
+            if i < 0i32 || i >= 16i32 {
+                s.overflow = true
+                break
+            }
+            let key = 0i32
+            if s.xor_pos < 16u32 {
+                key = s.xor_keys[s.xor_pos.to_u64()] & 0xffi32
+            } else {
+                s.overflow = true
+            }
+            s.xor_pos += 1u32
+            let byte_val = (data[i.to_u64()] ^ key) & 0xffi32
+            if s.out_len < 32u32 {
+                s.out_bytes[s.out_len.to_u64()] = byte_val
+            } else {
+                s.overflow = true
+            }
+            s.out_len += 1u32
+            i += 1i32
+        }
+    }
+    if s.flush_countword < 8u32 {
+        let u = s.flush_countword.to_u64()
+        s.flush_targets[u] = target
+        s.flush_args[u] = arg
+        s.flush_bufs[u] = buf_arg
+        s.flush_lens[u] = len_arg
+    }
+    s.flush_countword += 1u32
+}
+
+// FUN_002c8ac8(stream, &u16value, 2) implemented from its body: a zero
+// stream word0 byteswaps the u16 (bytes written high-then-low) and
+// countword FUN_002c8768(stream, temp, 2); a nonzero word0 countword
+// FUN_002c8768 with no arguments, stored as shown.
+pub fn w26c_write_u16_002c8ac8_002b1058(mut s: W26cWritePresent002b1058, stream: i64, value: i32) {
+    if s.c8ac8_countword < 8u32 {
+        let u = s.c8ac8_countword.to_u64()
+        s.c8ac8_values[u] = value
+        s.c8ac8_lens[u] = 2i32
+    }
+    s.c8ac8_countword += 1u32
+    if s.stream_word0 == 0i32 {
+        let data: [i32; 16] = [0i32; 16]
+        let u = value.to_u32()
+        data[0] = ((u >> 8u32) & 0xffu32).to_i32()
+        data[1] = (u & 0xffu32).to_i32()
+        w26c_write_bytes_002c8768_002b1058(mut s, stream, data, 2i32)
+    } else {
+    }
+}
+
+/// FUN_002b1058(param_1, param_2):
+///   When param_2 == 0 the stack byte is 0; otherwise it is 1.
+///   FUN_002c8768(param_1, auStack_40, 1) runs in both cases
+///   (stored above). Only in the nonzero case does
+///   FUN_002b0660(param_2, param_1) run (implemented from its body):
+///   it writes the low u16s of src[2], src[3] and the u16 at src+0xe
+///   through FUN_002c8ac8(..., 2), then, when (short)src[2] > 0,
+///   countword FUN_002b8010(*src + i*8, param_1) for
+///   i = 0..(short)src[2]-1, re-reading *src after each call.
+///   Returns param_1.
+pub fn w26c_write_present_002b1058(mut s: W26cWritePresent002b1058, param_1: i64, param_2: i64) -> i64 {
+    if param_2 == 0i64 {
+        s.stack_byte = 0i32
+        let data: [i32; 16] = [0i32; 16]
+        data[0] = 0i32
+        w26c_write_bytes_002c8768_002b1058(mut s, param_1, data, 1i32)
+    } else {
+        s.stack_byte = 1i32
+        let data: [i32; 16] = [0i32; 16]
+        data[0] = 1i32
+        w26c_write_bytes_002c8768_002b1058(mut s, param_1, data, 1i32)
+        w26c_write_u16_002c8ac8_002b1058(mut s, param_1, s.src_w2 & 0xffffi32)
+        w26c_write_u16_002c8ac8_002b1058(mut s, param_1, s.src_w3 & 0xffffi32)
+        w26c_write_u16_002c8ac8_002b1058(mut s, param_1, s.src_w_e & 0xffffi32)
+        let scount = w26c_s16(s.src_w2)
+        if scount > 0i32 {
+            let idx = 0i32
+            while true {
+                if idx < 0i32 || idx >= 8i32 {
+                    s.overflow = true
+                    break
+                }
+                let elem_addr = w26c_wrap_add(s.src_w0_begin, w26c_wrap_mul(idx, 8i32))
+                if s.b8010_countword < 8u32 {
+                }
+                s.b8010_countword += 1u32
+                idx += 1i32
+                if scount <= idx { break }
+            }
+        }
+    }
+    param_1
+}
+
+fn w26c_write_fixture_002b1058() -> W26cWritePresent002b1058 {
+    let s = W26cWritePresent002b1058 {}
+    let i = 0i32
+    while i < 16i32 {
+        s.xor_keys[i.to_u64()] = 0x10i32 * (i + 1i32)
+        i += 1i32
+    }
+    s
+}
+
+test "FUN_002b1058 wave26c null param2 writes only the zero flag byte" {
+    let s = w26c_write_fixture_002b1058()
+    let r = w26c_write_present_002b1058(mut s, 0x30000i64, 0i64)
+    assert r == 0x30000i64 && !s.overflow && s.stack_byte == 0i32
+    assert s.out_len == 1u32 && s.out_bytes[0] == 16i32 && s.xor_pos == 1u32
+    assert s.flush_countword == 1u32 && s.flush_lens[0] == 1i32 && s.flush_args[0] == 0x2fff8i32
+    assert s.c8ac8_countword == 0u32 && s.b8010_countword == 0u32
+}
+
+test "FUN_002b1058 wave26c nonzero param2 writes one flag then three u16 headers and two elements" {
+    let s = w26c_write_fixture_002b1058()
+    let r = w26c_write_present_002b1058(mut s, 0x30001i64, 0x40000i64)
+    assert r == 0x30001i64 && !s.overflow && s.stack_byte == 1i32
+    assert s.c8ac8_countword == 3u32
+    assert s.c8ac8_values[0] == 2i32 && s.c8ac8_values[1] == 3i32 && s.c8ac8_values[2] == 4i32
+    assert s.c8ac8_lens[0] == 2i32 && s.c8ac8_lens[2] == 2i32
+    assert s.flush_countword == 4u32
+    assert s.flush_lens[0] == 1i32 && s.flush_lens[1] == 2i32 && s.flush_lens[2] == 2i32 && s.flush_lens[3] == 2i32
+    assert s.out_len == 7u32 && s.xor_pos == 7u32
+    assert s.out_bytes[0] == 17i32 && s.out_bytes[1] == 32i32 && s.out_bytes[2] == 50i32
+    assert s.out_bytes[3] == 64i32 && s.out_bytes[4] == 83i32 && s.out_bytes[5] == 96i32 && s.out_bytes[6] == 116i32
+    assert s.b8010_countword == 2u32
+}
+
+test "FUN_002b1058 wave26c negative short count writes headers but serialises no elements" {
+    let s = w26c_write_fixture_002b1058()
+    s.src_w2 = 0x1ffffi32
+    let r = w26c_write_present_002b1058(mut s, 0x30002i64, 0x40001i64)
+    assert r == 0x30002i64 && !s.overflow && s.b8010_countword == 0u32
+    assert s.c8ac8_countword == 3u32 && s.c8ac8_values[0] == 65535i32 && s.out_len == 7u32
+    assert s.out_bytes[1] == 223i32 && s.out_bytes[2] == 207i32
+}
+
+test "FUN_002b1058 wave26c nonzero stream word0 drops header bytes to no-arg countword but keeps flag and element walk" {
+    let s = w26c_write_fixture_002b1058()
+    s.stream_word0 = 3i32
+    let r = w26c_write_present_002b1058(mut s, 0x30003i64, 0x40002i64)
+    assert r == 0x30003i64 && !s.overflow
+    assert s.flush_countword == 1u32 && s.out_len == 1u32 && s.out_bytes[0] == 17i32 && s.xor_pos == 1u32
+    assert s.c8ac8_countword == 3u32 && s.b8010_countword == 2u32
+}
+
+test "FUN_002b1058 wave26c absent key pointer flushes the flag byte through the vcall only" {
+    let s = w26c_write_fixture_002b1058()
+    s.stream_w4_present = false
+    let r = w26c_write_present_002b1058(mut s, 0x30004i64, 0i64)
+    assert r == 0x30004i64 && !s.overflow && s.stack_byte == 0i32
+    assert s.flush_countword == 1u32
+    assert s.out_len == 0u32 && s.xor_pos == 0u32
+}

@@ -1,0 +1,129 @@
+namespace visual_meta
+
+pub const VISUAL_BYTES: u64 = 1984000u64
+pub const PALETTE_BYTES: u64 = 768u64
+pub const PHOTO_COUNT: u64 = 76u64
+pub const PHOTO_W: u64 = 128u64
+pub const PHOTO_H: u64 = 128u64
+pub const PHOTO_STRIDE: u64 = 17152u64
+pub const PHOTO_BYTES: u64 = 1303552u64
+pub const PHOTO_BASE: u64 = 0u64
+pub const PHOTO_PIXEL_OFFSET: u64 = 768u64
+pub const SURFACE_COUNT: u64 = 20u64
+pub const SURFACE_W: u64 = 128u64
+pub const SURFACE_H: u64 = 256u64
+pub const SURFACE_STRIDE: u64 = 33536u64
+pub const SURFACE_BYTES: u64 = 670720u64
+pub const SURFACE_BASE: u64 = 1303552u64
+pub const SURFACE_PIXEL_OFFSET: u64 = 768u64
+pub const PICTURE_COUNT: u64 = 2u64
+pub const PICTURE_W: u64 = 64u64
+pub const PICTURE_H: u64 = 64u64
+pub const PICTURE_STRIDE: u64 = 4864u64
+pub const PICTURE_BYTES: u64 = 9728u64
+pub const PICTURE_BASE: u64 = 1974272u64
+pub const PICTURE_PIXEL_OFFSET: u64 = 768u64
+pub const PHOTO_IDS: [str; 76] = [
+    "alterna10"
+    "alterna11"
+    "alterna12"
+    "alterna13"
+    "alterna20"
+    "alterna21"
+    "alterna22"
+    "alterna23"
+    "classic0"
+    "classic1"
+    "classic2"
+    "classic3"
+    "deathmetal10"
+    "deathmetal11"
+    "deathmetal12"
+    "deathmetal13"
+    "deathmetal20"
+    "deathmetal21"
+    "deathmetal22"
+    "deathmetal23"
+    "funk10"
+    "funk11"
+    "funk12"
+    "funk13"
+    "glam10"
+    "glam11"
+    "glam12"
+    "glam13"
+    "glam20"
+    "glam21"
+    "glam22"
+    "glam23"
+    "goth10"
+    "goth11"
+    "goth12"
+    "goth13"
+    "goth20"
+    "goth21"
+    "goth22"
+    "goth23"
+    "grim0"
+    "grim1"
+    "grim2"
+    "grim3"
+    "metal10"
+    "metal11"
+    "metal12"
+    "metal13"
+    "metal20"
+    "metal21"
+    "metal22"
+    "metal23"
+    "punk10"
+    "punk11"
+    "punk12"
+    "punk13"
+    "punk20"
+    "punk21"
+    "punk22"
+    "punk23"
+    "rock10"
+    "rock11"
+    "rock12"
+    "rock13"
+    "rock20"
+    "rock21"
+    "rock22"
+    "rock23"
+    "rockabill10"
+    "rockabill11"
+    "rockabill12"
+    "rockabill13"
+    "rockabill20"
+    "rockabill21"
+    "rockabill22"
+    "rockabill23"
+]
+pub const SURFACE_IDS: [str; 20] = [
+    "alterna1"
+    "alterna2"
+    "classic"
+    "deathmetal1"
+    "deathmetal2"
+    "funk1"
+    "glam1"
+    "glam2"
+    "goth1"
+    "goth2"
+    "grim"
+    "metal1"
+    "metal2"
+    "punk1"
+    "punk2"
+    "rock1"
+    "rock2"
+    "rockabill1"
+    "rockabill2"
+    "rosewood"
+]
+pub const PICTURE_IDS: [str; 2] = [
+    "picture"
+    "picture_venue"
+]

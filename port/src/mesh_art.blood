@@ -1,0 +1,1318 @@
+namespace gh.meshart
+
+// Read-only access to the trailing ui.bin mesh_art section
+// (tools/build_mesh_art.py; exact layout in mesh_art_meta.blood and
+// docs/mesh_art_format.md).
+//
+// `g.mesh_art` holds the baked .milo_ps2 scene geometry: a 64-byte
+// "GHMA" header, a node table (Group/Mesh/Cam/Text/BandLabel/
+// BandButton transforms, 132-byte records), a mesh-instance table
+// (120-byte records: geometry id, milo_art texture id, alpha mode,
+// material colour/UV repeat/bounds), a deduplicated geometry-pool
+// table (24-byte records), and the pool's vertex buffer (28-byte
+// records: f32 position, i8x4 normal, u8x4 colour, f32 uv) and u16
+// index buffer. Scene/node/mesh ranges and all name tables live in
+// mesh_art_meta (compile-time), like gh.miloart's TEX_IDS.
+//
+// Every accessor is a slice-based `_in(art, ...)` core plus a thin
+// Game wrapper (`(g, ...)`), so tests exercise the exact code with
+// heap-allocated synthetic art slices: a whole gh.Game value
+// (~16.9 MB with mesh_art) cannot be materialised on a blood-test
+// thread's stack. Out-of-range indices, empty geometries, and
+// buffers too short for the record a accessor needs all return the
+// zero/-1/"" sentinel documented per function — which also makes
+// every accessor a safe no-op returning sentinels when
+// `mesh_art_loaded == 0` (old ui.bin without the section), except
+// that header_valid then reports false on the zeroed buffer.
+//
+// Matrices are flat column-major f32[12] (columns X, Y, Z, T;
+// component = axis*3 + row), exactly as stored in the .milo_ps2
+// transform blocks. Vertex colours are returned 0..1 floats (the
+// stored u8 / 255) or packed in gh.draw order by
+// mesh_vertex_color_packed (alpha<<24 | blue<<16 | green<<8 | red).
+// Stored UVs are raw (before the material UV repeat); multiply by
+// mesh_uv_scale for the sampled UV. Animations are not baked:
+// transforms are the saved rest pose (see docs/mesh_art_format.md).
+
+/// Node kind: Group.
+pub const KIND_GROUP: u32 = 0u32
+/// Node kind: Mesh (has a mesh instance in MESH_TABLE).
+pub const KIND_MESH: u32 = 1u32
+/// Node kind: Cam (cam_near/far/fov carry the inferred tail slots).
+pub const KIND_CAM: u32 = 2u32
+/// Node kind: Text.
+pub const KIND_TEXT: u32 = 3u32
+/// Node kind: BandLabel.
+pub const KIND_BANDLABEL: u32 = 4u32
+/// Node kind: BandButton.
+pub const KIND_BANDBUTTON: u32 = 5u32
+
+/// Alpha mode: opaque (no translucent texels, full material alpha).
+pub const ALPHA_OPAQUE: u32 = 0u32
+/// Alpha mode: blend with texel/material alpha.
+pub const ALPHA_TRANSLUCENT: u32 = 1u32
+/// Alpha mode: additive blend (heuristic; see builder docstring).
+pub const ALPHA_ADDITIVE: u32 = 2u32
+
+/// Mesh flag: geometry borrowed from the rep mesh.
+pub const MESH_FLAG_REP_INSTANCE: u32 = 1u32
+/// Mesh flag: texture not packed in milo_art (external/unmapped).
+pub const MESH_FLAG_EXTERNAL_TEX: u32 = 2u32
+/// Mesh flag: black-mask texture (foreground is the material colour).
+pub const MESH_FLAG_BLACK_MASK: u32 = 4u32
+/// Mesh flag: no texture (flat material/vertex colour).
+pub const MESH_FLAG_NO_TEXTURE: u32 = 8u32
+/// Mesh flag: no geometry.
+pub const MESH_FLAG_NO_GEOMETRY: u32 = 16u32
+/// Mesh flag: venue mesh drawn by the live dynamic pass
+/// (gh.scene_render.draw_venue_dynamic_in), not the cached static
+/// backdrop. The dynamic kind is in bits 6..8 (DYN_KIND_*).
+pub const MESH_FLAG_DYNAMIC: u32 = 32u32
+/// Mesh flag shift for the dynamic kind (bits 6..8).
+pub const MESH_FLAG_DYNAMIC_KIND_SHIFT: u32 = 6u32
+/// Bit 13: the material alpha-tests its texture.
+pub const MESH_FLAG_ALPHA_CUT: u32 = 8192u32
+/// Bit 14: not prelit; the material's colour counts, vertex colours do not.
+pub const MESH_FLAG_MAT_COLOR: u32 = 16384u32
+/// Bits 16..21: 1 + slot of the Environ lighting the mesh, 0 = unlit.
+pub const MESH_ENV_SHIFT: u32 = 16u32
+
+/// Dynamic kind: not dynamic (static mesh).
+pub const DYN_KIND_NONE: u32 = 0u32
+/// Dynamic kind: TransAnim-target prop, gentle beat bob.
+pub const DYN_KIND_GENERIC: u32 = 1u32
+/// Dynamic kind: glow/flare/lens/beam/searchlight, pulse + sway.
+pub const DYN_KIND_LIGHT: u32 = 2u32
+/// Dynamic kind: flame/fire plane, alpha flicker.
+pub const DYN_KIND_FLAME: u32 = 3u32
+/// Dynamic kind: crowd/bleacher plane, beat bob.
+pub const DYN_KIND_CROWD: u32 = 4u32
+/// Dynamic kind: smoke/fog/haze/dust/dry-ice, drift + pulse.
+pub const DYN_KIND_SMOKE: u32 = 5u32
+/// Dynamic kind: UFO/mushroom/tentacle/squid prop, slow sway.
+pub const DYN_KIND_PROP: u32 = 6u32
+
+/// Node flag: saved world matrix was all-zero; world holds local.
+pub const NODE_FLAG_WORLD_FALLBACK: u32 = 1u32
+
+fn rd_u32(art: [u8], off: u64) -> u32 {
+    art[off].to_u32() | (art[off + 1u64].to_u32() << 8u32) | (art[off + 2u64].to_u32() << 16u32) | (art[off + 3u64].to_u32() << 24u32)
+}
+
+fn rd_i32(art: [u8], off: u64) -> i32 {
+    rd_u32(art, off).to_i32()
+}
+
+fn rd_f32(art: [u8], off: u64) -> f32 {
+    std.f32.from_bits(rd_u32(art, off))
+}
+
+fn rd_i8(art: [u8], off: u64) -> i32 {
+    let b = art[off].to_u32()
+    if b >= 128u32 { b.to_i32() - 256i32 } else { b.to_i32() }
+}
+
+fn rd_u16(art: [u8], off: u64) -> u32 {
+    art[off].to_u32() | (art[off + 1u64].to_u32() << 8u32)
+}
+
+/// True when `art` starts with a GHMA v1 header whose counts match
+/// mesh_art_meta (the zeroed buffer of a Game with no mesh_art
+/// section loaded therefore reports false).
+pub fn header_valid_in(art: [u8]) -> bool {
+    if art.len() < mesh_art_meta.HEADER_BYTES { return false }
+    if art[0u64] != 'G' || art[1u64] != 'H' || art[2u64] != 'M' || art[3u64] != 'A' { return false }
+    if rd_u32(art, 4u64).to_u64() != mesh_art_meta.VERSION { return false }
+    if rd_u32(art, 8u64).to_u64() != mesh_art_meta.SCENE_COUNT { return false }
+    if rd_u32(art, 12u64).to_u64() != mesh_art_meta.NODE_COUNT { return false }
+    if rd_u32(art, 16u64).to_u64() != mesh_art_meta.MESH_COUNT { return false }
+    if rd_u32(art, 20u64).to_u64() != mesh_art_meta.GEOM_COUNT { return false }
+    if rd_u32(art, 24u64).to_u64() != mesh_art_meta.TOTAL_VERTS { return false }
+    if rd_u32(art, 28u64).to_u64() != mesh_art_meta.TOTAL_INDICES { return false }
+    true
+}
+
+/// header_valid_in on `g.mesh_art`.
+pub fn header_valid(g: gh.Game) -> bool {
+    header_valid_in(g.mesh_art)
+}
+
+/// Number of packed scenes.
+pub fn scene_count() -> u64 {
+    mesh_art_meta.SCENE_COUNT
+}
+
+/// Index of scene `id` — accepts the full id ("ui/splash",
+/// "hud/hud", "track/track") or the bare stem ("splash") — or -1.
+pub fn scene_index(id: str) -> i32 {
+    for i in 0..mesh_art_meta.SCENE_COUNT {
+        if mesh_art_meta.SCENE_IDS[i] == id { return i.to_i32() }
+        if mesh_art_meta.SCENE_STEMS[i] == id { return i.to_i32() }
+    }
+    -1i32
+}
+
+/// Full scene id ("ui/splash") for index `scene`, or "" out of range.
+pub fn scene_id(scene: u32) -> str {
+    if scene.to_u64() >= mesh_art_meta.SCENE_COUNT { return "" }
+    mesh_art_meta.SCENE_IDS[scene.to_u64()]
+}
+
+/// Bare scene stem ("splash") for index `scene`, or "" out of range.
+pub fn scene_stem(scene: u32) -> str {
+    if scene.to_u64() >= mesh_art_meta.SCENE_COUNT { return "" }
+    mesh_art_meta.SCENE_STEMS[scene.to_u64()]
+}
+
+/// Source path under expanded/ ("ui/gen/splash.milo_ps2") for
+/// index `scene`, or "" out of range.
+pub fn scene_source_rel(scene: u32) -> str {
+    if scene.to_u64() >= mesh_art_meta.SCENE_COUNT { return "" }
+    mesh_art_meta.SCENE_SOURCE_RELS[scene.to_u64()]
+}
+
+/// First node index of `scene` in the global node table, or 0.
+pub fn scene_node_start(scene: u32) -> u32 {
+    if scene.to_u64() >= mesh_art_meta.SCENE_COUNT { return 0u32 }
+    mesh_art_meta.SCENE_NODE_START[scene.to_u64()]
+}
+
+/// Node count of `scene`, or 0 out of range.
+pub fn scene_node_count(scene: u32) -> u32 {
+    if scene.to_u64() >= mesh_art_meta.SCENE_COUNT { return 0u32 }
+    mesh_art_meta.SCENE_NODE_COUNT[scene.to_u64()]
+}
+
+/// First mesh instance index of `scene`, or 0 out of range.
+pub fn scene_mesh_start(scene: u32) -> u32 {
+    if scene.to_u64() >= mesh_art_meta.SCENE_COUNT { return 0u32 }
+    mesh_art_meta.SCENE_MESH_START[scene.to_u64()]
+}
+
+/// Mesh instance count of `scene`, or 0 out of range.
+pub fn scene_mesh_count(scene: u32) -> u32 {
+    if scene.to_u64() >= mesh_art_meta.SCENE_COUNT { return 0u32 }
+    mesh_art_meta.SCENE_MESH_COUNT[scene.to_u64()]
+}
+
+/// Total number of nodes across all scenes.
+pub fn node_count() -> u64 {
+    mesh_art_meta.NODE_COUNT
+}
+
+/// Object (TOC) name of node `node`, or "" out of range.
+pub fn node_name(node: u32) -> str {
+    if node.to_u64() >= mesh_art_meta.NODE_COUNT { return "" }
+    mesh_art_meta.NODE_IDS[node.to_u64()]
+}
+
+/// Total number of mesh instances across all scenes.
+pub fn mesh_count() -> u64 {
+    mesh_art_meta.MESH_COUNT
+}
+
+/// Material (Mat TOC) name of mesh instance `mesh`, or "" when the
+/// mesh has no material / is out of range.
+pub fn mesh_material_name(mesh: u32) -> str {
+    if mesh.to_u64() >= mesh_art_meta.MESH_COUNT { return "" }
+    mesh_art_meta.MESH_MAT_NAMES[mesh.to_u64()]
+}
+
+/// Texture (TOC) name bound to mesh instance `mesh`'s material,
+/// or "" when it has no texture / is out of range.
+pub fn mesh_texture_name(mesh: u32) -> str {
+    if mesh.to_u64() >= mesh_art_meta.MESH_COUNT { return "" }
+    mesh_art_meta.MESH_TEX_NAMES[mesh.to_u64()]
+}
+
+/// milo_art qualified id computed for mesh instance `mesh`'s
+/// texture ("" when no texture). Equals gh.miloart's id for
+/// mesh_texture_id when that is >= 0.
+pub fn mesh_texture_qualified(mesh: u32) -> str {
+    if mesh.to_u64() >= mesh_art_meta.MESH_COUNT { return "" }
+    mesh_art_meta.MESH_TEX_QUALIFIED[mesh.to_u64()]
+}
+
+/// Number of unique geometry-pool entries.
+pub fn geom_count() -> u64 {
+    mesh_art_meta.GEOM_COUNT
+}
+
+/// First-occurrence id ("<scene>:<mesh name>") of geometry-pool
+/// entry `geom`, or "" out of range.
+pub fn geom_id(geom: u32) -> str {
+    if geom.to_u64() >= mesh_art_meta.GEOM_COUNT { return "" }
+    mesh_art_meta.GEOM_IDS[geom.to_u64()]
+}
+
+fn node_valid(art: [u8], node: u32) -> bool {
+    if node.to_u64() >= mesh_art_meta.NODE_COUNT { return false }
+    mesh_art_meta.NODE_TABLE_OFF + node.to_u64() * mesh_art_meta.NODE_STRIDE + mesh_art_meta.NODE_STRIDE <= art.len()
+}
+
+fn node_off(node: u32) -> u64 {
+    mesh_art_meta.NODE_TABLE_OFF + node.to_u64() * mesh_art_meta.NODE_STRIDE
+}
+
+/// Node/table field at byte offset `field` of node `node`'s record,
+/// or 0 when the node is out of range / the art is too short.
+fn node_u32_in(art: [u8], node: u32, field: u64) -> u32 {
+    if !node_valid(art, node) { return 0u32 }
+    rd_u32(art, node_off(node) + field)
+}
+
+/// Node kind (KIND_*) of `node` in a raw mesh_art buffer, or 0.
+pub fn node_kind_in(art: [u8], node: u32) -> u32 {
+    node_u32_in(art, node, 0u64)
+}
+
+/// Node kind of `node` in `g.mesh_art`.
+pub fn node_kind(g: gh.Game, node: u32) -> u32 {
+    node_kind_in(g.mesh_art, node)
+}
+
+/// Scene index of `node` in a raw buffer, or 0 when invalid.
+pub fn node_scene_in(art: [u8], node: u32) -> u32 {
+    node_u32_in(art, node, 4u64)
+}
+
+/// Scene index of `node` in `g.mesh_art`.
+pub fn node_scene(g: gh.Game, node: u32) -> u32 {
+    node_scene_in(g.mesh_art, node)
+}
+
+/// Parent node index of `node` (-1 = scene root, also out of range).
+pub fn node_parent_in(art: [u8], node: u32) -> i32 {
+    if !node_valid(art, node) { return -1i32 }
+    rd_i32(art, node_off(node) + 8u64)
+}
+
+/// Parent node of `node` in `g.mesh_art`.
+pub fn node_parent(g: gh.Game, node: u32) -> i32 {
+    node_parent_in(g.mesh_art, node)
+}
+
+/// Mesh instance index of a Mesh node (-1 for non-mesh nodes).
+pub fn node_mesh_index_in(art: [u8], node: u32) -> i32 {
+    if !node_valid(art, node) { return -1i32 }
+    rd_i32(art, node_off(node) + 12u64)
+}
+
+/// Mesh instance index of `node` in `g.mesh_art`.
+pub fn node_mesh_index(g: gh.Game, node: u32) -> i32 {
+    node_mesh_index_in(g.mesh_art, node)
+}
+
+/// Node flags (NODE_FLAG_* bits) of `node` in a raw buffer, or 0.
+pub fn node_flags_in(art: [u8], node: u32) -> u32 {
+    node_u32_in(art, node, 16u64)
+}
+
+/// Node flags of `node` in `g.mesh_art`.
+pub fn node_flags(g: gh.Game, node: u32) -> u32 {
+    node_flags_in(g.mesh_art, node)
+}
+
+/// DFS draw order of `node` within its scene, or 0 when invalid.
+pub fn node_draw_order_in(art: [u8], node: u32) -> u32 {
+    node_u32_in(art, node, 20u64)
+}
+
+/// Node draw order in `g.mesh_art`.
+pub fn node_draw_order(g: gh.Game, node: u32) -> u32 {
+    node_draw_order_in(g.mesh_art, node)
+}
+
+/// Component `idx` (0..11, columns X,Y,Z,T) of `node`'s local
+/// matrix in a raw buffer; 0.0 out of range.
+pub fn node_local_component_in(art: [u8], node: u32, idx: u32) -> f32 {
+    if idx >= 12u32 || !node_valid(art, node) { return 0.0 }
+    rd_f32(art, node_off(node) + 24u64 + idx.to_u64() * 4u64)
+}
+
+/// Local matrix component in `g.mesh_art` (see _in form).
+pub fn node_local_component(g: gh.Game, node: u32, idx: u32) -> f32 {
+    node_local_component_in(g.mesh_art, node, idx)
+}
+
+/// Component `idx` (0..11) of `node`'s world matrix in a raw
+/// buffer; 0.0 out of range.
+pub fn node_world_component_in(art: [u8], node: u32, idx: u32) -> f32 {
+    if idx >= 12u32 || !node_valid(art, node) { return 0.0 }
+    rd_f32(art, node_off(node) + 72u64 + idx.to_u64() * 4u64)
+}
+
+/// World matrix component in `g.mesh_art` (see _in form).
+pub fn node_world_component(g: gh.Game, node: u32, idx: u32) -> f32 {
+    node_world_component_in(g.mesh_art, node, idx)
+}
+
+/// Local translation (matrix column 3) of `node` in a raw buffer.
+pub fn node_local_translation_in(art: [u8], node: u32) -> (f32, f32, f32) {
+    (node_local_component_in(art, node, 9u32), node_local_component_in(art, node, 10u32), node_local_component_in(art, node, 11u32))
+}
+
+/// Local translation of `node` in `g.mesh_art`.
+pub fn node_local_translation(g: gh.Game, node: u32) -> (f32, f32, f32) {
+    node_local_translation_in(g.mesh_art, node)
+}
+
+/// World translation (matrix column 3) of `node` in a raw buffer.
+pub fn node_world_translation_in(art: [u8], node: u32) -> (f32, f32, f32) {
+    (node_world_component_in(art, node, 9u32), node_world_component_in(art, node, 10u32), node_world_component_in(art, node, 11u32))
+}
+
+/// World translation of `node` in `g.mesh_art`.
+pub fn node_world_translation(g: gh.Game, node: u32) -> (f32, f32, f32) {
+    node_world_translation_in(g.mesh_art, node)
+}
+
+/// (near, far, fov) of a Cam node in a raw buffer (all zero for
+/// non-Cam nodes / invalid node).
+pub fn node_cam_in(art: [u8], node: u32) -> (f32, f32, f32) {
+    if !node_valid(art, node) { return (0.0, 0.0, 0.0) }
+    let base = node_off(node) + 120u64
+    (rd_f32(art, base), rd_f32(art, base + 4u64), rd_f32(art, base + 8u64))
+}
+
+/// Cam (near, far, fov) of `node` in `g.mesh_art`.
+pub fn node_cam(g: gh.Game, node: u32) -> (f32, f32, f32) {
+    node_cam_in(g.mesh_art, node)
+}
+
+fn mesh_valid(art: [u8], mesh: u32) -> bool {
+    if mesh.to_u64() >= mesh_art_meta.MESH_COUNT { return false }
+    mesh_art_meta.MESH_TABLE_OFF + mesh.to_u64() * mesh_art_meta.MESH_STRIDE + mesh_art_meta.MESH_STRIDE <= art.len()
+}
+
+fn mesh_off(mesh: u32) -> u64 {
+    mesh_art_meta.MESH_TABLE_OFF + mesh.to_u64() * mesh_art_meta.MESH_STRIDE
+}
+
+fn mesh_u32_in(art: [u8], mesh: u32, field: u64) -> u32 {
+    if !mesh_valid(art, mesh) { return 0u32 }
+    rd_u32(art, mesh_off(mesh) + field)
+}
+
+fn geom_valid(art: [u8], geom: i32) -> bool {
+    if geom < 0i32 { return false }
+    if geom.to_u64() >= mesh_art_meta.GEOM_COUNT { return false }
+    mesh_art_meta.GEOM_TABLE_OFF + geom.to_u64() * mesh_art_meta.GEOM_STRIDE + mesh_art_meta.GEOM_STRIDE <= art.len()
+}
+
+fn geom_off(geom: i32) -> u64 {
+    mesh_art_meta.GEOM_TABLE_OFF + geom.to_u64() * mesh_art_meta.GEOM_STRIDE
+}
+
+/// Node index of mesh instance `mesh` (-1 out of range).
+pub fn mesh_node_in(art: [u8], mesh: u32) -> i32 {
+    if !mesh_valid(art, mesh) { return -1i32 }
+    rd_i32(art, mesh_off(mesh))
+}
+
+/// Node index of mesh instance `mesh` in `g.mesh_art`.
+pub fn mesh_node(g: gh.Game, mesh: u32) -> i32 {
+    mesh_node_in(g.mesh_art, mesh)
+}
+
+/// Object name of mesh instance `mesh` (its node's name), or ""
+/// when the mesh/node is out of range or the art is too short.
+pub fn mesh_name_in(art: [u8], mesh: u32) -> str {
+    let node = mesh_node_in(art, mesh)
+    if node < 0i32 { return "" }
+    node_name(node.to_u32())
+}
+
+/// Mesh instance name in `g.mesh_art`.
+pub fn mesh_name(g: gh.Game, mesh: u32) -> str {
+    mesh_name_in(g.mesh_art, mesh)
+}
+
+/// Geometry-pool id of mesh instance `mesh` (-1 = no geometry).
+pub fn mesh_geom_in(art: [u8], mesh: u32) -> i32 {
+    if !mesh_valid(art, mesh) { return -1i32 }
+    rd_i32(art, mesh_off(mesh) + 4u64)
+}
+
+/// Geometry-pool id of `mesh` in `g.mesh_art`.
+pub fn mesh_geom(g: gh.Game, mesh: u32) -> i32 {
+    mesh_geom_in(g.mesh_art, mesh)
+}
+
+/// Scene index of mesh instance `mesh`, or 0 when invalid.
+pub fn mesh_scene_in(art: [u8], mesh: u32) -> u32 {
+    mesh_u32_in(art, mesh, 8u64)
+}
+
+/// Mesh instance scene in `g.mesh_art`.
+pub fn mesh_scene(g: gh.Game, mesh: u32) -> u32 {
+    mesh_scene_in(g.mesh_art, mesh)
+}
+
+/// Vertex count of mesh instance `mesh`'s geometry, or 0.
+pub fn mesh_vertex_count_in(art: [u8], mesh: u32) -> u32 {
+    mesh_u32_in(art, mesh, 12u64)
+}
+
+/// Mesh instance vertex count in `g.mesh_art`.
+pub fn mesh_vertex_count(g: gh.Game, mesh: u32) -> u32 {
+    mesh_vertex_count_in(g.mesh_art, mesh)
+}
+
+/// Index count of mesh instance `mesh`'s geometry, or 0.
+pub fn mesh_index_count_in(art: [u8], mesh: u32) -> u32 {
+    mesh_u32_in(art, mesh, 16u64)
+}
+
+/// Mesh instance index count in `g.mesh_art`.
+pub fn mesh_index_count(g: gh.Game, mesh: u32) -> u32 {
+    mesh_index_count_in(g.mesh_art, mesh)
+}
+
+/// milo_art texture index of mesh instance `mesh` (canonical
+/// TEX_IDS index; -1 = no texture or not packed in milo_art, see
+/// mesh_texture_name / MESH_FLAG_EXTERNAL_TEX).
+pub fn mesh_texture_id_in(art: [u8], mesh: u32) -> i32 {
+    if !mesh_valid(art, mesh) { return -1i32 }
+    rd_i32(art, mesh_off(mesh) + 20u64)
+}
+
+/// Mesh instance texture id in `g.mesh_art`.
+pub fn mesh_texture_id(g: gh.Game, mesh: u32) -> i32 {
+    mesh_texture_id_in(g.mesh_art, mesh)
+}
+
+/// Alpha mode (ALPHA_*) of mesh instance `mesh`, or 0 when invalid.
+pub fn mesh_alpha_mode_in(art: [u8], mesh: u32) -> u32 {
+    mesh_u32_in(art, mesh, 24u64)
+}
+
+/// Mesh instance alpha mode in `g.mesh_art`.
+pub fn mesh_alpha_mode(g: gh.Game, mesh: u32) -> u32 {
+    mesh_alpha_mode_in(g.mesh_art, mesh)
+}
+
+/// Mesh flags (MESH_FLAG_* bits) of mesh instance `mesh`, or 0.
+pub fn mesh_flags_in(art: [u8], mesh: u32) -> u32 {
+    mesh_u32_in(art, mesh, 28u64)
+}
+
+/// Mesh instance flags in `g.mesh_art`.
+pub fn mesh_flags(g: gh.Game, mesh: u32) -> u32 {
+    mesh_flags_in(g.mesh_art, mesh)
+}
+
+/// True when `mesh` is a live-dynamic venue mesh (MESH_FLAG_DYNAMIC).
+pub fn mesh_is_dynamic_in(art: [u8], mesh: u32) -> bool {
+    (mesh_flags_in(art, mesh) & MESH_FLAG_DYNAMIC) != 0u32
+}
+
+/// mesh_is_dynamic_in on `g.mesh_art`.
+pub fn mesh_is_dynamic(g: gh.Game, mesh: u32) -> bool {
+    mesh_is_dynamic_in(g.mesh_art, mesh)
+}
+
+/// Dynamic kind (DYN_KIND_*) of `mesh` in a raw buffer; 0 for
+/// static meshes and out-of-range indices.
+pub fn mesh_dynamic_kind_in(art: [u8], mesh: u32) -> u32 {
+    if !mesh_is_dynamic_in(art, mesh) { return DYN_KIND_NONE }
+    (mesh_flags_in(art, mesh) >> MESH_FLAG_DYNAMIC_KIND_SHIFT) & 7u32
+}
+
+/// mesh_dynamic_kind_in on `g.mesh_art`.
+pub fn mesh_dynamic_kind(g: gh.Game, mesh: u32) -> u32 {
+    mesh_dynamic_kind_in(g.mesh_art, mesh)
+}
+
+/// Material colour (Mat colour_a RGBA) of mesh instance `mesh` in
+/// a raw buffer; (0,0,0,0) when invalid.
+pub fn mesh_mat_color_in(art: [u8], mesh: u32) -> (f32, f32, f32, f32) {
+    if !mesh_valid(art, mesh) { return (0.0, 0.0, 0.0, 0.0) }
+    let base = mesh_off(mesh) + 32u64
+    (rd_f32(art, base), rd_f32(art, base + 4u64), rd_f32(art, base + 8u64), rd_f32(art, base + 12u64))
+}
+
+/// Mesh instance material colour in `g.mesh_art`.
+pub fn mesh_mat_color(g: gh.Game, mesh: u32) -> (f32, f32, f32, f32) {
+    mesh_mat_color_in(g.mesh_art, mesh)
+}
+
+/// Material UV repeat (u, v) of mesh instance `mesh` in a raw
+/// buffer; (0,0) when invalid. Multiply stored UVs by this.
+pub fn mesh_uv_scale_in(art: [u8], mesh: u32) -> (f32, f32) {
+    if !mesh_valid(art, mesh) { return (0.0, 0.0) }
+    let base = mesh_off(mesh) + 48u64
+    (rd_f32(art, base), rd_f32(art, base + 4u64))
+}
+
+/// Mesh instance UV scale in `g.mesh_art`.
+pub fn mesh_uv_scale(g: gh.Game, mesh: u32) -> (f32, f32) {
+    mesh_uv_scale_in(g.mesh_art, mesh)
+}
+
+/// Raw stored UV bounds (umin, vmin, umax, vmax) of mesh instance
+/// `mesh`'s geometry in a raw buffer.
+pub fn mesh_uv_bounds_in(art: [u8], mesh: u32) -> (f32, f32, f32, f32) {
+    if !mesh_valid(art, mesh) { return (0.0, 0.0, 0.0, 0.0) }
+    let base = mesh_off(mesh) + 56u64
+    (rd_f32(art, base), rd_f32(art, base + 4u64), rd_f32(art, base + 8u64), rd_f32(art, base + 12u64))
+}
+
+/// Mesh instance UV bounds in `g.mesh_art`.
+pub fn mesh_uv_bounds(g: gh.Game, mesh: u32) -> (f32, f32, f32, f32) {
+    mesh_uv_bounds_in(g.mesh_art, mesh)
+}
+
+/// Local-space bound component `idx` (0..2 min xyz, 3..5 max xyz)
+/// of mesh instance `mesh`; 0.0 out of range.
+pub fn mesh_local_bound_in(art: [u8], mesh: u32, idx: u32) -> f32 {
+    if idx >= 6u32 || !mesh_valid(art, mesh) { return 0.0 }
+    rd_f32(art, mesh_off(mesh) + 72u64 + idx.to_u64() * 4u64)
+}
+
+/// Mesh instance local bound in `g.mesh_art`.
+pub fn mesh_local_bound(g: gh.Game, mesh: u32, idx: u32) -> f32 {
+    mesh_local_bound_in(g.mesh_art, mesh, idx)
+}
+
+/// World-space bound component `idx` (0..2 min xyz, 3..5 max xyz)
+/// of mesh instance `mesh`; 0.0 out of range.
+pub fn mesh_world_bound_in(art: [u8], mesh: u32, idx: u32) -> f32 {
+    if idx >= 6u32 || !mesh_valid(art, mesh) { return 0.0 }
+    rd_f32(art, mesh_off(mesh) + 96u64 + idx.to_u64() * 4u64)
+}
+
+/// Mesh instance world bound in `g.mesh_art`.
+pub fn mesh_world_bound(g: gh.Game, mesh: u32, idx: u32) -> f32 {
+    mesh_world_bound_in(g.mesh_art, mesh, idx)
+}
+
+/// Pool vertex count of geometry-pool entry `geom`, or 0.
+pub fn geom_vertex_count_in(art: [u8], geom: i32) -> u32 {
+    if !geom_valid(art, geom) { return 0u32 }
+    rd_u32(art, geom_off(geom) + 4u64)
+}
+
+/// Pool vertex count of `geom` in `g.mesh_art`.
+pub fn geom_vertex_count(g: gh.Game, geom: i32) -> u32 {
+    geom_vertex_count_in(g.mesh_art, geom)
+}
+
+/// Pool index count of geometry-pool entry `geom`, or 0.
+pub fn geom_index_count_in(art: [u8], geom: i32) -> u32 {
+    if !geom_valid(art, geom) { return 0u32 }
+    rd_u32(art, geom_off(geom) + 12u64)
+}
+
+/// Pool index count of `geom` in `g.mesh_art`.
+pub fn geom_index_count(g: gh.Game, geom: i32) -> u32 {
+    geom_index_count_in(g.mesh_art, geom)
+}
+
+/// Byte offset of vertex `vi` of mesh instance `mesh` in `art`,
+/// or None-ish sentinel (art.len()+1 cannot occur: returns
+/// 0xffffffffffffffff) when the mesh/geometry/vertex is invalid.
+fn vertex_off(art: [u8], mesh: u32, vi: u32) -> u64 {
+    if !mesh_valid(art, mesh) { return 18446744073709551615u64 }
+    if vi >= mesh_vertex_count_in(art, mesh) { return 18446744073709551615u64 }
+    let geom = mesh_geom_in(art, mesh)
+    if !geom_valid(art, geom) { return 18446744073709551615u64 }
+    let vstart = rd_u32(art, geom_off(geom))
+    let off = mesh_art_meta.VERTEX_BUF_OFF + (vstart.to_u64() + vi.to_u64()) * mesh_art_meta.VERTEX_STRIDE
+    if off + mesh_art_meta.VERTEX_STRIDE > art.len() { return 18446744073709551615u64 }
+    off
+}
+
+/// Local-space position of vertex `vi` of mesh instance `mesh` in
+/// a raw buffer; (0,0,0) when invalid.
+pub fn mesh_vertex_pos_in(art: [u8], mesh: u32, vi: u32) -> (f32, f32, f32) {
+    let off = vertex_off(art, mesh, vi)
+    if off == 18446744073709551615u64 { return (0.0, 0.0, 0.0) }
+    (rd_f32(art, off), rd_f32(art, off + 4u64), rd_f32(art, off + 8u64))
+}
+
+/// Vertex position in `g.mesh_art` (see _in form).
+pub fn mesh_vertex_pos(g: gh.Game, mesh: u32, vi: u32) -> (f32, f32, f32) {
+    mesh_vertex_pos_in(g.mesh_art, mesh, vi)
+}
+
+/// Normal of vertex `vi` (stored i8/127 per component) in a raw
+/// buffer; (0,0,0) when invalid.
+pub fn mesh_vertex_normal_in(art: [u8], mesh: u32, vi: u32) -> (f32, f32, f32) {
+    let off = vertex_off(art, mesh, vi)
+    if off == 18446744073709551615u64 { return (0.0, 0.0, 0.0) }
+    ((rd_i8(art, off + 12u64).to_f32() / 127.0), (rd_i8(art, off + 13u64).to_f32() / 127.0), (rd_i8(art, off + 14u64).to_f32() / 127.0))
+}
+
+/// Vertex normal in `g.mesh_art` (see _in form).
+pub fn mesh_vertex_normal(g: gh.Game, mesh: u32, vi: u32) -> (f32, f32, f32) {
+    mesh_vertex_normal_in(g.mesh_art, mesh, vi)
+}
+
+/// Raw stored UV of vertex `vi` in a raw buffer (before the mesh's
+/// UV repeat); (0,0) when invalid.
+pub fn mesh_vertex_uv_in(art: [u8], mesh: u32, vi: u32) -> (f32, f32) {
+    let off = vertex_off(art, mesh, vi)
+    if off == 18446744073709551615u64 { return (0.0, 0.0) }
+    (rd_f32(art, off + 20u64), rd_f32(art, off + 24u64))
+}
+
+/// Vertex UV in `g.mesh_art` (see _in form).
+pub fn mesh_vertex_uv(g: gh.Game, mesh: u32, vi: u32) -> (f32, f32) {
+    mesh_vertex_uv_in(g.mesh_art, mesh, vi)
+}
+
+/// Vertex colour RGBA (0..1 per component) of vertex `vi` in a raw
+/// buffer; (0,0,0,0) when invalid.
+pub fn mesh_vertex_color_in(art: [u8], mesh: u32, vi: u32) -> (f32, f32, f32, f32) {
+    let off = vertex_off(art, mesh, vi)
+    if off == 18446744073709551615u64 { return (0.0, 0.0, 0.0, 0.0) }
+    ((art[off + 16u64].to_f32() / 255.0), (art[off + 17u64].to_f32() / 255.0), (art[off + 18u64].to_f32() / 255.0), (art[off + 19u64].to_f32() / 255.0))
+}
+
+/// Vertex colour in `g.mesh_art` (see _in form).
+pub fn mesh_vertex_color(g: gh.Game, mesh: u32, vi: u32) -> (f32, f32, f32, f32) {
+    mesh_vertex_color_in(g.mesh_art, mesh, vi)
+}
+
+/// Vertex colour packed in gh.draw order (a<<24|b<<16|g<<8|r) of
+/// vertex `vi` in a raw buffer; 0 when invalid.
+pub fn mesh_vertex_color_packed_in(art: [u8], mesh: u32, vi: u32) -> u32 {
+    let off = vertex_off(art, mesh, vi)
+    if off == 18446744073709551615u64 { return 0u32 }
+    (art[off + 19u64].to_u32() << 24u32) | (art[off + 18u64].to_u32() << 16u32) | (art[off + 17u64].to_u32() << 8u32) | art[off + 16u64].to_u32()
+}
+
+/// Packed vertex colour in `g.mesh_art` (see _in form).
+pub fn mesh_vertex_color_packed(g: gh.Game, mesh: u32, vi: u32) -> u32 {
+    mesh_vertex_color_packed_in(g.mesh_art, mesh, vi)
+}
+
+/// Index `i` of mesh instance `mesh`'s geometry in a raw buffer;
+/// 0 when the mesh/geometry/index is out of range.
+pub fn mesh_index_in(art: [u8], mesh: u32, i: u32) -> u32 {
+    if !mesh_valid(art, mesh) { return 0u32 }
+    if i >= mesh_index_count_in(art, mesh) { return 0u32 }
+    let geom = mesh_geom_in(art, mesh)
+    if !geom_valid(art, geom) { return 0u32 }
+    let istart = rd_u32(art, geom_off(geom) + 8u64)
+    let off = mesh_art_meta.INDEX_BUF_OFF + (istart.to_u64() + i.to_u64()) * 2u64
+    if off + 2u64 > art.len() { return 0u32 }
+    rd_u16(art, off)
+}
+
+/// Mesh instance index in `g.mesh_art` (see _in form).
+pub fn mesh_index(g: gh.Game, mesh: u32, i: u32) -> u32 {
+    mesh_index_in(g.mesh_art, mesh, i)
+}
+
+fn put_u32(mut art: [u8], off: u64, v: u32) {
+    art[off] = (v & 255u32).to_u8()
+    art[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    art[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    art[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+fn put_f32(mut art: [u8], off: u64, v: f32) {
+    put_u32(mut art, off, std.f32.to_bits(v))
+}
+
+// ---- v2 venue animation tables -------------------------------------------
+//
+// Appended after the index buffer (tools/build_mesh_art.py v2):
+// authored TransAnim/MatAnim tracks for dynamic-flagged venue
+// meshes (40-byte descriptors + 64-byte samples: 12-float milo
+// offset matrix + material RGBA) and ParticleSys emitter records
+// (40 bytes). All accessors are bounds-checked against the meta
+// counts and the buffer length, returning sentinels on invalid
+// input (including a zeroed/short art buffer).
+
+/// Anim track loop mode: clamp at the end pose.
+pub const ANIM_MODE_CLAMP: u32 = 0u32
+/// Anim track loop mode: wrap at the period.
+pub const ANIM_MODE_LOOP: u32 = 1u32
+/// Anim track loop mode: ping-pong (shuttle).
+pub const ANIM_MODE_SHUTTLE: u32 = 2u32
+
+/// Particle kind: flame/fire emitter.
+pub const PARTICLE_FLAME: u32 = 0u32
+/// Particle kind: smoke/fog/haze/dust emitter.
+pub const PARTICLE_SMOKE: u32 = 1u32
+/// Particle kind: spark emitter.
+pub const PARTICLE_SPARK: u32 = 2u32
+/// Particle kind: dust emitter (reserved; smoke shares its look).
+pub const PARTICLE_DUST: u32 = 3u32
+/// Particle kind: glow/flare/lens emitter.
+pub const PARTICLE_GLOW: u32 = 4u32
+/// Particle kind: other/generic emitter.
+pub const PARTICLE_GENERIC: u32 = 5u32
+
+fn track_valid(art: [u8], track: u32) -> bool {
+    if track.to_u64() >= mesh_art_meta.ANIM_TRACK_COUNT { return false }
+    mesh_art_meta.ANIM_TABLE_OFF + track.to_u64() * mesh_art_meta.ANIM_TRACK_STRIDE + mesh_art_meta.ANIM_TRACK_STRIDE <= art.len()
+}
+
+fn track_off(track: u32) -> u64 {
+    mesh_art_meta.ANIM_TABLE_OFF + track.to_u64() * mesh_art_meta.ANIM_TRACK_STRIDE
+}
+
+fn track_u32_in(art: [u8], track: u32, field: u64) -> u32 {
+    if !track_valid(art, track) { return 0u32 }
+    rd_u32(art, track_off(track) + field)
+}
+
+/// Number of packed authored anim tracks (meta), or 0.
+pub fn anim_track_count() -> u64 {
+    mesh_art_meta.ANIM_TRACK_COUNT
+}
+
+/// Number of packed particle emitters (meta), or 0.
+pub fn particle_count() -> u64 {
+    mesh_art_meta.PARTICLE_COUNT
+}
+
+/// Mesh instance index a track animates, or 0 when invalid.
+pub fn anim_track_mesh_in(art: [u8], track: u32) -> u32 {
+    track_u32_in(art, track, 0u64)
+}
+
+/// Sample count of `track`, or 0 when invalid.
+pub fn anim_track_sample_count_in(art: [u8], track: u32) -> u32 {
+    track_u32_in(art, track, 4u64)
+}
+
+/// Loop period (ms) of `track`, or 0 when invalid.
+pub fn anim_track_period_ms_in(art: [u8], track: u32) -> u32 {
+    track_u32_in(art, track, 8u64)
+}
+
+/// Loop mode (ANIM_MODE_*) of `track`.
+pub fn anim_track_mode_in(art: [u8], track: u32) -> u32 {
+    track_u32_in(art, track, 12u64)
+}
+
+/// True when the track's samples carry MatAnim material colours.
+pub fn anim_track_has_mat_in(art: [u8], track: u32) -> bool {
+    track_u32_in(art, track, 20u64) != 0u32
+}
+
+/// Track index animating mesh instance `mesh`, or -1 (also when
+/// the art buffer is too short for the descriptor table).
+pub fn mesh_anim_track_in(art: [u8], mesh: u32) -> i32 {
+    if mesh.to_u64() >= mesh_art_meta.MESH_COUNT { return -1i32 }
+    let i = 0u32
+    while i.to_u64() < mesh_art_meta.ANIM_TRACK_COUNT {
+        if track_valid(art, i) && track_u32_in(art, i, 0u64) == mesh {
+            return i.to_i32()
+        }
+        i += 1u32
+    }
+    -1i32
+}
+
+fn sample_off(art: [u8], track: u32, sample: u32) -> u64 {
+    if !track_valid(art, track) { return 18446744073709551615u64 }
+    if sample >= anim_track_sample_count_in(art, track) {
+        return 18446744073709551615u64
+    }
+    let start = track_u32_in(art, track, 16u64)
+    let base = mesh_art_meta.ANIM_TABLE_OFF
+        + mesh_art_meta.ANIM_TRACK_COUNT * mesh_art_meta.ANIM_TRACK_STRIDE
+    let off = base + (start.to_u64() + sample.to_u64())
+        * mesh_art_meta.ANIM_SAMPLE_STRIDE
+    if off + mesh_art_meta.ANIM_SAMPLE_STRIDE > art.len() {
+        return 18446744073709551615u64
+    }
+    off
+}
+
+/// Component `idx` (0..11, milo offset-matrix columns X,Y,Z,T) of
+/// sample `sample` of `track`; 0.0 out of range.
+pub fn anim_track_sample_component_in(art: [u8], track: u32, sample: u32, idx: u32) -> f32 {
+    if idx >= 12u32 { return 0.0 }
+    let off = sample_off(art, track, sample)
+    if off == 18446744073709551615u64 { return 0.0 }
+    rd_f32(art, off + idx.to_u64() * 4u64)
+}
+
+/// Material RGBA (component 0..3) of sample `sample` of `track`;
+/// (1,1,1,1) out of range.
+pub fn anim_track_sample_color_in(art: [u8], track: u32, sample: u32) -> (f32, f32, f32, f32) {
+    let off = sample_off(art, track, sample)
+    if off == 18446744073709551615u64 { return (1.0, 1.0, 1.0, 1.0) }
+    (rd_f32(art, off + 48u64), rd_f32(art, off + 52u64),
+     rd_f32(art, off + 56u64), rd_f32(art, off + 60u64))
+}
+
+fn particle_valid(art: [u8], idx: u32) -> bool {
+    if idx.to_u64() >= mesh_art_meta.PARTICLE_COUNT { return false }
+    mesh_art_meta.PARTICLE_TABLE_OFF + idx.to_u64() * mesh_art_meta.PARTICLE_STRIDE + mesh_art_meta.PARTICLE_STRIDE <= art.len()
+}
+
+fn particle_off(idx: u32) -> u64 {
+    mesh_art_meta.PARTICLE_TABLE_OFF + idx.to_u64() * mesh_art_meta.PARTICLE_STRIDE
+}
+
+/// Scene index of particle emitter `idx`, or 0 when invalid.
+pub fn particle_scene_in(art: [u8], idx: u32) -> u32 {
+    if !particle_valid(art, idx) { return 0u32 }
+    rd_u32(art, particle_off(idx))
+}
+
+/// milo_art texture id of emitter `idx` (-1 = none/unmapped).
+pub fn particle_tex_in(art: [u8], idx: u32) -> i32 {
+    if !particle_valid(art, idx) { return -1i32 }
+    rd_i32(art, particle_off(idx) + 4u64)
+}
+
+/// Kind (PARTICLE_*) of emitter `idx`.
+/// Visibility state bits (see gh.scene_render.venue_state_visible).
+pub fn particle_state_in(art: [u8], idx: u32) -> u32 {
+    if !particle_valid(art, idx) { return 0u32 }
+    rd_u32(art, particle_off(idx) + 12u64)
+}
+
+pub fn particle_kind_in(art: [u8], idx: u32) -> u32 {
+    if !particle_valid(art, idx) { return PARTICLE_GENERIC }
+    rd_u32(art, particle_off(idx) + 8u64)
+}
+
+/// World position (milo x,y,z) of emitter `idx`; (0,0,0) invalid.
+pub fn particle_pos_in(art: [u8], idx: u32) -> (f32, f32, f32) {
+    if !particle_valid(art, idx) { return (0.0, 0.0, 0.0) }
+    let base = particle_off(idx) + 16u64
+    (rd_f32(art, base), rd_f32(art, base + 4u64), rd_f32(art, base + 8u64))
+}
+
+test "mesh_art_meta counts offsets ranges and ids match build_mesh_art.py" {
+    assert std.mem.size_of<gh.Game>() == 60849816u64
+    assert mesh_art_meta.HEADER_BYTES == 64u64
+    assert mesh_art_meta.SCENE_COUNT == 39u64
+    assert mesh_art_meta.NODE_COUNT == 2862u64
+    assert mesh_art_meta.MESH_COUNT == 1917u64
+    assert mesh_art_meta.GEOM_COUNT == 1204u64
+    assert mesh_art_meta.TOTAL_VERTS == 91755u64
+    assert mesh_art_meta.TOTAL_INDICES == 237336u64
+    assert mesh_art_meta.VERTEX_STRIDE == 28u64
+    assert mesh_art_meta.NODE_STRIDE == 132u64
+    assert mesh_art_meta.MESH_STRIDE == 120u64
+    assert mesh_art_meta.GEOM_STRIDE == 24u64
+    // gh_size() grew by MESH_ART_BYTES + 1 (the loaded flag, minus
+    // trailing padding absorbed) when mesh_art was appended at the
+    // end of Game: 16616816 -> 16867192, plus audio-engine fields
+
+
+    // (+144 -> 16867336; see visuals/milo_art/font_art tests).
+    assert std.mem.size_of<gh.Game>() == 60849816u64
+    assert std.mem.size_of<gh.Game>() < 67108864u64
+    // Tables and buffers are contiguous and tile the section exactly.
+    assert mesh_art_meta.NODE_TABLE_OFF == mesh_art_meta.HEADER_BYTES
+    assert mesh_art_meta.NODE_TABLE_OFF + mesh_art_meta.NODE_COUNT * mesh_art_meta.NODE_STRIDE == mesh_art_meta.MESH_TABLE_OFF
+    assert mesh_art_meta.MESH_TABLE_OFF + mesh_art_meta.MESH_COUNT * mesh_art_meta.MESH_STRIDE == mesh_art_meta.GEOM_TABLE_OFF
+    assert mesh_art_meta.GEOM_TABLE_OFF + mesh_art_meta.GEOM_COUNT * mesh_art_meta.GEOM_STRIDE == mesh_art_meta.VERTEX_BUF_OFF
+    assert mesh_art_meta.VERTEX_BUF_OFF + mesh_art_meta.TOTAL_VERTS * mesh_art_meta.VERTEX_STRIDE == mesh_art_meta.INDEX_BUF_OFF
+    assert mesh_art_meta.INDEX_BUF_OFF + mesh_art_meta.TOTAL_INDICES * 2u64 == mesh_art_meta.ANIM_TABLE_OFF
+    assert mesh_art_meta.ANIM_TABLE_OFF + mesh_art_meta.ANIM_TRACK_COUNT * mesh_art_meta.ANIM_TRACK_STRIDE + mesh_art_meta.ANIM_SAMPLE_COUNT * mesh_art_meta.ANIM_SAMPLE_STRIDE == mesh_art_meta.PARTICLE_TABLE_OFF
+    assert mesh_art_meta.PARTICLE_TABLE_OFF + mesh_art_meta.PARTICLE_COUNT * mesh_art_meta.PARTICLE_STRIDE == mesh_art_meta.MESH_ART_BYTES
+    assert mesh_art_meta.ANIM_TRACK_COUNT == 135u64
+    assert mesh_art_meta.ANIM_SAMPLE_COUNT == 1620u64
+    assert mesh_art_meta.PARTICLE_COUNT == 47u64
+    assert mesh_art_meta.ANIM_TRACK_STRIDE == 40u64
+    assert mesh_art_meta.ANIM_SAMPLE_STRIDE == 64u64
+    assert mesh_art_meta.PARTICLE_STRIDE == 40u64
+    // Scene ids/stems/sources and cumulative node/mesh ranges.
+    assert mesh_art_meta.SCENE_IDS[0u64] == "track/track"
+    assert mesh_art_meta.SCENE_IDS[1u64] == "ui/splash"
+    assert mesh_art_meta.SCENE_IDS[22u64] == "hud/streak_display"
+    assert mesh_art_meta.SCENE_IDS[23u64] == "world/battle"
+    assert mesh_art_meta.SCENE_IDS[28u64] == "world/arena"
+    assert mesh_art_meta.SCENE_IDS[29u64] == "world/small1"
+    assert mesh_art_meta.SCENE_IDS[30u64] == "world/stone"
+    assert mesh_art_meta.SCENE_STEMS[0u64] == "track"
+    assert mesh_art_meta.SCENE_STEMS[10u64] == "button"
+    assert mesh_art_meta.SCENE_SOURCE_RELS[0u64] == "track/gen/track.milo_ps2"
+    assert mesh_art_meta.SCENE_SOURCE_RELS[18u64] == "hud/gen/hud.milo_ps2"
+    let ntot = 0u32
+    let mtot = 0u32
+    for s in 0..mesh_art_meta.SCENE_COUNT {
+        assert mesh_art_meta.SCENE_NODE_START[s] == ntot
+        assert mesh_art_meta.SCENE_MESH_START[s] == mtot
+        ntot += mesh_art_meta.SCENE_NODE_COUNT[s]
+        mtot += mesh_art_meta.SCENE_MESH_COUNT[s]
+    }
+    assert ntot.to_u64() == mesh_art_meta.NODE_COUNT
+    assert mtot.to_u64() == mesh_art_meta.MESH_COUNT
+    // Track (scene 0) and HUD (scene 18) shapes from the builder run.
+    assert mesh_art_meta.SCENE_NODE_COUNT[0u64] == 139u32
+    assert mesh_art_meta.SCENE_MESH_COUNT[0u64] == 106u32
+    assert mesh_art_meta.SCENE_NODE_START[18u64] == 377u32
+    assert mesh_art_meta.SCENE_MESH_START[18u64] == 220u32
+    assert mesh_art_meta.SCENE_MESH_COUNT[10u64] == 0u32
+    // Venue scenes appended after HUD (indices 23..30; small1 and
+    // stone follow the original six at 29/30).
+    assert mesh_art_meta.SCENE_NODE_COUNT[23u64] == 106u32
+    assert mesh_art_meta.SCENE_MESH_COUNT[23u64] == 99u32
+    assert mesh_art_meta.SCENE_MESH_START[23u64] == 330u32
+    assert mesh_art_meta.SCENE_NODE_START[23u64] == 530u32
+    assert mesh_art_meta.SCENE_MESH_COUNT[28u64] == 163u32
+    assert mesh_art_meta.SCENE_NODE_COUNT[29u64] == 276u32
+    assert mesh_art_meta.SCENE_MESH_COUNT[29u64] == 192u32
+    assert mesh_art_meta.SCENE_NODE_START[29u64] == 2128u32
+    assert mesh_art_meta.SCENE_NODE_COUNT[30u64] == 220u32
+    assert mesh_art_meta.SCENE_MESH_COUNT[30u64] == 95u32
+    // First node/mesh/geometry and the splash poster binding.
+    assert mesh_art_meta.NODE_IDS[0u64] == "track_explode11.2.mesh"
+    assert mesh_art_meta.MESH_MAT_NAMES[0u64] == "explode_guitarneck.mat"
+    assert mesh_art_meta.MESH_TEX_NAMES[0u64] == "wood.tex"
+    assert mesh_art_meta.MESH_TEX_QUALIFIED[0u64] == "track_wood"
+    assert mesh_art_meta.MESH_MAT_NAMES[110u64] == "splash_poster.mat"
+    assert mesh_art_meta.MESH_TEX_NAMES[110u64] == "splash_poster.tex"
+    assert mesh_art_meta.MESH_TEX_QUALIFIED[110u64] == "splash_splash"
+    assert mesh_art_meta.GEOM_IDS[0u64] == "track/track:track_explode11.2.mesh"
+    assert mesh_art_meta.GEOM_IDS[94u64] == "ui/splash:main_wall.mesh"
+    assert mesh_art_meta.GEOM_IDS[164u64] == "world/battle:lightrig02.mesh"
+}
+
+test "mesh_art scene and name lookups" {
+    assert scene_count() == 39u64
+    assert node_count() == 2862u64
+    assert mesh_count() == 1917u64
+    assert geom_count() == 1204u64
+    assert scene_index("track/track") == 0i32
+    assert scene_index("track") == 0i32
+    assert scene_index("ui/splash") == 1i32
+    assert scene_index("splash") == 1i32
+    assert scene_index("hud/streak_display") == 22i32
+    assert scene_index("streak_display") == 22i32
+    assert scene_index("picture_endgame") == 16i32
+    assert scene_index("no_such_scene") == -1i32
+    assert scene_index("") == -1i32
+    assert scene_id(0u32) == "track/track"
+    assert scene_id(23u32) == "world/battle"
+    assert scene_id(29u32) == "world/small1"
+    assert scene_id(30u32) == "world/stone"
+    assert scene_id(31u32) == "lamps/battle"
+    assert scene_id(gh.lamps.SCENE_START) == "lamps/battle"
+    assert scene_id(38u32) == "lamps/stone"
+    assert scene_id(39u32) == ""
+    assert scene_stem(1u32) == "splash"
+    assert scene_stem(999u32) == ""
+    assert scene_source_rel(22u32) == "hud/gen/streak_display.milo_ps2"
+    assert scene_node_count(0u32) == 139u32
+    assert scene_mesh_count(0u32) == 106u32
+    assert scene_mesh_count(10u32) == 0u32
+    assert scene_node_start(18u32) == 377u32
+    assert scene_mesh_start(18u32) == 220u32
+    assert scene_node_count(23u32) == 106u32
+    assert scene_mesh_count(23u32) == 99u32
+    assert scene_index("world/arena") == 28i32
+    assert scene_index("arena") == 28i32
+    assert scene_index("world/small1") == 29i32
+    assert scene_index("small1") == 29i32
+    assert scene_index("world/stone") == 30i32
+    assert scene_index("stone") == 30i32
+    assert scene_node_count(29u32) == 276u32
+    assert scene_mesh_count(30u32) == 95u32
+    assert node_name(0u32) == "track_explode11.2.mesh"
+    assert node_name(530u32) == "lightrig02.mesh"
+    assert node_name(2128u32) == "tv_08.1.mesh"
+    assert node_name(2862u32) == ""
+    assert mesh_material_name(0u32) == "explode_guitarneck.mat"
+    assert mesh_texture_name(110u32) == "splash_poster.tex"
+    assert mesh_texture_qualified(110u32) == "splash_splash"
+    assert mesh_texture_name(1917u32) == ""
+    assert geom_id(94u32) == "ui/splash:main_wall.mesh"
+    assert geom_id(1204u32) == ""
+    assert KIND_GROUP == 0u32
+    assert KIND_MESH == 1u32
+    assert KIND_CAM == 2u32
+    assert ALPHA_OPAQUE == 0u32
+    assert ALPHA_TRANSLUCENT == 1u32
+    assert ALPHA_ADDITIVE == 2u32
+    assert MESH_FLAG_DYNAMIC == 32u32
+    assert DYN_KIND_NONE == 0u32
+    assert DYN_KIND_GENERIC == 1u32
+    assert DYN_KIND_LIGHT == 2u32
+    assert DYN_KIND_FLAME == 3u32
+    assert DYN_KIND_CROWD == 4u32
+    assert DYN_KIND_SMOKE == 5u32
+    assert DYN_KIND_PROP == 6u32
+}
+
+test "mesh_art synthetic art node mesh vertex and index accessors" {
+    let art = Vec.filled<u8>(mesh_art_meta.MESH_ART_BYTES, 0u8)
+    // Header: magic, version, counts matching mesh_art_meta.
+    art[0u64] = 'G'
+    art[1u64] = 'H'
+    art[2u64] = 'M'
+    art[3u64] = 'A'
+    put_u32(mut art, 4u64, 2u32)
+    put_u32(mut art, 8u64, 39u32)
+    put_u32(mut art, 12u64, 2862u32)
+    put_u32(mut art, 16u64, 1917u32)
+    put_u32(mut art, 20u64, 1204u32)
+    put_u32(mut art, 24u64, 91755u32)
+    put_u32(mut art, 28u64, 237336u32)
+    // Node 0: kinds/scene/parent/mesh/flags/draw + local/world.
+    let noff = mesh_art_meta.NODE_TABLE_OFF
+    put_u32(mut art, noff, 1u32)
+    put_u32(mut art, noff + 4u64, 0u32)
+    put_u32(mut art, noff + 8u64, 0xffffffffu32)
+    put_u32(mut art, noff + 12u64, 0u32)
+    put_u32(mut art, noff + 16u64, 0u32)
+    put_u32(mut art, noff + 20u64, 58u32)
+    put_f32(mut art, noff + 24u64, 1.0)
+    put_f32(mut art, noff + 24u64 + 16u64, 1.0)
+    put_f32(mut art, noff + 24u64 + 32u64, 1.0)
+    put_f32(mut art, noff + 24u64 + 36u64, 10.0)
+    put_f32(mut art, noff + 24u64 + 40u64, 20.0)
+    put_f32(mut art, noff + 24u64 + 44u64, 30.0)
+    put_f32(mut art, noff + 72u64, 1.0)
+    put_f32(mut art, noff + 72u64 + 16u64, 1.0)
+    put_f32(mut art, noff + 72u64 + 32u64, 1.0)
+    put_f32(mut art, noff + 72u64 + 36u64, 11.0)
+    put_f32(mut art, noff + 72u64 + 40u64, 21.0)
+    put_f32(mut art, noff + 72u64 + 44u64, 31.0)
+    // Mesh 0: node/geom/scene/counts/texture 228 (track_wood).
+    let moff = mesh_art_meta.MESH_TABLE_OFF
+    put_u32(mut art, moff, 0u32)
+    put_u32(mut art, moff + 4u64, 0u32)
+    put_u32(mut art, moff + 8u64, 0u32)
+    put_u32(mut art, moff + 12u64, 2u32)
+    put_u32(mut art, moff + 16u64, 3u32)
+    put_u32(mut art, moff + 20u64, 228u32)
+    put_u32(mut art, moff + 24u64, 1u32)
+    put_u32(mut art, moff + 28u64, 4u32)
+    put_f32(mut art, moff + 32u64, 0.25)
+    put_f32(mut art, moff + 36u64, 0.5)
+    put_f32(mut art, moff + 40u64, 0.75)
+    put_f32(mut art, moff + 44u64, 1.0)
+    put_f32(mut art, moff + 48u64, 2.0)
+    put_f32(mut art, moff + 52u64, 3.0)
+    put_f32(mut art, moff + 56u64, 0.0)
+    put_f32(mut art, moff + 60u64, 0.0)
+    put_f32(mut art, moff + 64u64, 1.0)
+    put_f32(mut art, moff + 68u64, 1.0)
+    put_f32(mut art, moff + 72u64, -1.0)
+    put_f32(mut art, moff + 76u64, -2.0)
+    put_f32(mut art, moff + 80u64, -3.0)
+    put_f32(mut art, moff + 84u64, 1.0)
+    put_f32(mut art, moff + 88u64, 2.0)
+    put_f32(mut art, moff + 92u64, 3.0)
+    put_f32(mut art, moff + 96u64, -9.0)
+    put_f32(mut art, moff + 100u64, -8.0)
+    put_f32(mut art, moff + 104u64, -7.0)
+    put_f32(mut art, moff + 108u64, 9.0)
+    put_f32(mut art, moff + 112u64, 8.0)
+    put_f32(mut art, moff + 116u64, 7.0)
+    // Geom 0: 2 verts at 0, 3 indices at 0.
+    let goff = mesh_art_meta.GEOM_TABLE_OFF
+    put_u32(mut art, goff, 0u32)
+    put_u32(mut art, goff + 4u64, 2u32)
+    put_u32(mut art, goff + 8u64, 0u32)
+    put_u32(mut art, goff + 12u64, 3u32)
+    // Vertex 0: pos (1,2,3), normal (127,0,-127), colour (10,20,30,40), uv (0.25,0.75).
+    let voff = mesh_art_meta.VERTEX_BUF_OFF
+    put_f32(mut art, voff, 1.0)
+    put_f32(mut art, voff + 4u64, 2.0)
+    put_f32(mut art, voff + 8u64, 3.0)
+    art[voff + 12u64] = 127u8
+    art[voff + 13u64] = 0u8
+    art[voff + 14u64] = 129u8
+    art[voff + 15u64] = 0u8
+    art[voff + 16u64] = 10u8
+    art[voff + 17u64] = 20u8
+    art[voff + 18u64] = 30u8
+    art[voff + 19u64] = 40u8
+    put_f32(mut art, voff + 20u64, 0.25)
+    put_f32(mut art, voff + 24u64, 0.75)
+    // Vertex 1: pos (-1,-2,-3), normal (0,127,0), white, uv (1,0).
+    let v1 = voff + 28u64
+    put_f32(mut art, v1, -1.0)
+    put_f32(mut art, v1 + 4u64, -2.0)
+    put_f32(mut art, v1 + 8u64, -3.0)
+    art[v1 + 12u64] = 0u8
+    art[v1 + 13u64] = 127u8
+    art[v1 + 14u64] = 0u8
+    art[v1 + 16u64] = 255u8
+    art[v1 + 17u64] = 255u8
+    art[v1 + 18u64] = 255u8
+    art[v1 + 19u64] = 255u8
+    put_f32(mut art, v1 + 20u64, 1.0)
+    put_f32(mut art, v1 + 24u64, 0.0)
+    // Indices 0, 1, 0 as u16 LE.
+    let ioff = mesh_art_meta.INDEX_BUF_OFF
+    art[ioff] = 0u8
+    art[ioff + 1u64] = 0u8
+    art[ioff + 2u64] = 1u8
+    art[ioff + 3u64] = 0u8
+    art[ioff + 4u64] = 0u8
+    art[ioff + 5u64] = 0u8
+    // Header and node accessors.
+    assert header_valid_in(art)
+    assert node_kind_in(art, 0u32) == KIND_MESH
+    assert node_scene_in(art, 0u32) == 0u32
+    assert node_parent_in(art, 0u32) == -1i32
+    assert node_mesh_index_in(art, 0u32) == 0i32
+    assert node_flags_in(art, 0u32) == 0u32
+    assert node_draw_order_in(art, 0u32) == 58u32
+    assert node_local_component_in(art, 0u32, 0u32) == 1.0
+    assert node_local_component_in(art, 0u32, 12u32) == 0.0
+    let (ltx, lty, ltz) = node_local_translation_in(art, 0u32)
+    assert ltx == 10.0 && lty == 20.0 && ltz == 30.0
+    let (wtx, wty, wtz) = node_world_translation_in(art, 0u32)
+    assert wtx == 11.0 && wty == 21.0 && wtz == 31.0
+    let (cn, cf, cv) = node_cam_in(art, 0u32)
+    assert cn == 0.0 && cf == 0.0 && cv == 0.0
+    // Mesh accessors.
+    assert mesh_node_in(art, 0u32) == 0i32
+    assert mesh_name_in(art, 0u32) == "track_explode11.2.mesh"
+    assert mesh_geom_in(art, 0u32) == 0i32
+    assert mesh_scene_in(art, 0u32) == 0u32
+    assert mesh_vertex_count_in(art, 0u32) == 2u32
+    assert mesh_index_count_in(art, 0u32) == 3u32
+    assert mesh_texture_id_in(art, 0u32) == 228i32
+    assert milo_art_meta.TEX_IDS[228u64] == "track_wood"
+    assert mesh_alpha_mode_in(art, 0u32) == ALPHA_TRANSLUCENT
+    assert mesh_flags_in(art, 0u32) == MESH_FLAG_BLACK_MASK
+    let (mr, mg, mb, ma) = mesh_mat_color_in(art, 0u32)
+    assert mr == 0.25 && mg == 0.5 && mb == 0.75 && ma == 1.0
+    let (su, sv) = mesh_uv_scale_in(art, 0u32)
+    assert su == 2.0 && sv == 3.0
+    let (u0, v0, u1, v1b) = mesh_uv_bounds_in(art, 0u32)
+    assert u0 == 0.0 && v0 == 0.0 && u1 == 1.0 && v1b == 1.0
+    assert mesh_local_bound_in(art, 0u32, 0u32) == -1.0
+    assert mesh_local_bound_in(art, 0u32, 5u32) == 3.0
+    assert mesh_world_bound_in(art, 0u32, 2u32) == -7.0
+    assert mesh_world_bound_in(art, 0u32, 6u32) == 0.0
+    assert geom_vertex_count_in(art, 0i32) == 2u32
+    assert geom_index_count_in(art, 0i32) == 3u32
+    assert geom_vertex_count_in(art, -1i32) == 0u32
+    // Vertex/index accessors.
+    let (px, py, pz) = mesh_vertex_pos_in(art, 0u32, 0u32)
+    assert px == 1.0 && py == 2.0 && pz == 3.0
+    let (nx, ny, nz) = mesh_vertex_normal_in(art, 0u32, 0u32)
+    assert nx == 1.0 && ny == 0.0 && nz == -1.0
+    let (uu, vv) = mesh_vertex_uv_in(art, 0u32, 0u32)
+    assert uu == 0.25 && vv == 0.75
+    assert mesh_vertex_color_packed_in(art, 0u32, 0u32) == ((40u32 << 24u32) | (30u32 << 16u32) | (20u32 << 8u32) | 10u32)
+    let (qx, qy, qz) = mesh_vertex_pos_in(art, 0u32, 1u32)
+    assert qx == -1.0 && qy == -2.0 && qz == -3.0
+    let (qn1, qn2, _qn3) = mesh_vertex_normal_in(art, 0u32, 1u32)
+    assert qn1 == 0.0 && qn2 == 1.0
+    assert mesh_vertex_color_packed_in(art, 0u32, 1u32) == 0xffffffffu32
+    assert mesh_index_in(art, 0u32, 0u32) == 0u32
+    assert mesh_index_in(art, 0u32, 1u32) == 1u32
+    assert mesh_index_in(art, 0u32, 2u32) == 0u32
+    assert mesh_index_in(art, 0u32, 3u32) == 0u32
+    // Guards: out-of-range mesh/node/vertex and a short buffer.
+    assert mesh_vertex_count_in(art, 1917u32) == 0u32
+    assert mesh_texture_id_in(art, 1917u32) == -1i32
+    assert mesh_name_in(art, 1917u32) == ""
+    assert !mesh_is_dynamic_in(art, 0u32)
+    assert mesh_dynamic_kind_in(art, 0u32) == DYN_KIND_NONE
+    assert !mesh_is_dynamic_in(art, 1917u32)
+    let (gx, gy, gz) = mesh_vertex_pos_in(art, 0u32, 2u32)
+    assert gx == 0.0 && gy == 0.0 && gz == 0.0
+    assert node_parent_in(art, 2862u32) == -1i32
+    assert node_kind_in(art, 2862u32) == 0u32
+    let short_art = Vec.filled<u8>(128u64, 0u8)
+    assert !header_valid_in(short_art)
+    assert mesh_vertex_count_in(short_art, 0u32) == 0u32
+    assert mesh_texture_id_in(short_art, 0u32) == -1i32
+    let (sx, _sy, _sz) = mesh_vertex_pos_in(short_art, 0u32, 0u32)
+    assert sx == 0.0
+    let zero_art = Vec.filled<u8>(mesh_art_meta.MESH_ART_BYTES, 0u8)
+    assert !header_valid_in(zero_art)
+}
+
+test "mesh_art dynamic flag and kind decoding" {
+    let art = Vec.filled<u8>(mesh_art_meta.MESH_ART_BYTES, 0u8)
+    let moff = mesh_art_meta.MESH_TABLE_OFF
+    // Mesh 0: DYNAMIC flag with CROWD kind (4 << 6 | 32) plus the
+    // rep-instance bit, which must not leak into the kind.
+    put_u32(mut art, moff + 28u64, MESH_FLAG_DYNAMIC | (DYN_KIND_CROWD << MESH_FLAG_DYNAMIC_KIND_SHIFT) | MESH_FLAG_REP_INSTANCE)
+    assert mesh_is_dynamic_in(art, 0u32)
+    assert mesh_dynamic_kind_in(art, 0u32) == DYN_KIND_CROWD
+    // Mesh 1: kind bits set without the dynamic flag -> static.
+    put_u32(mut art, moff + mesh_art_meta.MESH_STRIDE + 28u64, DYN_KIND_FLAME << MESH_FLAG_DYNAMIC_KIND_SHIFT)
+    assert !mesh_is_dynamic_in(art, 1u32)
+    assert mesh_dynamic_kind_in(art, 1u32) == DYN_KIND_NONE
+    // Mesh 2: DYNAMIC with PROP kind.
+    put_u32(mut art, moff + 2u64 * mesh_art_meta.MESH_STRIDE + 28u64, MESH_FLAG_DYNAMIC | (DYN_KIND_PROP << MESH_FLAG_DYNAMIC_KIND_SHIFT))
+    assert mesh_is_dynamic_in(art, 2u32)
+    assert mesh_dynamic_kind_in(art, 2u32) == DYN_KIND_PROP
+}
+
+test "mesh_art v2 anim track and particle accessors" {
+    assert anim_track_count() == 135u64
+    assert particle_count() == 47u64
+    let art = Vec.filled<u8>(mesh_art_meta.MESH_ART_BYTES, 0u8)
+    // Track 0 descriptor: mesh 7, 3 samples at record 0, period
+    // 2000ms loop, has_mat=1.
+    let toff = mesh_art_meta.ANIM_TABLE_OFF
+    put_u32(mut art, toff, 7u32)
+    put_u32(mut art, toff + 4u64, 3u32)
+    put_u32(mut art, toff + 8u64, 2000u32)
+    put_u32(mut art, toff + 12u64, ANIM_MODE_LOOP)
+    put_u32(mut art, toff + 16u64, 0u32)
+    put_u32(mut art, toff + 20u64, 1u32)
+    // Track 1 descriptor: mesh 9, 2 samples at record 3, clamp.
+    let toff1 = toff + mesh_art_meta.ANIM_TRACK_STRIDE
+    put_u32(mut art, toff1, 9u32)
+    put_u32(mut art, toff1 + 4u64, 2u32)
+    put_u32(mut art, toff1 + 8u64, 500u32)
+    put_u32(mut art, toff1 + 12u64, ANIM_MODE_CLAMP)
+    put_u32(mut art, toff1 + 16u64, 3u32)
+    // Samples start after all 50 descriptors (meta count).
+    let sbase = toff + mesh_art_meta.ANIM_TRACK_COUNT * mesh_art_meta.ANIM_TRACK_STRIDE
+    put_f32(mut art, sbase + 36u64, 42.5)
+    put_f32(mut art, sbase + 48u64, 0.25)
+    put_f32(mut art, sbase + 52u64, 0.5)
+    put_f32(mut art, sbase + 56u64, 0.75)
+    put_f32(mut art, sbase + 60u64, 1.0)
+    // Sample record 3 (track 1's first): translation x = -3.
+    let s3 = sbase + 3u64 * mesh_art_meta.ANIM_SAMPLE_STRIDE
+    put_f32(mut art, s3 + 36u64, -3.0)
+    assert anim_track_mesh_in(art, 0u32) == 7u32
+    assert anim_track_sample_count_in(art, 0u32) == 3u32
+    assert anim_track_period_ms_in(art, 0u32) == 2000u32
+    assert anim_track_mode_in(art, 0u32) == ANIM_MODE_LOOP
+    assert anim_track_has_mat_in(art, 0u32)
+    assert !anim_track_has_mat_in(art, 1u32)
+    assert mesh_anim_track_in(art, 7u32) == 0i32
+    assert mesh_anim_track_in(art, 9u32) == 1i32
+    assert mesh_anim_track_in(art, 8u32) == -1i32
+    assert mesh_anim_track_in(art, 1917u32) == -1i32
+    assert anim_track_sample_component_in(art, 0u32, 0u32, 9u32) == 42.5
+    assert anim_track_sample_component_in(art, 1u32, 0u32, 9u32) == -3.0
+    assert anim_track_sample_component_in(art, 0u32, 3u32, 9u32) == 0.0
+    assert anim_track_sample_component_in(art, 0u32, 0u32, 12u32) == 0.0
+    let (cr, cg, cb, ca) = anim_track_sample_color_in(art, 0u32, 0u32)
+    assert cr == 0.25 && cg == 0.5 && cb == 0.75 && ca == 1.0
+    let (dr, _dg, _db, da) = anim_track_sample_color_in(art, 0u32, 99u32)
+    assert dr == 1.0 && da == 1.0
+    // Particle 0: scene 29, tex 5, flame, pos (10,20,30).
+    let poff = mesh_art_meta.PARTICLE_TABLE_OFF
+    put_u32(mut art, poff, 29u32)
+    put_u32(mut art, poff + 4u64, 5u32)
+    put_u32(mut art, poff + 8u64, PARTICLE_FLAME)
+    put_f32(mut art, poff + 16u64, 10.0)
+    put_f32(mut art, poff + 20u64, 20.0)
+    put_f32(mut art, poff + 24u64, 30.0)
+    assert particle_scene_in(art, 0u32) == 29u32
+    assert particle_tex_in(art, 0u32) == 5i32
+    assert particle_kind_in(art, 0u32) == PARTICLE_FLAME
+    let (px, py, pz) = particle_pos_in(art, 0u32)
+    assert px == 10.0 && py == 20.0 && pz == 30.0
+    assert particle_scene_in(art, 51u32) == 0u32
+    assert particle_tex_in(art, 51u32) == -1i32
+    assert particle_kind_in(art, 51u32) == PARTICLE_GENERIC
+    let (gx, _gy, _gz) = particle_pos_in(art, 51u32)
+    assert gx == 0.0
+    // Short buffer guards.
+    let short_art = Vec.filled<u8>(128u64, 0u8)
+    assert mesh_anim_track_in(short_art, 7u32) == -1i32
+    assert anim_track_sample_component_in(short_art, 0u32, 0u32, 0u32) == 0.0
+    assert particle_scene_in(short_art, 0u32) == 0u32
+}

@@ -1,0 +1,983 @@
+namespace gh
+
+pub const SCR_W: i32 = 960
+pub const SCR_H: i32 = 540
+pub const PIXELS: u64 = 518400u64
+
+@repr(C) @derive(Copy)
+pub struct Note {
+    pub start_ms: u32,
+    pub end_ms: u32,
+    pub lane: u8,
+    pub flags: u8,
+    pub state: u8,       // 0 pending, 1 hit/active, 2 missed, 3 finished sustain
+    pub pad: u8,
+    pub tail_ticks: u16, // 25 ticks per beat (scoring.dtb points.tail = 25)
+    pub awarded: u16,
+}
+
+@repr(C) @derive(Copy)
+pub struct Phrase {
+    pub start_ms: u32,
+    pub end_ms: u32,
+    pub done: u8,
+    pub pad: [u8; 3],
+}
+
+@repr(C)
+pub struct Game {
+    // Must stay first: the browser host reads the framebuffer at state_ptr + 0.
+    pub fb: [u32; 518400],
+    pub atlas: [u8; 655360],
+    pub logos: [u8; 1103872],
+    // Trailing ui.bin sprite sections (tools/build_ui_assets.py): status
+    // character renders (19 x 64x128 RGBA) and store posters/logos (8 x 64x64).
+    pub status_art: [u8; 622592],
+    pub poster_art: [u8; 131072],
+    pub notes: [Note; 2304],
+    pub phrases: [Phrase; 256],
+    pub phase: u8,          // 0 title, 1 menu, 2 playing, 3 paused, 4 results, 5 loading
+    pub tab: u8,            // 0 career, 1 bonus
+    pub diff: u8,           // 0 easy, 1 medium, 2 hard, 3 expert
+    pub failed: u8,
+    pub feedback_kind: u8,  // 0 none, 1 hit, 2 miss
+    pub pad0: u8,
+    pub cursor: u16,        // index inside current tab
+    pub sel_song: u16,      // global song index selected in menu
+    pub cur_song: u16,      // song being played
+    pub note_count: u32,
+    pub phrase_count: u32,
+    pub song_len_ms: u32,
+    pub song_time_ms: u32,
+    pub anim_ms: u32,
+    pub score: u32,
+    pub combo: u32,
+    pub max_combo: u32,
+    pub health: i32,        // 0..1000
+    pub sp_energy: u32,     // 0..1000
+    pub sp_timer: u32,      // remaining active star power ms
+    pub sp_phrases_hit: u32,
+    pub hit_notes: u32,
+    pub miss_notes: u32,
+    pub total_notes: u32,
+    pub feedback_ms: u32,
+    pub feedback_value: u32,
+    pub lead_muted: u32, // 1 after a miss, until the next hit
+    pub strum_flash: u16,
+    pub lane_flash: [u16; 5],
+    pub lane_miss: [u16; 5],
+    pub loaded: u8,
+    pub prev_phase: u8,
+    pub held_frets: u8,
+    pub strum_held: u8,
+    pub feedback_grade: u8, // 0 ok, 1 good (<=70ms), 2 perfect (<=30ms)
+    pub feedback_lane: u8, // lane of the latest hit/miss popup (was pad1)
+    pub base_score: u32,    // sum of note head points + sustain ticks (GH2 star-rating base)
+    pub matcher: gh.orig.PlayerMatcher,
+    pub watcher: gh.orig.TrackWatcher,
+    pub crowd: gh.orig.CrowdMeter,
+    pub guitar: gh.orig.GuitarControllerState,
+    pub nowbar: f32,
+    pub beat_clock: gh.orig.BeatGridClock,
+    pub beat_timer_ms: u32,
+    pub beat_phase: u32,
+    pub beat_position: f32, // FUN_0023e3a8: beat_clock.ticks / 480.0
+    pub track_events: gh.orig.TrackEventScheduler,
+    // Beatmatcher runtime note scan/activation/pitch state (FUN_002484b0/48528/
+    // 488a0/489d0/48c50/48d58/48e08 and parser MIDI helpers).
+    pub beat_runtime: gh.orig.BeatRuntimeState,
+    // Options audio state (FUN_0010e998/FUN_0010e3a8): band/guitar/fx
+    // volume-ladder indices, mute_fx, stereo/video flags and sync offset.
+    pub options: gh.orig.OptionsState,
+    pub stats: gh.orig.StatsState,
+    pub mode: u8,
+    // FUN_00121378 practice pitch envelope tuning and FUN_00121830/00121ce0
+    // per-player group runtime counters.
+    pub practice_tuning: gh.orig.PracticePitchTuning,
+    pub player_group: gh.orig.PlayerGroupState,
+    // Performer helper state (FUN_0010f360..FUN_001131a0): song timing/sync,
+    // HUD counters, peak/fail latches, big-note queue and star-power bridge.
+    pub runtime: gh.orig.PlayerRuntime,
+    pub big_notes: gh.orig.BigNoteState,
+    pub sp_state: gh.orig.StarPowerPlayerState,
+    // sub3-d wave (0x200000-0x24ffff): packed env params, serial base6,
+    // scroll-list offset and offset-scale sub-object state.
+    pub env_params: gh.orig.EnvParams,
+    pub serial6: gh.orig.SerialBase6,
+    pub scroll: gh.orig.ScrollListState,
+    pub offset_scale: gh.orig.OffsetScaleState,
+    // Tempo map object (FUN_00303018/FUN_003030e0/FUN_00303150): tick<->ms
+    // conversion state, currently unused by the fixed 120 BPM grid below.
+    pub tempo_map: gh.orig.TempoMapState,
+    // 0x130000-0x16ffff wave: dir id groups, 4x5 text object, animation
+    // state, voice parent, entry list selection and track dispatch counters.
+    pub dir_groups: gh.orig.DirGroups,
+    pub text_object: gh.orig.TextObject,
+    pub anim: gh.orig.AnimObj,
+    pub voice_parent: gh.orig.VoiceParent,
+    pub entry_list: gh.orig.EntryList16,
+    pub track_dispatch: gh.orig.TrackDispatch,
+    // Sub4 wave (0x130000-0x16ffff): dispatch counters, mesh pools, 0x30
+    // record slots, seek state machine and voice tick state.
+    pub sub4: gh.orig.Sub4State,
+    // sub4-e timing accumulator and ring sample state used by update_play.
+    pub sub4_timing: gh.orig.Sub4Timing,
+    pub sub4_ring: gh.orig.Sub4Ring5,
+    // Sub4 wave (0x200000-0x24ffff): keyframe envelope (FUN_00200ce0),
+    // beat-event cursor (FUN_00234310) and controller apply (FUN_00235310).
+    pub sub4_keys: gh.orig.KeyframeLayer,
+    pub sub4_events: gh.orig.EventCursor234,
+    pub sub4_ctrl: gh.orig.CtrlApply310,
+    // Sub5c wave (0x3a0000-0x400000): STL containers, RTTI iterators,
+    // registry setters, heap/insertion sorts and DMA packet queue state.
+    pub sub5c: gh.orig.Sub5cState,
+    // Performer audio state: song time of the last successful hit (-1 =
+    // none this attempt), whether a hit note is currently sounding, and
+    // the smoothed lead-guitar gain (linear, before the host scaling).
+    pub last_hit_ms: i32,
+    pub lead_sounding: u8,
+    pub guitar_gain_smooth: f32,
+    // Trailing ui.bin visual sections (tools/build_visual_assets.py):
+    // 76 photos (128x128) + 20 surfaces (128x256) + 2 pictures (64x64),
+    // each stored as a 768-byte RGB palette followed by 8-bit indexed
+    // pixels; see visual_meta.blood for the exact layout/offsets.
+    // Appended at the end so every pre-existing field keeps its offset
+    // (the C/WASM hosts only rely on `fb` at offset 0 and gh_size()).
+    // VISUAL_BYTES (visual_meta) must equal this array length.
+    pub visual_art: [u8; 1984000],
+    pub visual_loaded: u8, // 1 only when the full visual section was copied by load_ui
+    // Trailing ui.bin milo_art section (tools/build_milo_art.py): original
+    // .milo_ps2 textures (decoded by tools/milo_ps2_decomp.py), stored as
+    // one record per unique texture -- a 1024-byte RGBA palette followed
+    // by 8-bit palette indices; see milo_art_meta.blood for the exact
+    // per-texture offsets/sizes/ids. Appended at the end, after
+    // visual_art/visual_loaded, so every pre-existing field keeps its
+    // offset. MILO_ART_BYTES (milo_art_meta) must equal this length.
+    pub milo_art: [u8; 34183808],
+    pub milo_art_loaded: u8, // 1 only when the full milo_art section was copied by load_ui
+    // UI parity panel state (vis-ui-content), appended at the end so every
+    // pre-existing field keeps its offset. Focus indices follow the BandButton
+    // lists on their screens: pause 0=RESUME,1=RESTART,2=AUDIO,3=VIDEO,4=QUIT;
+    // results 0=CONTINUE,1=MORE STATS; lose 0=RETRY,1=NEW SONG,2=EXIT.
+    pub ui_pause_focus: u8,
+    pub ui_pause_msg: u8, // nonzero while the pause menu shows the options or the lefty restart prompt (gh.game PAUSE_*)
+    pub ui_results_focus: u8,
+    pub ui_results_stats: u8, // 1 while the Detailed Breakdown view is showing
+    pub ui_lose_focus: u8,
+    pub ui_pad0: u8,
+    pub ui_pad1: u8,
+    pub ui_pad2: u8,
+    pub ui_streaks_broken: u32, // streaks ended by a miss/overstrum this run
+    pub ui_msg_until_ms: u32, // anim_ms deadline for the pause placeholder line
+    // Menu-flow + per-song progress state (ui_flow/ui_setlist/ui_progress),
+    // appended at the end so every pre-existing field keeps its offset
+    // (hosts only rely on `fb` at offset 0 and gh_size()).
+    // menu_screen (phase-1 subtype, gh.ui_flow.SCREEN_*): 0 main, 1 career
+    // difficulty, 2 career hub, 3 venue select, 4 song list, 5 quickplay
+    // difficulty, 6 notice, 7 options. menu_focus is the highlighted button/row index
+    // on the current screen; menu_mode is 0 quickplay / 1 career.
+    pub menu_screen: u8,
+    pub menu_focus: u8,
+    pub menu_mode: u8,
+    pub menu_return: u8, // screen a notice/setlist-back returns to
+    pub menu_notice: u8, // notice kind (gh.ui_flow.NOTICE_*)
+    pub career_venue: u8, // focused/chosen career venue 0..7
+    pub progress_recorded: u8, // per-attempt latch for ui_progress.record_result
+    pub venue_prev: u8, // previous venue focus 0..7 (fills the pre-u32 pad byte; 0.3s carousel tween start)
+    pub venue_change_ms: u32, // anim_ms of last venue-focus change (0.3s scroll)
+    // Minimal per-song progress (plan §6/§11 P1-9), indexed by global song
+    // id 0..63, zero = never beaten. Written once per finished attempt by
+    // gh.ui_progress.record_result (see ui_progress.blood).
+    pub song_best_score: [u32; 64],
+    pub song_stars: [u8; 64],
+    pub song_beaten: [u8; 64],
+    // Trailing ui.bin font_art section (tools/build_font_art.py): original
+    // GH2 RndFont glyph atlases (tight ink crops shelf-packed per face;
+    // alpha-only for white-mask faces, RGBA for the baked halo/outline
+    // faces), appended at the very end so every pre-existing field keeps
+    // its offset (hosts only rely on `fb` at offset 0 and gh_size()).
+    // FONT_ART_BYTES (font_art_meta) must equal this array length.
+    pub font_art: [u8; 1884672],
+    pub font_art_loaded: u8, // 1 only when the full font_art section was copied by load_ui
+
+
+    // Trailing ui.bin mesh_art section (tools/build_mesh_art.py): original
+    // .milo_ps2 mesh geometry (track highway/gems/nowbars/smasher meshes
+    // plus the curated UI/HUD scene meshes), stored as node/mesh/geometry
+    // tables over a deduplicated vertex/index pool; see mesh_art_meta.blood
+    // and docs/mesh_art_format.md for the exact layout. Appended at the
+    // very end so every pre-existing field keeps its offset (hosts only
+    // rely on `fb` at offset 0 and gh_size()). MESH_ART_BYTES (mesh_art_meta)
+    // must equal this array length.
+    pub mesh_art: [u8; 3791556],
+    pub mesh_art_loaded: u8, // 1 only when the full mesh_art section was copied by load_ui
+    // Audio-engine state (audio-engine), appended at the very end so every
+    // pre-existing field keeps its offset. whammy_deflect is the smoothed
+    // 0..1 whammy deflection (see game.blood whammy_pitch_ratio); the SFX
+    // ring/loop latches live in gh.audio_events (audio_events.blood).
+    pub whammy_deflect: f32,
+    pub audio_sfx_queue: gh.audio_events.SfxQueue,
+    pub sfx_crowd_loop: u8, // 1 while a crowd-loop start event is outstanding
+    pub sfx_star_loop: u8, // 1 while a star-power loop start is outstanding
+    pub audio_pad0: u8,
+    pub audio_pad1: u8,
+
+    // Options screens state (ui_options, appended at the end so every
+    // pre-existing field keeps its offset). opt_screen (gh.ui_options.SUB_*):
+    // 0 root, 1 audio, 2 video, 3 manage band/data, 4 memory card,
+    // 5 bonus, 6 credits, 7 lag calibration, 8 progressive-scan confirm.
+    // opt_focus is the highlighted row/button on the current sub-screen,
+    // opt_scroll the credits list offset. opt_autosave_off is inverted so
+    // the zero state means autosave ON (mem_card_screen autosave.chk).
+    // lag_ms mirrors options.sync_offset; stage/hits/sum/deadlines drive
+    // the lag_panel countdown + measuring states (see ui_options.blood).
+    pub opt_lag_ms: i32,
+    pub opt_lag_sum_ms: i32,
+    pub opt_lag_deadline_ms: u32,
+    pub opt_lag_start_ms: u32,
+    pub opt_screen: u8,
+    pub opt_focus: u8,
+    pub opt_scroll: u8,
+    pub opt_autosave_off: u8,
+    pub opt_lag_stage: u8,
+    pub opt_lag_hits: u8,
+    // The fret1/fret2 boxes of the helpbar on screen, for the mouse
+    // (gh.ui_helpbar.label_code; 0 none).
+    pub help_fret1: u8,
+    pub help_fret2: u8,
+
+
+    // Practice mode + Training/Multiplayer shells (feat-practice), appended
+    // at the very end so every pre-existing field keeps its offset (hosts
+    // only rely on `fb` at offset 0 and gh_size()). See ui_practice.blood:
+    // practice_active gates MODE_PRACTICE in reset_play_state; the section
+    // cache is derived from chart note clusters by refresh_sections.
+    pub practice_active: u8, // 1 while a practice run/setup is in progress
+    pub practice_dirty: u8, // section cache needs a refresh from charts
+    pub practice_pause_focus: u8, // pract_pause row (see ui_practice)
+    pub tut_detail: u8, // training screen: 0 training, 3 tutorials, 1 lessons, 2 lesson detail
+    pub tut_group: u8, // selected tutorial group 0..2
+    pub tut_lesson: u8, // selected lesson inside the group
+    pub multi_notice: u8, // 1 while the 2-controller notice is showing
+    pub multi_sel: u8, // selected multiplayer mode row 0 coop/1 face-off/2 pro
+    pub practice_song: u16, // setup-screen song (global id), seeded from sel_song
+    pub practice_speed: u32, // percent 50..100 (original presets 100/90/80/60)
+    pub practice_start_ms: u32, // range start (chart timeline)
+    pub practice_end_ms: u32, // range end (chart timeline, exclusive)
+    pub practice_clock_ms: u32, // virtual timeline position (scaled by speed)
+    pub practice_section_idx: u32, // first section of the range
+    pub practice_loops: u32, // restarts from the end panel this run
+    pub practice_secs: u32, // cached section count 0..32
+    pub practice_sec_starts: [u32; 32],
+    pub practice_sec_ends: [u32; 32],
+
+    // Real-SFX integration (audio-integrate), appended at the very end so
+    // every pre-existing field keeps its offset. sfx_menu_music latches
+    // the title-screen metaloop; sfx_crowd_* latch the active dynamic
+    // per-venue/per-state crowd loop (see gh.audio_events.sync_crowd_loop).
+    pub sfx_menu_music: u8, // 1 while the title metaloop start is outstanding
+    pub sfx_crowd_venue: u8, // venue index of the active crowd loop
+    pub sfx_crowd_state: u8, // audio_events CROWD_STATE_* of the active loop
+    pub sfx_crowd_active: u8, // 1 while a dynamic crowd loop is outstanding
+    pub sfx2_pad0: u8,
+    pub sfx2_pad1: u8,
+    pub sfx2_pad2: u8,
+    pub sfx2_pad3: u8,
+    pub career: gh.career_state.CareerState,
+    // Local 2-player multiplayer (feat-multiplayer-play), appended at the
+    // very end so every pre-existing field keeps its offset (hosts only
+    // rely on `fb` at offset 0 and gh_size()). Player 1 keeps the
+    // original score/combo/health/sp_*/notes.state path above untouched;
+    // player 2 gets a parallel state set here: per-note judgement state
+    // and sustain awards indexed exactly like `notes`, per-phrase done
+    // flags indexed like `phrases`, and its own matcher/watcher/crowd/
+    // stats/runtime/guitar/star-power objects (gh.orig types, player
+    // slot 1). `mode` holds MODE_MULTI_COOP/VS/FO while multi_active.
+    // multi_winner: 0 none/tie, 1 player 1, 2 player 2 (competitive
+    // modes; co-op finished runs stay 0, a co-op fail sets failed=1).
+    // multi_failed: 0 none, 1 player 1 eliminated, 2 player 2 eliminated.
+    // p2_input_mask is the one-shot latched P2 input for the next tick
+    // (gh_set_p2_input / gh_tick_multi; same bit layout as the P1 mask:
+    // frets 0..4 held, 5 strum held, 8..12 fret edges, 13 strum edge,
+    // 22 star power, 27 whammy held). tick() consumes and clears it.
+    pub multi_active: u8,
+    pub multi_failed: u8,
+    pub multi_winner: u8,
+    pub p2_pad3: u8,
+    pub p2_input_mask: u32,
+    pub p2_score: u32,
+    pub p2_combo: u32,
+    pub p2_max_combo: u32,
+    pub p2_health: i32,
+    pub p2_sp_energy: u32,
+    pub p2_sp_timer: u32,
+    pub p2_sp_phrases_hit: u32,
+    pub p2_hit_notes: u32,
+    pub p2_miss_notes: u32,
+    pub p2_base_score: u32,
+    pub p2_feedback_kind: u8, // 0 none, 1 hit, 2 miss, 3 overstrum
+    pub p2_feedback_grade: u8,
+    pub p2_feedback_lane: u8,
+    pub p2_pad0: u8,
+    pub p2_feedback_ms: u32,
+    pub p2_feedback_value: u32,
+    pub p2_last_hit_ms: i32,
+    pub p2_lead_muted: u32,
+    pub p2_notes_state: [u8; 2304], // 0 pending, 1 hit/active, 2 missed, 3 finished sustain (per notes[] index)
+    pub p2_notes_awarded: [u16; 2304],
+    pub p2_phrases_done: [u8; 256],
+    pub p2_lane_flash: [u16; 5],
+    pub p2_lane_miss: [u16; 5],
+    pub p2_held_frets: u8,
+    pub p2_strum_held: u8,
+    pub p2_pad1: u8,
+    pub p2_pad2: u8,
+    pub p2_matcher: gh.orig.PlayerMatcher,
+    pub p2_watcher: gh.orig.TrackWatcher,
+    pub p2_crowd: gh.orig.CrowdMeter,
+    pub p2_stats: gh.orig.StatsState,
+    pub p2_runtime: gh.orig.PlayerRuntime,
+    pub p2_guitar: gh.orig.GuitarControllerState,
+    pub p2_sp_state: gh.orig.StarPowerPlayerState,
+    pub p2_streaks_broken: u32,
+    pub multi_pad0: u32,
+    // Cached 3D venue backdrop (vis-world-3d), appended at the very
+    // end so every pre-existing field keeps its offset.
+    pub venue_cache: [u32; 518400],
+    pub venue_cache_venue: u8,
+    pub venue_cache_valid: u8,
+    // Decoded-animation timestamps (goal-anim), appended at the very end
+    // so every pre-existing field keeps its offset (hosts rely on fb@0 +
+    // gh_size()). sp_deploy_ms = anim_ms of the last star-power deploy
+    // (extend_anim range 2000-2025 kick); results_since_ms = anim_ms when
+    // phase entered results (receipt_on slide-in + lose explode);
+    // setlist_* drive the ss_songlist paper/list scroll tween;
+    // focus_change_ms stamps menu focus changes (button.tnm x-pulse).
+    pub sp_deploy_ms: u32,
+    pub results_since_ms: u32,
+    pub setlist_from_start: u32,
+    pub setlist_seen_start: u32,
+    pub setlist_change_ms: u32,
+    pub between_until_ms: u32, // plain "Loading" card after a song
+    pub focus_change_ms: u32,
+    // Audio parity pass (goal-audio), appended at the very end. Loop
+    // latches for the panel/streams loops driven from audio_events
+    // (credits, tutorial backing, postshow, wingame, encore intro);
+    // sfx_metaloop_next rotates the synth.dtb metamusic list across
+    // menu-music starts; sfx_crowd_delay_ms counts down the sound.dtb
+    // crowd_audio_delay (1 s) before the per-venue crowd level loop
+    // starts under the crowd intro one-shot at song start.
+    pub sfx_metaloop_next: u8, // next metamusic index to start (0..8)
+    pub sfx_credits_loop: u8,
+    pub sfx_backing_loop: u8,
+    pub sfx_postshow_loop: u8,
+    pub sfx_wingame_loop: u8,
+    pub sfx_encore_venue: u8,
+    pub sfx_encore_active: u8, // encore intro loop outstanding
+    pub sfx_outro_active: u8, // encore outro loop outstanding
+    pub sfx_crowd_delay_ms: u32,
+    // Multiplayer part charts + per-player selects (goal-multidata),
+    // appended at the very end so every pre-existing field keeps its
+    // offset.  P2 no longer shares P1's notes[] stream: p2_notes /
+    // p2_phrases hold player 2's own part chart (co-op lead/rhythm/bass
+    // or the Face-Off section split, loaded from the GHMU multi blob by
+    // gh.game.start_chart), with p2_diff its own difficulty (P1 keeps
+    // g.diff).  multi_p*_part are the multi_meta slot ids in use;
+    // multi_fo_active is the Face-Off marker owner (0 P1 only /
+    // 1 P2 only / 2 unison) for the current song time;
+    // multi_coop_max is the expert co-op maximum score
+    // (coop_max_scores.dtb) for star ratings;
+    // multi_diff_set latches once per-player difficulties were picked
+    // on the 2P select screen (the joint difficulty screen is the
+    // legacy fallback).  The multi_p*_char/outfit/skin/guitar/ready
+    // block is the 2P character/guitar/outfit/difficulty select state
+    // (gh.ui_practice): indices into multi_meta CHARACTERS / GUITARS /
+    // BASS_GUITARS, outfit 0|1, skin 0..3.
+    pub p2_notes: [Note; 2304],
+    pub p2_phrases: [Phrase; 256],
+    pub p2_note_count: u32,
+    pub p2_phrase_count: u32,
+    pub p2_total_notes: u32,
+    pub p2_diff: u8,
+    pub multi_p1_part: u8,
+    pub multi_p2_part: u8,
+    pub multi_fo_active: u8,
+    pub multi_diff_set: u8,
+    pub multi_coop_max: u32,
+    pub p2_whammy_deflect: f32,
+    pub multi_sel_player: u8,
+    pub multi_sel_field: u8,
+    pub multi_p1_char: u8,
+    pub multi_p2_char: u8,
+    pub multi_p1_outfit: u8,
+    pub multi_p2_outfit: u8,
+    pub multi_p1_skin: u8,
+    pub multi_p2_skin: u8,
+    pub multi_p1_guitar: u8,
+    pub multi_p2_guitar: u8,
+    pub multi_p1_ready: u8,
+    pub multi_p2_ready: u8,
+    pub multi_sel_pad: [u8; 3],
+    // Cached original UI scene backdrop (gh.scene_render exact-ortho
+    // painter draw of a baked ui/* milo scene, before dynamic text /
+    // panels are composited). Keyed by (scene, mode): mode 0 = whole
+    // scene, mode 1 = single named mesh (loading wall). Appended at
+    // the very end so every pre-existing field keeps its offset.
+    pub ui_cache: [u32; 518400],
+    pub ui_cache_scene: u8,
+    pub ui_cache_mode: u8,
+    pub ui_cache_valid: u8,
+    pub ui_cache_pad: [u8; 2],
+    // Practice range: practice_section_idx..practice_last inclusive;
+    // practice_row is the section list's cursor (0 = Full Song), and
+    // practice_over 1 the end panel, 2 its speed screen.
+    pub practice_last: u8,
+    pub practice_row: u8,
+    pub practice_over: u8,
+
+    // Goal-practicepitch (appended at the very end so every pre-existing
+    // field keeps its offset). practice_pitch_correct toggles the
+    // original pitch-correct practice audio (hosts time-stretch at the
+    // practice tempo with pitch preserved; off = plain varispeed).
+    // big_note_win_*_ms hold the per-marker trigger windows (ms before /
+    // after the marker start) converted from the original +/-0.2 beats
+    // at chart-build time; marker start times (chart ms as f32) live in
+    // big_notes.pending (gh.orig.BigNoteState, capacity 32).
+    // big_note_flash_until_ms is the anim_ms deadline of the on-screen
+    // BIG NOTE flash. meta_people_* drive the menu ambience rotation
+    // (synth.dtb meta_people sequence every 10-20 s).
+    pub big_note_win_lo_ms: [u32; 32],
+    pub big_note_win_hi_ms: [u32; 32],
+    pub big_note_flash_until_ms: u32,
+    pub meta_people_next_ms: u32,
+    pub meta_people_count: u8,
+    pub practice_pitch_correct: u8, // 1 = pitch-correct stretch (default), 0 = varispeed
+    // g3-audioevents: former audio2_pad0..3 repurposed in place (offsets
+    // and gh_size unchanged). sfx_meter_slide_ms counts down the 1.8 s
+    // game.dtb intro_start_msg -> slide_meter_in delay armed in
+    // audio_ready (0 = disarmed); sfx_clap_beat is the last play_ms/500
+    // beat index a star-mode clap fired on (game.dtb `beat` handler).
+    pub sfx_meter_slide_ms: u16,
+    pub sfx_clap_beat: u16,
+    pub audio2_pad4: u8,
+    // Career/profile/save-request state (goal-career), appended at the
+    // very end so every pre-existing field keeps its offset (hosts only
+    // rely on `fb` at offset 0 and gh_size()). save_req/save_req_seq are
+    // the Blood->host save channel: Blood UI/autosave sets kind (1 save,
+    // 2 load) and bumps the sequence; hosts poll gh_stat 136/137, perform
+    // the storage operation (web localStorage / native file), then ack
+    // with gh_save_ack (save_result: 1 ok, 2 failed/no save). text_q is
+    // the host->Blood typed-character ring (gh_text_input pushes printable
+    // bytes, 8 = backspace, 10 = ENTER-commit; name-entry screens pop).
+    // band_*/guitar_focus drive the HERO/GUITAR select screens
+    // (gh.ui_band); menu_msg/menu_msg_until_ms is the transient lock
+    // explanation line on the venue/setlist screens.
+    pub save_req: u8, // 0 none, 1 save, 2 load
+    pub save_result: u8, // 0 pending/none, 1 ok, 2 failed
+    pub band_focus: u8, // ui_band: focused character id 0..10
+    pub band_panel: u8, // ui_band panel: 0 character, 1 outfit, 2 skin
+    pub band_msg: u8, // ui_band transient message code
+    pub band_outfit_focus: u8, // ui_band: focused outfit option in panel 1
+    pub band_skin_focus: u8, // ui_band: focused skin 0..3 in panel 2
+    pub guitar_focus: u8, // ui_band guitar select list focus
+    pub menu_msg: u8, // 0 none, 1 venue locked, 2 song locked
+    pub menu_pad0: u8,
+    pub save_req_seq: u32,
+    pub menu_msg_until_ms: u32,
+    pub text_q_head: u8, // host write index (gh_text_input)
+    pub text_q_tail: u8, // Blood read index (text_pop)
+    pub text_pad0: u8,
+    pub text_pad1: u8,
+    pub text_q: [u8; 64],
+    // Tutorial lesson gameplay (goal-tutorial), appended at the very end
+    // so every pre-existing field keeps its offset. See
+    // gh.ui_tutorial (ui_tutorial.blood): tut_active gates MODE_TUTORIAL
+    // in reset_play_state; the lesson runs on a Blood-owned virtual
+    // clock (tut_clock_ms, held during intro VO / trainer segments /
+    // end panels) like practice, with the backing stems driven by the
+    // hosts from gh_stat 136..147.
+    pub tut_active: u8,
+    pub tut_flat: u8, // flat lesson index 0..13 (group0 0..5, group1 0..3, group2 0..3)
+    pub tut_phase: u8, // gh.ui_tutorial PHASE_*
+    pub tut_step: u8, // current intro-VO step index
+    pub tut_kind: u8, // gh.ui_tutorial KIND_* for tut_flat
+    pub tut_seq: u8, // trainer sequence step (tuning/hopo/pulloff demo)
+    pub tut_pause_focus: u8, // tut_pause row
+    pub tut_pad0: u8,
+    pub tut_count: u32, // graded progress toward tut_target
+    pub tut_target: u32,
+    pub tut_clock_ms: u32, // virtual chart clock (judging/render time)
+    pub tut_vo_until_ms: u32, // anim_ms deadline: current VO line + gap
+    pub tut_deadline_ms: u32, // anim_ms deadline (60s trainer timeout)
+    pub tut_miss_pass: u32, // miss+pass counter (encouragement VO)
+    pub tut_feedback_idx: u32, // rotating offset into feedback VO banks
+    pub tut_flags: u32, // per-lesson latches (see ui_tutorial FLAG_*)
+    pub tut_lane_hits: [u32; 5], // tuning-mode per-fret play counts
+    pub tut_last_lane: i32, // last counted hit lane (-1 none)
+    pub tut_lane_rep: u32, // consecutive same-lane hit count
+    pub tut_prev_hits: u32,
+    pub tut_prev_miss: u32,
+    pub tut_prev_combo: u32,
+    pub tut_prev_sp_timer: u32,
+    pub tut_prev_sp_energy: u32,
+    pub tut_prev_held: u32, // trainer release-edge detection (prev frame fret mask)
+    // Boot/attract/language art pass (goal2-artpack), appended at the
+    // very end so every pre-existing field keeps its offset (hosts
+    // only rely on `fb` at offset 0 and gh_size()). boot_step is the
+    // publisher-logo splash sequence on phase 0 (0 Activision,
+    // 1 Harmonix, 2 RedOctane, 3 done; gh.game draw_boot_logo);
+    // boot_since_ms stamps the current logo's start (anim_ms).
+    // splash_idle_ms accumulates input-free title time; at
+    // DELAY_BEFORE_ATTRACT_SEC (60s, splash.dtb) attract_on latches
+    // and attract_song holds pick_attract_song's career index.
+    // lang is the localized word-art locale (gh.ui_options LANG_*;
+    // the original locks eng NTSC / system PAL -- this port
+    // extension only swaps the packed word/logo art, UI text stays
+    // English).
+    pub lang: u8, // gh.ui_options LANG_* (0 eng default)
+    pub boot_step: u8, // 0..2 publisher logos, 3 = done (title)
+    pub art_pad0: u8,
+    pub art_pad1: u8,
+    pub boot_since_ms: u32, // anim_ms when the current boot logo started
+    pub splash_idle_ms: u32, // accumulated idle ms on the title screen
+    pub attract_on: u8, // 1 while the attract overlay is showing
+    pub attract_song: u8, // career song index playing in attract mode
+    pub draw_off: u8, // 1 = tick without rendering (gh_debug_set_draw)
+    pub intro_kind: u8, // INTRO_* (gh.game): how this run starts before the music
+    // CamShot director cache key (goal-venueanim), appended at the
+    // very end so every pre-existing field keeps its offset. The
+    // static venue backdrop cache (venue_cache above) is keyed by
+    // venue AND this step: the director step (shot index x
+    // quantised interpolation step + 1, 0 = fallback camera) of
+    // gh.scene_render.venue_director_step_key at render time.
+    pub venue_cache_cam_step: u32,
+    // Live stage director/camera state and crowd billboards (gh.stage_world).
+    pub stage: gh.stage_world.StageState,
+    pub crowd_art: [u32; 684288],
+    pub intro_total_ms: u32, // length of the intro before the music, 0 = none
+    pub intro_left_ms: u32, // of which still to play
+    pub intro_seq: u32, // counts intros, so stage workers see each new one
+    // Win/lose camera shot left to show before the results screen (ms).
+    pub outro_ms: u32,
+    // Per-difficulty progress (goal-careerplus), appended at the very
+    // end so every pre-existing field keeps its offset. The original
+    // keeps separate beaten/stars/best records per difficulty
+    // (campaign.dtb tours): index = diff*64 + global song id.
+    // The legacy song_best_score/song_stars/song_beaten arrays above
+    // are kept only as a mirror of the career difficulty slice (and
+    // for the save v1-v3 shared section); all readers go through the
+    // gh.ui_progress *_at helpers. opt_lag_hit_ms records strum times
+    // (anim_ms) for the exact lag calibration (ui_options);
+    // save_loaded/boot_prof_done drive the boot profile chooser
+    // (gh.ui_flow SCREEN_PROFILE; set by gh_save_load).
+    pub song_best_diff: [u32; 256],
+    pub song_stars_diff: [u8; 256],
+    pub song_beaten_diff: [u8; 256],
+    pub opt_lag_hit_ms: [u32; 24],
+    pub save_loaded: u8,
+    pub boot_prof_done: u8,
+    pub careerplus_pad: [u8; 2],
+    // goal2-tutorialplus appendages (still at the very end of Game):
+    pub tut_pending_vo: u32, // 1-deep feedback VO queue code (ui_tutorial VO_PENDING_*)
+    pub tut_seq_start_ms: u32, // anim_ms of trainer sequence start (1000ms window)
+    // Surface-flash milestone stamp (goal-trackfx), appended at the
+    // very end: surf_flash_ms = anim_ms of the last multiplier-tier
+    // milestone hit (surface_flash_2x/3x/4x.mnm envelope start),
+    // surf_flash_mult = that tier (2/3/4, 0 = none yet).
+    pub surf_flash_ms: u32,
+    pub surf_flash_mult: u32,
+    // Trailing ui.bin char_art section (tools/build_char_art.py):
+    // baked skinned character rigs (guitarist outfits, singer,
+    // bassist, drummer + kit, crowd) with bone palettes, offset
+    // matrices and baked CharClip keyframes; see char_art_meta.blood
+    // and docs/char_clip_format.md. Appended at the very end so
+    // every pre-existing field keeps its offset (hosts only rely on
+    // fb at offset 0 and gh_size()). CHAR_ART_BYTES (char_art_meta)
+    // must equal this array length.
+    pub char_art: [u8; 6827512],
+    pub char_art_loaded: u8, // 1 only when the full char_art section was copied by load_ui
+    // The song's band members and guitar, from band.bin (gh.band). Ids
+    // are entry + 1, 0 = nothing loaded.
+    pub front_art: [u8; 294912],   // singer or keyboardist
+    pub guitar_art: [u8; 131072],
+    pub guitar2_art: [u8; 131072], // player 2's guitar or bass
+    pub lips: [u8; 16384],
+    pub lips_len: u32,
+    pub band_song: u32,            // song + 1 the band was loaded for
+    pub front_id: u8,
+    pub guitar_id: u8,
+    pub guitar2_id: u8,
+    pub hair: [gh.hair.HairState; 2], // guitarist, singer
+    // Two-player meters and track effects (gh.multi_hud).
+    pub multi_hud: gh.multi_hud.State,
+    // Five high scores per song and difficulty (gh.career_state hs_*).
+    pub hs: gh.career_state.HsTables,
+}
+
+pub fn blank_note() -> Note {
+    Note { start_ms: 0u32, end_ms: 0u32, lane: 0u8, flags: 0u8, state: 0u8, pad: 0u8, tail_ticks: 0u16, awarded: 0u16 }
+}
+
+pub fn blank_phrase() -> Phrase {
+    Phrase { start_ms: 0u32, end_ms: 0u32, done: 0u8, pad: [0u8; 3] }
+}
+
+@inline(never)
+pub fn new_box() -> Box<Game> {
+    Box.new(zero_game())
+}
+
+@inline(never)
+pub fn zero_game() -> Game {
+    Game {
+        fb: [0u32; 518400],
+        atlas: [0u8; 655360],
+        logos: [0u8; 1103872],
+        status_art: [0u8; 622592],
+        poster_art: [0u8; 131072],
+        notes: [Note { start_ms: 0u32, end_ms: 0u32, lane: 0u8, flags: 0u8, state: 0u8, pad: 0u8, tail_ticks: 0u16, awarded: 0u16 }; 2304],
+        phrases: [Phrase { start_ms: 0u32, end_ms: 0u32, done: 0u8, pad: [0u8; 3] }; 256],
+        phase: 0u8,
+        tab: 0u8,
+        diff: 0u8,
+        failed: 0u8,
+        feedback_kind: 0u8,
+        pad0: 0u8,
+        cursor: 0u16,
+        sel_song: 0u16,
+        cur_song: 0u16,
+        note_count: 0u32,
+        phrase_count: 0u32,
+        song_len_ms: 0u32,
+        song_time_ms: 0u32,
+        anim_ms: 0u32,
+        score: 0u32,
+        combo: 0u32,
+        max_combo: 0u32,
+        health: 0i32,
+        sp_energy: 0u32,
+        sp_timer: 0u32,
+        sp_phrases_hit: 0u32,
+        hit_notes: 0u32,
+        miss_notes: 0u32,
+        total_notes: 0u32,
+        feedback_ms: 0u32,
+        feedback_value: 0u32,
+        lead_muted: 0u32,
+        strum_flash: 0u16,
+        lane_flash: [0u16; 5],
+        lane_miss: [0u16; 5],
+        loaded: 0u8,
+        prev_phase: 0u8,
+        held_frets: 0u8,
+        strum_held: 0u8,
+        feedback_grade: 0u8,
+        feedback_lane: 0u8,
+        base_score: 0u32,
+        matcher: gh.orig.PlayerMatcher {},
+        watcher: gh.orig.TrackWatcher {},
+        crowd: gh.orig.CrowdMeter {},
+        guitar: gh.orig.guitar_controller_defaults(),
+        nowbar: 0.0,
+        beat_clock: gh.orig.BeatGridClock {},
+        beat_timer_ms: 0u32,
+        beat_phase: gh.orig.BEAT_PHASE_BAR,
+        beat_position: 0.0,
+        track_events: gh.orig.TrackEventScheduler {},
+        beat_runtime: gh.orig.BeatRuntimeState {},
+        options: gh.orig.OptionsState {},
+        stats: gh.orig.StatsState {},
+        mode: 0u8,
+        practice_tuning: gh.orig.PracticePitchTuning {},
+        player_group: gh.orig.PlayerGroupState {},
+        runtime: gh.orig.PlayerRuntime {},
+        big_notes: gh.orig.BigNoteState {},
+        sp_state: gh.orig.StarPowerPlayerState {},
+        env_params: gh.orig.EnvParams {},
+        serial6: gh.orig.SerialBase6 {},
+        scroll: gh.orig.ScrollListState {},
+        offset_scale: gh.orig.OffsetScaleState {},
+        tempo_map: gh.orig.tempo_map_init(),
+        dir_groups: gh.orig.DirGroups {},
+        text_object: gh.orig.TextObject {},
+        anim: gh.orig.AnimObj {},
+        voice_parent: gh.orig.VoiceParent {},
+        entry_list: gh.orig.EntryList16 {},
+        track_dispatch: gh.orig.TrackDispatch {},
+        sub4: gh.orig.Sub4State {},
+        sub4_timing: gh.orig.Sub4Timing {},
+        sub4_ring: gh.orig.Sub4Ring5 {},
+        sub4_keys: gh.orig.KeyframeLayer {},
+        sub4_events: gh.orig.EventCursor234 {},
+        sub4_ctrl: gh.orig.CtrlApply310 {},
+        sub5c: gh.orig.Sub5cState {},
+        last_hit_ms: -1i32,
+        lead_sounding: 0u8,
+        guitar_gain_smooth: 1.0,
+        visual_art: [0u8; 1984000],
+        visual_loaded: 0u8,
+        milo_art: [0u8; 34183808],
+        milo_art_loaded: 0u8,
+        ui_pause_focus: 0u8,
+        ui_pause_msg: 0u8,
+        ui_results_focus: 0u8,
+        ui_results_stats: 0u8,
+        ui_lose_focus: 0u8,
+        ui_pad0: 0u8,
+        ui_pad1: 0u8,
+        ui_pad2: 0u8,
+        ui_streaks_broken: 0u32,
+        ui_msg_until_ms: 0u32,
+        menu_screen: 0u8,
+        menu_focus: 1u8, // main menu default focus: QUICK PLAY (main.dtb)
+        menu_mode: 0u8,
+        menu_return: 0u8,
+        menu_notice: 0u8,
+        career_venue: 0u8,
+        progress_recorded: 0u8,
+        venue_prev: 0u8,
+        venue_change_ms: 0u32,
+        song_best_score: [0u32; 64],
+        song_stars: [0u8; 64],
+        song_beaten: [0u8; 64],
+        font_art: [0u8; 1884672],
+        font_art_loaded: 0u8,
+
+
+        mesh_art: [0u8; 3791556],
+        mesh_art_loaded: 0u8,
+        whammy_deflect: 0.0,
+        audio_sfx_queue: gh.audio_events.SfxQueue {},
+        sfx_crowd_loop: 0u8,
+        sfx_star_loop: 0u8,
+        audio_pad0: 0u8,
+        audio_pad1: 0u8,
+
+        opt_lag_ms: 0i32,
+        opt_lag_sum_ms: 0i32,
+        opt_lag_deadline_ms: 0u32,
+        opt_lag_start_ms: 0u32,
+        opt_screen: 0u8,
+        opt_focus: 0u8,
+        opt_scroll: 0u8,
+        opt_autosave_off: 0u8,
+        opt_lag_stage: 0u8,
+        opt_lag_hits: 0u8,
+        help_fret1: 0u8,
+        help_fret2: 0u8,
+        sfx_menu_music: 0u8,
+        sfx_crowd_venue: 0u8,
+        sfx_crowd_state: 0u8,
+        sfx_crowd_active: 0u8,
+        sfx2_pad0: 0u8,
+        sfx2_pad1: 0u8,
+        sfx2_pad2: 0u8,
+        sfx2_pad3: 0u8,
+
+        practice_active: 0u8,
+        practice_dirty: 0u8,
+        practice_pause_focus: 0u8,
+        tut_detail: 0u8,
+        tut_group: 0u8,
+        tut_lesson: 0u8,
+        multi_notice: 0u8,
+        multi_sel: 0u8,
+        practice_song: 0u16,
+        practice_speed: 100u32,
+        practice_start_ms: 0u32,
+        practice_end_ms: 0u32,
+        practice_clock_ms: 0u32,
+        practice_section_idx: 0u32,
+        practice_loops: 0u32,
+        practice_secs: 0u32,
+        practice_sec_starts: [0u32; 32],
+        practice_sec_ends: [0u32; 32],
+        career: gh.career_state.career_defaults(),
+        multi_active: 0u8,
+        multi_failed: 0u8,
+        multi_winner: 0u8,
+        p2_pad3: 0u8,
+        p2_input_mask: 0u32,
+        p2_score: 0u32,
+        p2_combo: 0u32,
+        p2_max_combo: 0u32,
+        p2_health: 0i32,
+        p2_sp_energy: 0u32,
+        p2_sp_timer: 0u32,
+        p2_sp_phrases_hit: 0u32,
+        p2_hit_notes: 0u32,
+        p2_miss_notes: 0u32,
+        p2_base_score: 0u32,
+        p2_feedback_kind: 0u8,
+        p2_feedback_grade: 0u8,
+        p2_feedback_lane: 0u8,
+        p2_pad0: 0u8,
+        p2_feedback_ms: 0u32,
+        p2_feedback_value: 0u32,
+        p2_last_hit_ms: -1i32,
+        p2_lead_muted: 0u32,
+        p2_notes_state: [0u8; 2304],
+        p2_notes_awarded: [0u16; 2304],
+        p2_phrases_done: [0u8; 256],
+        p2_lane_flash: [0u16; 5],
+        p2_lane_miss: [0u16; 5],
+        p2_held_frets: 0u8,
+        p2_strum_held: 0u8,
+        p2_pad1: 0u8,
+        p2_pad2: 0u8,
+        p2_matcher: gh.orig.PlayerMatcher {},
+        p2_watcher: gh.orig.TrackWatcher {},
+        p2_crowd: gh.orig.CrowdMeter {},
+        p2_stats: gh.orig.StatsState {},
+        p2_runtime: gh.orig.PlayerRuntime {},
+        p2_guitar: gh.orig.guitar_controller_defaults(),
+        p2_sp_state: gh.orig.StarPowerPlayerState {},
+        p2_streaks_broken: 0u32,
+        multi_pad0: 0u32,
+        venue_cache: [0u32; 518400],
+        venue_cache_venue: 0u8,
+        venue_cache_valid: 0u8,
+        sp_deploy_ms: 0u32,
+        results_since_ms: 0u32,
+        setlist_from_start: 0u32,
+        setlist_seen_start: 0u32,
+        setlist_change_ms: 0u32,
+        between_until_ms: 0u32,
+        focus_change_ms: 0u32,
+        sfx_metaloop_next: 0u8,
+        sfx_credits_loop: 0u8,
+        sfx_backing_loop: 0u8,
+        sfx_postshow_loop: 0u8,
+        sfx_wingame_loop: 0u8,
+        sfx_encore_venue: 0u8,
+        sfx_encore_active: 0u8,
+        sfx_outro_active: 0u8,
+        sfx_crowd_delay_ms: 0u32,
+        p2_notes: [Note { start_ms: 0u32, end_ms: 0u32, lane: 0u8, flags: 0u8, state: 0u8, pad: 0u8, tail_ticks: 0u16, awarded: 0u16 }; 2304],
+        p2_phrases: [Phrase { start_ms: 0u32, end_ms: 0u32, done: 0u8, pad: [0u8; 3] }; 256],
+        p2_note_count: 0u32,
+        p2_phrase_count: 0u32,
+        p2_total_notes: 0u32,
+        p2_diff: 0u8,
+        multi_p1_part: 0u8,
+        multi_p2_part: 0u8,
+        multi_fo_active: 0u8,
+        multi_diff_set: 0u8,
+        multi_coop_max: 0u32,
+        p2_whammy_deflect: 0.0,
+        multi_sel_player: 0u8,
+        multi_sel_field: 0u8,
+        multi_p1_char: 0u8,
+        multi_p2_char: 0u8,
+        multi_p1_outfit: 0u8,
+        multi_p2_outfit: 0u8,
+        multi_p1_skin: 0u8,
+        multi_p2_skin: 0u8,
+        multi_p1_guitar: 0u8,
+        multi_p2_guitar: 0u8,
+        multi_p1_ready: 0u8,
+        multi_p2_ready: 0u8,
+        multi_sel_pad: [0u8; 3],
+        ui_cache: [0u32; 518400],
+        ui_cache_scene: 255u8,
+        ui_cache_mode: 0u8,
+        ui_cache_valid: 0u8,
+        ui_cache_pad: [0u8; 2],
+        practice_last: 0u8,
+        practice_row: 0u8,
+        practice_over: 0u8,
+        big_note_win_lo_ms: [0u32; 32],
+        big_note_win_hi_ms: [0u32; 32],
+        big_note_flash_until_ms: 0u32,
+        meta_people_next_ms: 0u32,
+        meta_people_count: 0u8,
+        practice_pitch_correct: 1u8,
+        sfx_meter_slide_ms: 0u16,
+        sfx_clap_beat: 0u16,
+        audio2_pad4: 0u8,
+        save_req: 0u8,
+        save_result: 0u8,
+        band_focus: 0u8,
+        band_panel: 0u8,
+        band_msg: 0u8,
+        band_outfit_focus: 0u8,
+        band_skin_focus: 0u8,
+        guitar_focus: 0u8,
+        menu_msg: 0u8,
+        menu_pad0: 0u8,
+        save_req_seq: 0u32,
+        menu_msg_until_ms: 0u32,
+        text_q_head: 0u8,
+        text_q_tail: 0u8,
+        text_pad0: 0u8,
+        text_pad1: 0u8,
+        text_q: [0u8; 64],
+        tut_active: 0u8,
+        tut_flat: 0u8,
+        tut_phase: 0u8,
+        tut_step: 0u8,
+        tut_kind: 0u8,
+        tut_seq: 0u8,
+        tut_pause_focus: 0u8,
+        tut_pad0: 0u8,
+        tut_count: 0u32,
+        tut_target: 0u32,
+        tut_clock_ms: 0u32,
+        tut_vo_until_ms: 0u32,
+        tut_deadline_ms: 0u32,
+        tut_miss_pass: 0u32,
+        tut_feedback_idx: 0u32,
+        tut_flags: 0u32,
+        tut_lane_hits: [0u32; 5],
+        tut_last_lane: -1i32,
+        tut_lane_rep: 0u32,
+        tut_prev_hits: 0u32,
+        tut_prev_miss: 0u32,
+        tut_prev_combo: 0u32,
+        tut_prev_sp_timer: 0u32,
+        tut_prev_sp_energy: 0u32,
+        tut_prev_held: 0u32,
+        lang: 0u8,
+        boot_step: 0u8,
+        art_pad0: 0u8,
+        art_pad1: 0u8,
+        boot_since_ms: 0u32,
+        splash_idle_ms: 0u32,
+        attract_on: 0u8,
+        attract_song: 0u8,
+        draw_off: 0u8,
+        intro_kind: 0u8,
+        venue_cache_cam_step: 0u32,
+        multi_hud: gh.multi_hud.State {},
+        stage: gh.stage_world.StageState {},
+        crowd_art: [0u32; 684288],
+        intro_total_ms: 0u32,
+        intro_left_ms: 0u32,
+        intro_seq: 0u32,
+        outro_ms: 0u32,
+        song_best_diff: [0u32; 256],
+        song_stars_diff: [0u8; 256],
+        song_beaten_diff: [0u8; 256],
+        opt_lag_hit_ms: [0u32; 24],
+        save_loaded: 0u8,
+        boot_prof_done: 0u8,
+        careerplus_pad: [0u8; 2],
+        tut_pending_vo: 0u32,
+        tut_seq_start_ms: 0u32,
+        surf_flash_ms: 0u32,
+        surf_flash_mult: 0u32,
+        char_art: [0u8; 6827512],
+        char_art_loaded: 0u8,
+        front_art: [0u8; 294912],
+        guitar_art: [0u8; 131072],
+        guitar2_art: [0u8; 131072],
+        lips: [0u8; 16384],
+        lips_len: 0u32,
+        band_song: 0u32,
+        front_id: 0u8,
+        guitar_id: 0u8,
+        guitar2_id: 0u8,
+        hair: [gh.hair.HairState {}; 2],
+        hs: gh.career_state.hs_tables(),
+    }
+}

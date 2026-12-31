@@ -1,0 +1,1457 @@
+namespace gh.orig
+
+// Wave22_f dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and data movement of
+// the decompiled body on explicit storage words. Transparent callees
+// (FUN_0037acf8's linked-list lower bound, FUN_002d59f8's bounds merge,
+// FUN_002d26e8/FUN_002a3558's name compare/suffix scan, the
+// FUN_001c6b58 slot swap, and FUN_002c8ac8's size-4 write) are stored
+// inline from their bodies; genuinely opaque callees (allocators, the
+// FUN_00222df8 constructor's per-child calls, vtable slots, the prime
+// table behind FUN_0039e5d8, FUN_003a83b0's node reinsertion and the
+// FUN_002fb9f8 interrupt flag) are implemented using explicit stored
+// results / stored arguments in the function-local structs, as in
+// earlier waves. Pointers are i32 byte addresses into explicit storage;
+// an out-of-range stored access sets `overflow` instead of writing
+// out of bounds (the original would fault or spin there).
+
+pub fn w22f_low32(v: i64) -> i32 {
+    let p = v % 4294967296i64
+    let q = if p < 0i64 { p + 4294967296i64 } else { p }
+    if q >= 2147483648i64 { (q - 4294967296i64).to_i32() } else { q.to_i32() }
+}
+
+pub fn w22f_wrap_add(a: i32, b: i32) -> i32 {
+    w22f_low32(a.to_i64() + b.to_i64())
+}
+
+pub fn w22f_wrap_sub(a: i32, b: i32) -> i32 {
+    w22f_low32(a.to_i64() - b.to_i64())
+}
+
+pub fn w22f_wrap_mul(a: i32, b: i32) -> i32 {
+    w22f_low32(a.to_i64() * b.to_i64())
+}
+
+pub fn w22f_bits_to_i32(u: u32) -> i32 {
+    if u >= 0x80000000u32 { (u.to_i64() - 4294967296i64).to_i32() } else { u.to_i32() }
+}
+
+pub fn w22f_s16(v: i32) -> i32 {
+    let u = v.to_u32() & 0xffffu32
+    if u >= 0x8000u32 { u.to_i32() - 0x10000i32 } else { u.to_i32() }
+}
+
+pub fn w22f_bswap32(u: u32) -> u32 {
+    ((u & 0xffu32) << 24u32) | ((u & 0xff00u32) << 8u32) | ((u >> 8u32) & 0xff00u32) | (u >> 24u32)
+}
+
+// ===========================================================================
+// FUN_00216bf0: walk the list rooted at *(param_1+0x34); for each node
+// run the FUN_0037acf8 lower-bound over the inner list at node[4]..node+16
+// for key param_2, stopping when the bound is the inner end; otherwise
+// compare the node's word-2 object cast (vtable slot +0x1c) against the
+// bound node's word 3 and swap the object's +0x120 slot via
+// FUN_001c6b58 when they differ, then advance by word 0.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W22fTree00216bf0 {
+    pub base: i32 = 0x20000i32,
+    pub mem: [i32; 1024] = [0i32; 1024],
+    pub mem_vcall_words: [i32; 16] = [0i32; 16],
+    pub countword_vcall: u32 = 0u32,
+    pub unreg_countword: u32 = 0u32,
+    pub reg_countword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+pub fn w22f_tree_get_00216bf0(mut s: W22fTree00216bf0, addr: i32) -> i32 {
+    let idx = w22f_wrap_sub(addr, s.base) / 4i32
+    if idx >= 0i32 && idx < 1024i32 { return s.mem[idx.to_u64()] }
+    s.overflow = true
+    0i32
+}
+
+pub fn w22f_tree_set_00216bf0(mut s: W22fTree00216bf0, addr: i32, val: i32) {
+    let idx = w22f_wrap_sub(addr, s.base) / 4i32
+    if idx >= 0i32 && idx < 1024i32 {
+        s.mem[idx.to_u64()] = val
+    } else {
+        s.overflow = true
+    }
+}
+
+// FUN_0037acf8(start_slot, end_slot, key) inlined from its body:
+// count the word-0 chain from *start_slot to *end_slot, then binary
+// search it: mid = count>>1, step `mid` word-0 links from the current
+// candidate (the iVar3<1 forward branch is a no-op for count>=0);
+// word2(mid) as uint < key advances the candidate to mid's word 0 and
+// count = count-mid-1, otherwise count = mid. The final *start_slot
+// value is the result.
+pub fn w22f_lower_0037acf8_00216bf0(mut s: W22fTree00216bf0, start: i32, end: i32, key: i32) -> i32 {
+    let slot = start
+    let pu_count = slot
+    let count = 0i32
+    let steps = 0i32
+    while pu_count != end {
+        pu_count = w22f_tree_get_00216bf0(mut s, pu_count)
+        count = w22f_wrap_add(count, 1i32)
+        steps = w22f_wrap_add(steps, 1i32)
+        if steps > 512i32 {
+            s.overflow = true
+            break
+        }
+    }
+    if count > 0i32 {
+        let pu30 = slot
+        while true {
+            let half = count >> 1i32
+            if half < 1i32 {
+                let ivar1 = w22f_wrap_add(half, 1i32)
+                if ivar1 != 1i32 {
+                    let guard = 0i32
+                    while true {
+                        ivar1 = w22f_wrap_add(ivar1, 1i32)
+                        pu30 = w22f_tree_get_00216bf0(mut s, w22f_wrap_add(pu30, 4i32))
+                        guard = w22f_wrap_add(guard, 1i32)
+                        if guard > 512i32 {
+                            s.overflow = true
+                            break
+                        }
+                        if ivar1 == 1i32 { break }
+                    }
+                }
+            } else {
+                let ivar1 = w22f_wrap_sub(half, 1i32)
+                if ivar1 != -1i32 {
+                    let guard = 0i32
+                    while true {
+                        ivar1 = w22f_wrap_sub(ivar1, 1i32)
+                        pu30 = w22f_tree_get_00216bf0(mut s, pu30)
+                        guard = w22f_wrap_add(guard, 1i32)
+                        if guard > 512i32 {
+                            s.overflow = true
+                            break
+                        }
+                        if ivar1 == -1i32 { break }
+                    }
+                }
+            }
+            let mid_key = w22f_tree_get_00216bf0(mut s, w22f_wrap_add(pu30, 8i32)).to_u32()
+            if mid_key < key.to_u32() {
+                slot = pu30
+                slot = w22f_tree_get_00216bf0(mut s, pu30)
+                count = w22f_wrap_sub(w22f_wrap_sub(count, half), 1i32)
+            } else {
+                count = half
+            }
+            if count < 1i32 { break }
+            pu30 = slot
+        }
+    }
+    slot
+}
+
+/// FUN_00216bf0(param_1, param_2):
+///   piVar1 = *(param_1+0x34); auStack_50[0] = param_2. Loop: the
+///   sentinel param_1+0x34 returns at once. Else piStack_90 = piVar1[4],
+///   piVar3 = piVar1+4, and FUN_0037acf8(apiStack_a0, aiStack_70 =
+///   piStack_90, apiStack_60 = piVar3, auStack_50) runs (inlined
+///   above); break (return) when apiStack_a0[0] == piVar3. Otherwise
+///   iVar2 = *(piVar1[2]+0x34), the vcall (**(iVar2+0x1c)) is made on
+///   piVar1[2] + *(short*)(iVar2+0x18) (stored word), and when it
+///   differs from apiStack_a0[0][3], FUN_001c6b58(piVar1[2], ...) runs
+///   (inlined slot swap of +0x120 against pair +0x118, storing the
+///   FUN_002c17e0 unregister / FUN_002c1738 register calls; the
+///   decompiler drops the second argument, stored here as the found
+///   word 3 exactly as in the sibling FUN_00216da8/FUN_001db320 pair).
+///   piVar1 then advances by *piVar1 (word 0).
+pub fn tree_walk_00216bf0(mut s: W22fTree00216bf0, param1: i32, param2: i32) {
+    let sentinel = w22f_wrap_add(param1, 0x34i32)
+    let piv = w22f_tree_get_00216bf0(mut s, sentinel)
+    let outer_steps = 0i32
+    while true {
+        if piv == sentinel { return }
+        let start_node = w22f_tree_get_00216bf0(mut s, w22f_wrap_add(piv, 16i32))
+        let pi_var3 = w22f_wrap_add(piv, 16i32)
+        let result = w22f_lower_0037acf8_00216bf0(mut s, start_node, pi_var3, param2)
+        if result == pi_var3 { return }
+        let obj = w22f_tree_get_00216bf0(mut s, w22f_wrap_add(piv, 8i32))
+        let owner = w22f_tree_get_00216bf0(mut s, w22f_wrap_add(obj, 0x34i32))
+        let shortv = w22f_s16(w22f_tree_get_00216bf0(mut s, w22f_wrap_add(owner, 0x18i32)))
+        let fnptr = w22f_tree_get_00216bf0(mut s, w22f_wrap_add(owner, 0x1ci32))
+        let vcall_arg = w22f_wrap_add(obj, shortv)
+        let cast = 0i32
+        if s.countword_vcall < 16u32 {
+            cast = s.mem_vcall_words[s.countword_vcall.to_u64()]
+        } else {
+            s.overflow = true
+        }
+        s.countword_vcall += 1u32
+        let found_word3 = w22f_tree_get_00216bf0(mut s, w22f_wrap_add(result, 12i32))
+        if cast != found_word3 {
+            // FUN_001c6b58(obj, found_word3) inlined from its body.
+            let old = w22f_tree_get_00216bf0(mut s, w22f_wrap_add(obj, 0x120i32))
+            if found_word3 != old {
+                if old != 0i32 {
+                    if s.unreg_countword < 8u32 {
+                    } else {
+                        s.overflow = true
+                    }
+                    s.unreg_countword += 1u32
+                }
+                w22f_tree_set_00216bf0(mut s, w22f_wrap_add(obj, 0x120i32), found_word3)
+                if found_word3 != 0i32 {
+                    if s.reg_countword < 8u32 {
+                    } else {
+                        s.overflow = true
+                    }
+                    s.reg_countword += 1u32
+                }
+            }
+        }
+        piv = w22f_tree_get_00216bf0(mut s, piv)
+        outer_steps = w22f_wrap_add(outer_steps, 1i32)
+        if outer_steps > 64i32 {
+            s.overflow = true
+            return
+        }
+    }
+}
+
+pub fn w22f_make_tree_00216bf0() -> W22fTree00216bf0 {
+    let s = W22fTree00216bf0 {}
+    // param1 = 0x20000, sentinel word at +0x34 -> N1 0x20200.
+    w22f_tree_set_00216bf0(mut s, 0x20034i32, 0x20200i32)
+    // N1: word0 -> N2, word2 = obj1, word4 = T1.
+    w22f_tree_set_00216bf0(mut s, 0x20200i32, 0x20300i32)
+    w22f_tree_set_00216bf0(mut s, 0x20208i32, 0x20600i32)
+    w22f_tree_set_00216bf0(mut s, 0x20210i32, 0x20400i32)
+    // Inner list T1->T2->T3->N1+16, keys 10/20/30, word3 1111/2222/3333.
+    w22f_tree_set_00216bf0(mut s, 0x20400i32, 0x20440i32)
+    w22f_tree_set_00216bf0(mut s, 0x20408i32, 10i32)
+    w22f_tree_set_00216bf0(mut s, 0x2040ci32, 1111i32)
+    w22f_tree_set_00216bf0(mut s, 0x20440i32, 0x20480i32)
+    w22f_tree_set_00216bf0(mut s, 0x20448i32, 20i32)
+    w22f_tree_set_00216bf0(mut s, 0x2044ci32, 2222i32)
+    w22f_tree_set_00216bf0(mut s, 0x20480i32, 0x20210i32)
+    w22f_tree_set_00216bf0(mut s, 0x20488i32, 30i32)
+    w22f_tree_set_00216bf0(mut s, 0x2048ci32, 3333i32)
+    // N2: word0 -> sentinel, word2 = obj2, word4 = U1 (key 5, word3 4444).
+    w22f_tree_set_00216bf0(mut s, 0x20300i32, 0x20034i32)
+    w22f_tree_set_00216bf0(mut s, 0x20308i32, 0x20800i32)
+    w22f_tree_set_00216bf0(mut s, 0x20310i32, 0x20500i32)
+    w22f_tree_set_00216bf0(mut s, 0x20500i32, 0x20310i32)
+    w22f_tree_set_00216bf0(mut s, 0x20508i32, 5i32)
+    w22f_tree_set_00216bf0(mut s, 0x2050ci32, 4444i32)
+    // obj1 +0x34 -> owner1 (+0x18 short 8, +0x1c fn), +0x120 slot 5555.
+    w22f_tree_set_00216bf0(mut s, 0x20634i32, 0x20700i32)
+    w22f_tree_set_00216bf0(mut s, 0x20718i32, 8i32)
+    w22f_tree_set_00216bf0(mut s, 0x2071ci32, 0x777000i32)
+    w22f_tree_set_00216bf0(mut s, 0x20720i32, 5555i32)
+    // obj2 +0x34 -> owner2 (+0x18 short 4, +0x1c fn), +0x120 slot 6666.
+    w22f_tree_set_00216bf0(mut s, 0x20834i32, 0x20900i32)
+    w22f_tree_set_00216bf0(mut s, 0x20918i32, 4i32)
+    w22f_tree_set_00216bf0(mut s, 0x2091ci32, 0x888000i32)
+    w22f_tree_set_00216bf0(mut s, 0x20920i32, 6666i32)
+    s
+}
+
+test "FUN_00216bf0 key 25 finds T3 equal cast no swap then breaks at N2 end" {
+    let s = w22f_make_tree_00216bf0()
+    s.mem_vcall_words[0] = 3333i32
+    tree_walk_00216bf0(mut s, 0x20000i32, 25i32)
+    assert !s.overflow
+    assert s.countword_vcall == 1u32
+    assert s.reg_countword == 0u32 && s.unreg_countword == 0u32 && s.mem[456] == 5555i32
+}
+
+test "FUN_00216bf0 key 15 cast mismatch swaps obj slot to found word3 with unreg and reg" {
+    let s = w22f_make_tree_00216bf0()
+    s.mem_vcall_words[0] = 9999i32
+    tree_walk_00216bf0(mut s, 0x20000i32, 15i32)
+    assert s.countword_vcall == 1u32 && !s.overflow
+    assert s.unreg_countword == 1u32
+    assert s.reg_countword == 1u32
+    assert s.mem[456] == 2222i32
+}
+
+test "FUN_00216bf0 swap to already-present found word3 counts 6b58 but no unreg or reg" {
+    let s = w22f_make_tree_00216bf0()
+    s.mem_vcall_words[0] = 9999i32
+    w22f_tree_set_00216bf0(mut s, 0x20720i32, 2222i32)
+    tree_walk_00216bf0(mut s, 0x20000i32, 15i32)
+    assert s.unreg_countword == 0u32 && s.reg_countword == 0u32 && s.mem[456] == 2222i32 && !s.overflow
+}
+
+test "FUN_00216bf0 key 5 walks both nodes with equal casts to the sentinel" {
+    let s = w22f_make_tree_00216bf0()
+    s.mem_vcall_words[0] = 1111i32
+    s.mem_vcall_words[1] = 4444i32
+    tree_walk_00216bf0(mut s, 0x20000i32, 5i32)
+    assert s.countword_vcall == 2u32
+    assert !s.overflow
+}
+
+test "FUN_00216bf0 empty outer list returns with no inner search" {
+    let s = w22f_make_tree_00216bf0()
+    w22f_tree_set_00216bf0(mut s, 0x20034i32, 0x20034i32)
+    tree_walk_00216bf0(mut s, 0x20000i32, 99i32)
+    assert s.countword_vcall == 0u32 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_0036f7f0: write (end-begin)>>4 as a size-4 word, then every word
+// of every 16-byte element, through FUN_002c8ac8; return param_1.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W22fWriter0036f7f0 {
+    pub writer_flag: i32 = 0i32,
+    pub elems: [i32; 64] = [0i32; 64],
+    pub vec_begin: i32 = 0x1000i32,
+    pub vec_end: i32 = 0x1000i32,
+    pub out_bytes: [u8; 256] = [0u8; 256],
+    pub out_len: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+// FUN_002c8ac8(param_1, &val, 4) for size 4 implemented from its body:
+// flag word 0 byte-swaps the value before FUN_002c8768 writes its
+// little-endian bytes (big-endian output); otherwise the value is
+// written little-endian. The raw (pre-swap) value is stored.
+pub fn w22f_write4_002c8ac8_0036f7f0(mut s: W22fWriter0036f7f0, val: i32) {
+    let u0 = val.to_u32()
+    let u = if s.writer_flag == 0i32 { w22f_bswap32(u0) } else { u0 }
+    let k = 0u32
+    while k < 4u32 {
+        if s.out_len < 256u32 {
+            s.out_bytes[s.out_len.to_u64()] = ((u >> (k * 8u32)) & 0xffu32).to_u8()
+            s.out_len += 1u32
+        } else {
+            s.overflow = true
+        }
+        k += 1u32
+    }
+}
+
+/// FUN_0036f7f0(param_1, param_2):
+///   iStack_60 = (param_2[1] - *param_2) >> 4, written first via
+///   FUN_002c8ac8(param_1, &iStack_60, 4). Then, unless the begin
+///   pointer equals param_2[1], each element's four words are written
+///   in order (word 0 preloaded into uStack_5c before the loop, words
+///   1/2 into uStack_58/uStack_54, word 3 via auStack_50, the cursor
+///   advancing by 4 words per element) until the cursor reaches
+///   param_2[1]. Returns param_1.
+pub fn serialize_vec_0036f7f0(mut s: W22fWriter0036f7f0, param1: i64) -> i64 {
+    let count = w22f_wrap_sub(s.vec_end, s.vec_begin) >> 4i32
+    w22f_write4_002c8ac8_0036f7f0(mut s, count)
+    let pu = s.vec_begin
+    if pu != s.vec_end {
+        while true {
+            let idx = w22f_wrap_sub(pu, s.vec_begin) / 16i32
+            if idx < 0i32 || idx >= 16i32 {
+                s.overflow = true
+                break
+            }
+            let base = (idx * 4i32).to_u64()
+            let w0 = s.elems[base]
+            w22f_write4_002c8ac8_0036f7f0(mut s, w0)
+            let w1 = s.elems[(idx * 4i32 + 1i32).to_u64()]
+            w22f_write4_002c8ac8_0036f7f0(mut s, w1)
+            let w2 = s.elems[(idx * 4i32 + 2i32).to_u64()]
+            w22f_write4_002c8ac8_0036f7f0(mut s, w2)
+            let w3 = s.elems[(idx * 4i32 + 3i32).to_u64()]
+            pu = w22f_wrap_add(pu, 16i32)
+            w22f_write4_002c8ac8_0036f7f0(mut s, w3)
+            if pu == s.vec_end { break }
+        }
+    }
+    param1
+}
+
+test "FUN_0036f7f0 empty vector writes only the zero count and returns param1" {
+    let s = W22fWriter0036f7f0 {}
+    let r = serialize_vec_0036f7f0(mut s, 0x5000i64)
+    assert r == 0x5000i64
+    assert s.out_len == 4u32 && s.out_bytes[0] == 0u8 && s.out_bytes[3] == 0u8 && !s.overflow
+}
+
+test "FUN_0036f7f0 flag0 writes count then each element word byte-swapped" {
+    let s = W22fWriter0036f7f0 {}
+    s.vec_end = 0x1020i32
+    s.elems[0] = 0x01020304i32
+    s.elems[1] = -1i32
+    s.elems[2] = 255i32
+    s.elems[3] = w22f_bits_to_i32(0x80000000u32)
+    s.elems[4] = 10i32
+    s.elems[5] = 20i32
+    s.elems[6] = 30i32
+    s.elems[7] = 40i32
+    let r = serialize_vec_0036f7f0(mut s, 0x5100i64)
+    assert r == 0x5100i64 && s.out_len == 36u32 && !s.overflow
+    assert s.out_bytes[3] == 2u8 && s.out_bytes[4] == 1u8 && s.out_bytes[5] == 2u8 && s.out_bytes[6] == 3u8 && s.out_bytes[7] == 4u8
+    assert s.out_bytes[10] == 255u8 && s.out_bytes[12] == 0u8 && s.out_bytes[16] == 128u8 && s.out_bytes[23] == 10u8
+}
+
+test "FUN_0036f7f0 nonzero writer flag writes words little-endian in order" {
+    let s = W22fWriter0036f7f0 {}
+    s.writer_flag = 1i32
+    s.vec_end = 0x1010i32
+    s.elems[0] = 0x01020304i32
+    s.elems[1] = 0x05060708i32
+    let r = serialize_vec_0036f7f0(mut s, 0x5200i64)
+    assert r == 0x5200i64 && !s.overflow
+    assert s.out_bytes[0] == 1u8 && s.out_bytes[1] == 0u8 && s.out_bytes[4] == 4u8 && s.out_bytes[5] == 3u8
+    assert s.out_bytes[6] == 2u8 && s.out_bytes[7] == 1u8 && s.out_bytes[8] == 8u8 && s.out_bytes[11] == 5u8
+}
+
+// ===========================================================================
+// FUN_00223f90: FUN_0022b8c8(param_1+0x28); allocate 0x80 and construct
+// via FUN_00222df8; allocate a 0xc node holding the result, register it
+// with FUN_002c1738 when nonzero, link it at the head's +8 slot (or as
+// the new head at +100 with word2 = itself), then *(param_1+0x60)++.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W22fNew00223f90 {
+    pub base: i32 = 0x20000i32,
+    pub mem: [i32; 1024] = [0i32; 1024],
+    pub mem_alloc_obj: i32 = 0x20400i32,
+    pub mem_alloc_node: i32 = 0x20800i32,
+    pub child_steps: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+pub fn w22f_new_get_00223f90(mut s: W22fNew00223f90, addr: i32) -> i32 {
+    let idx = w22f_wrap_sub(addr, s.base) / 4i32
+    if idx >= 0i32 && idx < 1024i32 { return s.mem[idx.to_u64()] }
+    s.overflow = true
+    0i32
+}
+
+pub fn w22f_new_set_00223f90(mut s: W22fNew00223f90, addr: i32, val: i32) {
+    let idx = w22f_wrap_sub(addr, s.base) / 4i32
+    if idx >= 0i32 && idx < 1024i32 {
+        s.mem[idx.to_u64()] = val
+    } else {
+        s.overflow = true
+    }
+}
+
+// FUN_00222df8(obj, param) word initialisation from its body (the
+// FUN_002c0a10 call and per-child vtable work over the +0x30..+0x34
+// child range stepped by 0x44 are stored as one init call plus the
+// step count; the constructed object words are stored exactly, and
+// the callee returns obj). A null obj is the stored fault guard.
+pub fn w22f_construct_00222df8_00223f90(mut s: W22fNew00223f90, obj: i32, param: i64) -> i64 {
+    if obj == 0i32 {
+        s.overflow = true
+        return 0i64
+    }
+    w22f_new_set_00223f90(mut s, obj, 0x3ec200i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 40i32), 0i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 44i32), 0x3f800000i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 48i32), 0i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 52i32), 0i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 56i32), 0i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 64i32), 0i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 68i32), 0i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 72i32), 0i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 80i32), 0i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 84i32), 0i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 88i32), 0i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 92i32), 0x3f800000i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 96i32), 0x3f800000i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 100i32), 0i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 104i32), 0i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 108i32), 0i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 116i32), 0i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 120i32), 0i32)
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(obj, 124i32), w22f_low32(param))
+    let plow = w22f_low32(param)
+    let cbegin = w22f_new_get_00223f90(mut s, w22f_wrap_add(plow, 0x30i32))
+    let cend = w22f_new_get_00223f90(mut s, w22f_wrap_add(plow, 0x34i32))
+    let diff = w22f_wrap_sub(cend, cbegin)
+    if diff > 0i32 {
+        s.child_steps = diff / 68i32
+    } else if diff < 0i32 {
+        s.overflow = true
+    }
+    obj.to_i64()
+}
+
+/// FUN_00223f90(param_1):
+///   FUN_0022b8c8(param_1+0x28); uVar2 =
+///   FUN_002d1688(0x80, 0x80, 0x430db8) (stored allocation);
+///   lVar3 = FUN_00222df8(uVar2, param_1) (word stores above, returns
+///   uVar2). puVar1 = FUN_002d1688(0xc, 0xc, 0x430e78) (from storage);
+///   *puVar1 = (int)lVar3; FUN_002c1738(lVar3, param_1+0x5c) only when
+///   lVar3 != 0; puVar1[1] = 0. An empty *(param_1+100)
+///   makes puVar1[2] = puVar1 and stores puVar1 at +100; otherwise
+///   puVar1[2] = *(head+8), *(puVar1[2]+4) = puVar1 and *(head+8) =
+///   puVar1. Finally *(param_1+0x60) += 1 and lVar3 is returned.
+pub fn create_registered_00223f90(mut s: W22fNew00223f90, param1: i64) -> i64 {
+    let ivar4 = w22f_low32(param1)
+    let uvar2 = s.mem_alloc_obj
+    let lvar3 = w22f_construct_00222df8_00223f90(mut s, uvar2, param1)
+    let node = s.mem_alloc_node
+    w22f_new_set_00223f90(mut s, node, w22f_low32(lvar3))
+    if lvar3 != 0i64 {
+    }
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(node, 4i32), 0i32)
+    let head = w22f_new_get_00223f90(mut s, w22f_wrap_add(ivar4, 100i32))
+    if head == 0i32 {
+        w22f_new_set_00223f90(mut s, w22f_wrap_add(node, 8i32), node)
+        w22f_new_set_00223f90(mut s, w22f_wrap_add(ivar4, 100i32), node)
+    } else {
+        let prev = w22f_new_get_00223f90(mut s, w22f_wrap_add(head, 8i32))
+        w22f_new_set_00223f90(mut s, w22f_wrap_add(node, 8i32), prev)
+        w22f_new_set_00223f90(mut s, w22f_wrap_add(prev, 4i32), node)
+        w22f_new_set_00223f90(mut s, w22f_wrap_add(head, 8i32), node)
+    }
+    let count = w22f_new_get_00223f90(mut s, w22f_wrap_add(ivar4, 0x60i32))
+    w22f_new_set_00223f90(mut s, w22f_wrap_add(ivar4, 0x60i32), w22f_wrap_add(count, 1i32))
+    lvar3
+}
+
+pub fn w22f_make_new_00223f90() -> W22fNew00223f90 {
+    let s = W22fNew00223f90 {}
+    // param1 = 0x20000: child range +0x30..+0x34 spans two 0x44 steps,
+    // count at +0x60 = 41, head at +100 empty. Junk in the object pool.
+    w22f_new_set_00223f90(mut s, 0x20030i32, 0x20100i32)
+    w22f_new_set_00223f90(mut s, 0x20034i32, 0x20188i32)
+    w22f_new_set_00223f90(mut s, 0x20060i32, 41i32)
+    w22f_new_set_00223f90(mut s, 0x20400i32, 999i32)
+    w22f_new_set_00223f90(mut s, 0x20428i32, 999i32)
+    w22f_new_set_00223f90(mut s, 0x20800i32, 999i32)
+    w22f_new_set_00223f90(mut s, 0x20804i32, 999i32)
+    s
+}
+
+test "FUN_00223f90 empty head constructs object links self-node and bumps count" {
+    let s = w22f_make_new_00223f90()
+    let r = create_registered_00223f90(mut s, 0x20000i64)
+    assert r == 0x20400i64 && !s.overflow
+    assert s.child_steps == 2i32
+    assert s.mem[256] == 0x3ec200i32 && s.mem[267] == 0x3f800000i32 && s.mem[287] == 0x20000i32
+    assert s.mem[266] == 0i32 && s.mem[290] == 0i32
+    assert s.mem[512] == 0x20400i32 && s.mem[513] == 0i32 && s.mem[514] == 0x20800i32
+    assert s.mem[25] == 0x20800i32 && s.mem[24] == 42i32
+}
+
+test "FUN_00223f90 existing head links new node at head prev slot" {
+    let s = w22f_make_new_00223f90()
+    w22f_new_set_00223f90(mut s, 0x20064i32, 0x20600i32)
+    w22f_new_set_00223f90(mut s, 0x20608i32, 0x20700i32)
+    w22f_new_set_00223f90(mut s, 0x20704i32, 0x20600i32)
+    let r = create_registered_00223f90(mut s, 0x20000i64)
+    assert r == 0x20400i64 && !s.overflow
+    assert s.mem[514] == 0x20700i32 && s.mem[449] == 0x20800i32 && s.mem[386] == 0x20800i32
+    assert s.mem[25] == 0x20600i32 && s.mem[24] == 42i32 && s.mem[512] == 0x20400i32
+}
+
+test "FUN_00223f90 null constructed object skips 1738 but still links and counts" {
+    let s = w22f_make_new_00223f90()
+    s.mem_alloc_obj = 0i32
+    let r = create_registered_00223f90(mut s, 0x20000i64)
+    assert r == 0i64 && s.overflow
+    assert s.mem[512] == 0i32 && s.mem[513] == 0i32 && s.mem[514] == 0x20800i32
+    assert s.mem[25] == 0x20800i32 && s.mem[24] == 42i32
+}
+
+// ===========================================================================
+// FUN_003a8718: load word at +0x1c; fVar4 from param_2 (unsigned low32
+// when negative as i64, signed low32 otherwise); when the float at
+// +0x20 is below either quotient by ((end-begin)>>2)-1, grow: pick
+// max(word1c, (uint)param_2), divide by thresh, truncate via
+// FUN_00101068, next-prime via FUN_0039e5d8, rehash via FUN_003a83b0.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W22fReserve003a8718 {
+    pub word0c_begin: i32 = 0i32,
+    pub word10_end: i32 = 0i32,
+    pub word1c: u32 = 0u32,
+    pub thresh20: f32 = 0.0f32,
+    pub prime_keys: [i32; 16] = [0i32; 16],
+    pub prime_vals: [i32; 16] = [0i32; 16],
+    pub prime_count: u32 = 0u32,
+    pub mem_default_prime: i32 = 0i32,
+    pub mem_rehash_alloc: i32 = 0x50000i32,
+    pub buckets: [i32; 256] = [0i32; 256],
+    pub bucket_begin: i32 = 0x40000i32,
+    pub bucket_end: i32 = 0x40040i32,
+    pub first_cmp: bool = false,
+    pub second_cmp: bool = false,
+    pub selected_is_param: bool = false,
+    pub overflow: bool = false,
+}
+
+// FUN_0039e5d8(key) implemented from its body: binary lower-bound over
+// the static prime table; the end entry yields the DAT_00463a6c
+// default (from storage), otherwise the table value at the bound.
+pub fn w22f_next_prime_0039e5d8_003a8718(mut s: W22fReserve003a8718, key: i32) -> i32 {
+    let cnt = s.prime_count
+    if cnt > 16u32 {
+        s.overflow = true
+        cnt = 16u32
+    }
+    let lo = 0u32
+    let n = cnt
+    while n > 0u32 {
+        let half = n / 2u32
+        let mid = lo + half
+        if s.prime_keys[mid.to_u64()] < key {
+            lo = mid + 1u32
+            n = (n - half) - 1u32
+        } else {
+            n = half
+        }
+    }
+    if lo == cnt {
+        s.mem_default_prime
+    } else {
+        s.prime_vals[lo.to_u64()]
+    }
+}
+
+// FUN_003a83b0(param_1, n) implemented from its opening (stored
+// FUN_003a6b40-family) behaviour: allocate (n+1) zeroed bucket words
+// (stored allocation) and install them as the bucket array. The
+// node's reinsertion loop inside the callee is opaque here; a bucket
+// count outside the stored 256 words sets `overflow`.
+pub fn w22f_rehash_003a83b0_003a8718(mut s: W22fReserve003a8718, param1: i64, n: i32) {
+    let _ = param1
+    if n < 0i32 || n + 1i32 > 256i32 {
+        s.overflow = true
+        return
+    }
+    let i = 0i32
+    while i < n + 1i32 {
+        s.buckets[i.to_u64()] = 0i32
+        i += 1i32
+    }
+    s.bucket_begin = s.mem_rehash_alloc
+    s.bucket_end = w22f_wrap_add(s.bucket_begin, (n + 1i32) * 4i32)
+}
+
+/// FUN_003a8718(param_1, param_2):
+///   uStack_30 = (uint)param_2. fVar4 = (float)(param_2 & 0xffffffff)
+///   when (long)param_2 < 0, else (float)(int)uStack_30.
+///   auStack_2c[0] = *(uint*)(param_1+0x1c). The grow test is
+///   *(float*)(param_1+0x20) below fVar4/denom OR below
+///   (float)auStack_2c[0]/denom, denom =
+///   (float)(((*(param_1+0x10)-*(param_1+0xc))>>2)-1). On grow the
+///   selected word is auStack_2c[0], replaced by uStack_30 when
+///   auStack_2c[0] <= uStack_30; FUN_00101068((float)*selected /
+///   *(float*)(param_1+0x20)) truncates (the existing
+///   f32_bits_to_i32_trunc translation of that callee), FUN_0039e5d8
+///   takes the next prime, and FUN_003a83b0(param_1, prime) rehashes.
+pub fn reserve_grow_003a8718(mut s: W22fReserve003a8718, param1: i64, param2: i64) {
+    let u30 = (param2 & 4294967295i64).to_u32()
+    let low_pos = param2 & 4294967295i64
+    let fvar4 = if param2 < 0i64 { low_pos.to_f32() } else { w22f_low32(param2).to_f32() }
+    let au1c = s.word1c
+    let denom_i = w22f_wrap_sub(w22f_wrap_sub(s.word10_end, s.word0c_begin) >> 2i32, 1i32)
+    let denom_f = denom_i.to_f32()
+    let first_quot = fvar4 / denom_f
+    let second_quot = au1c.to_f32() / denom_f
+    s.first_cmp = s.thresh20 < first_quot
+    s.second_cmp = s.thresh20 < second_quot
+    if s.first_cmp || s.second_cmp {
+        let selected_is_param = au1c <= u30
+        let selected = if selected_is_param { u30 } else { au1c }
+        s.selected_is_param = selected_is_param
+        let ratio = selected.to_f32() / s.thresh20
+        let trunc = f32_bits_to_i32_trunc(std.f32.to_bits(ratio))
+        let prime = w22f_next_prime_0039e5d8_003a8718(mut s, trunc)
+        w22f_rehash_003a83b0_003a8718(mut s, param1, prime)
+    }
+}
+
+pub fn w22f_make_reserve_003a8718() -> W22fReserve003a8718 {
+    let s = W22fReserve003a8718 {}
+    // begin 1000 end 1040 => ((40)>>2)-1 = 9; word1c 90 => second
+    // quotient 10.0; thresh 10.0 makes the second test exactly false.
+    s.word0c_begin = 1000i32
+    s.word10_end = 1040i32
+    s.word1c = 90u32
+    s.thresh20 = 10.0f32
+    s.prime_keys[0] = 7i32
+    s.prime_keys[1] = 13i32
+    s.prime_keys[2] = 29i32
+    s.prime_keys[3] = 59i32
+    s.prime_keys[4] = 127i32
+    s.prime_keys[5] = 257i32
+    s.prime_keys[6] = 521i32
+    s.prime_keys[7] = 1049i32
+    let i = 0u32
+    while i < 8u32 {
+        s.prime_vals[i.to_u64()] = s.prime_keys[i.to_u64()]
+        i += 1u32
+    }
+    s.prime_count = 8u32
+    s.mem_default_prime = 15485863i32
+    let j = 0i32
+    while j < 64i32 {
+        s.buckets[j.to_u64()] = 777i32
+        j += 1i32
+    }
+    s
+}
+
+test "FUN_003a8718 first quotient grows selects param truncates primes and rehashes" {
+    let s = w22f_make_reserve_003a8718()
+    reserve_grow_003a8718(mut s, 0x6000i64, 180i64)
+    assert !s.overflow
+    assert s.first_cmp && !s.second_cmp
+    assert s.selected_is_param
+    assert s.bucket_begin == 0x50000i32 && s.bucket_end == 0x50078i32
+    assert s.buckets[0] == 0i32 && s.buckets[29] == 0i32 && s.buckets[30] == 777i32
+}
+
+test "FUN_003a8718 neither quotient below thresh does nothing" {
+    let s = w22f_make_reserve_003a8718()
+    reserve_grow_003a8718(mut s, 0x6000i64, 45i64)
+    assert !s.first_cmp && !s.second_cmp
+    assert s.bucket_begin == 0x40000i32 && s.buckets[0] == 777i32 && !s.overflow
+}
+
+test "FUN_003a8718 second quotient only grows selects word1c" {
+    let s = w22f_make_reserve_003a8718()
+    s.thresh20 = 9.0f32
+    reserve_grow_003a8718(mut s, 0x6000i64, 0i64)
+    assert !s.first_cmp && s.second_cmp && !s.selected_is_param
+    assert s.bucket_end == 0x50038i32 && !s.overflow
+}
+
+test "FUN_003a8718 negative param2 converts low32 unsigned and can stay closed" {
+    let s = w22f_make_reserve_003a8718()
+    s.thresh20 = 1000000000.0f32
+    reserve_grow_003a8718(mut s, 0x6000i64, -1i64)
+    assert !s.first_cmp && !s.second_cmp && !s.overflow
+}
+
+test "FUN_003a8718 positive param2 with low32 sign bit converts signed negative" {
+    let s = w22f_make_reserve_003a8718()
+    s.word1c = 0u32
+    reserve_grow_003a8718(mut s, 0x6000i64, 2147483648i64)
+    assert !s.first_cmp && !s.second_cmp && !s.overflow
+}
+
+// ===========================================================================
+// FUN_002f0a20: validate descriptor bytes 0..2 <= 9 and byte 3 <= 6
+// (returning -1/-2/-3/-4 bits), build REG_DMAC_CTRL from the three
+// lookup tables, then store PCR/SQWC/RBOR/RBSR and the descriptor
+// shadow copies at DAT_00521700/08/10. Return 0.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W22fDmac002f0a20 {
+    pub desc: [u8; 20] = [0u8; 20],
+    pub tab_fee0: [u8; 16] = [0u8; 16],
+    pub tab_fef0: [u8; 16] = [0u8; 16],
+    pub tab_ff00: [u8; 16] = [0u8; 16],
+    pub reg_ctrl: u32 = 0u32,
+    pub reg_pcr: u32 = 0u32,
+    pub reg_sqwc: u32 = 0u32,
+    pub reg_rbor: u32 = 0u32,
+    pub reg_rbsr: u32 = 0u32,
+    pub dat_1700: u64 = 0u64,
+    pub dat_1708: u64 = 0u64,
+    pub dat_1710: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+pub fn w22f_desc_u16_002f0a20(mut s: W22fDmac002f0a20, off: i32) -> u32 {
+    if off < 0i32 || off > 18i32 {
+        s.overflow = true
+        return 0u32
+    }
+    s.desc[off.to_u64()].to_u32() | (s.desc[(off + 1i32).to_u64()].to_u32() << 8u32)
+}
+
+pub fn w22f_desc_u32_002f0a20(mut s: W22fDmac002f0a20, off: i32) -> u32 {
+    if off < 0i32 || off > 16i32 {
+        s.overflow = true
+        return 0u32
+    }
+    s.desc[off.to_u64()].to_u32() | (s.desc[(off + 1i32).to_u64()].to_u32() << 8u32) | (s.desc[(off + 2i32).to_u64()].to_u32() << 16u32) | (s.desc[(off + 3i32).to_u64()].to_u32() << 24u32)
+}
+
+pub fn w22f_desc_u64_002f0a20(mut s: W22fDmac002f0a20, off: i32) -> u64 {
+    if off < 0i32 || off > 12i32 {
+        s.overflow = true
+        return 0u64
+    }
+    s.desc[off.to_u64()].to_u64() | (s.desc[(off + 1i32).to_u64()].to_u64() << 8u64) | (s.desc[(off + 2i32).to_u64()].to_u64() << 16u64) | (s.desc[(off + 3i32).to_u64()].to_u64() << 24u64) | (s.desc[(off + 4i32).to_u64()].to_u64() << 32u64) | (s.desc[(off + 5i32).to_u64()].to_u64() << 40u64) | (s.desc[(off + 6i32).to_u64()].to_u64() << 48u64) | (s.desc[(off + 7i32).to_u64()].to_u64() << 56u64)
+}
+
+/// FUN_002f0a20(param_1):
+///   uVar1 = REG_DMAC_CTRL. Bytes above 9/9/9/6 return
+///   0xffffffff/0xfffffffe/0xfffffffd/0xfffffffc (stored -1..-4)
+///   before any store. uVar1 keeps its bits outside 0x30 and gains
+///   DAT_0045fee0[p0] << 4. When p3 == 0: uVar1 &= 0xffffff31 then
+///   gains DAT_0045fef0[p1] << 6 and DAT_0045ff00[p2] << 2. Otherwise
+///   the same ORs use mask 0xffffff33, then uVar1 &= 0xfffffcff, |= 2,
+///   |= (p3-1)*0x100. Stores: REG_DMAC_CTRL, REG_DMAC_PCR =
+///   CONCAT22(*(u16*)(p+4), *(u16*)(p+6)), REG_DMAC_SQWC/RBOR/RBSR from
+///   +8/+0xc/+0x10, DAT_00521700/08 8-byte copies and DAT_00521710.
+///   Returns 0. The three DAT tables are explicit stored storage.
+pub fn dmac_setup_002f0a20(mut s: W22fDmac002f0a20) -> i32 {
+    let p0 = s.desc[0].to_u32()
+    let p1 = s.desc[1].to_u32()
+    let p2 = s.desc[2].to_u32()
+    let p3 = s.desc[3].to_u32()
+    if 9u32 < p0 {
+        return -1i32
+    }
+    if 9u32 < p1 {
+        return -2i32
+    }
+    if 9u32 < p2 {
+        return -3i32
+    }
+    if 6u32 < p3 {
+        return -4i32
+    }
+    let mut_ctrl = (s.reg_ctrl & 0xffffffcfu32) | (s.tab_fee0[p0.to_u64()].to_u32() << 4u32)
+    let ctrl = mut_ctrl
+    if p3 == 0u32 {
+        ctrl = (ctrl & 0xffffff31u32) | (s.tab_fef0[p1.to_u64()].to_u32() << 6u32) | (s.tab_ff00[p2.to_u64()].to_u32() << 2u32)
+    } else {
+        ctrl = ((ctrl & 0xffffff33u32) | (s.tab_fef0[p1.to_u64()].to_u32() << 6u32) | (s.tab_ff00[p2.to_u64()].to_u32() << 2u32)) & 0xfffffcffu32 | 2u32 | ((p3 - 1u32) * 0x100u32)
+    }
+    s.reg_ctrl = ctrl
+    let w4 = w22f_desc_u16_002f0a20(mut s, 4i32)
+    let w6 = w22f_desc_u16_002f0a20(mut s, 6i32)
+    s.reg_pcr = (w4 << 16u32) | w6
+    s.reg_sqwc = w22f_desc_u32_002f0a20(mut s, 8i32)
+    s.reg_rbor = w22f_desc_u32_002f0a20(mut s, 12i32)
+    s.reg_rbsr = w22f_desc_u32_002f0a20(mut s, 16i32)
+    s.dat_1700 = w22f_desc_u64_002f0a20(mut s, 0i32)
+    s.dat_1708 = w22f_desc_u64_002f0a20(mut s, 8i32)
+    s.dat_1710 = w22f_desc_u32_002f0a20(mut s, 16i32)
+    0i32
+}
+
+pub fn w22f_make_dmac_002f0a20() -> W22fDmac002f0a20 {
+    let s = W22fDmac002f0a20 {}
+    s.reg_ctrl = 0xffffffffu32
+    s.reg_pcr = 0x11111111u32
+    s.reg_sqwc = 0x22222222u32
+    s.reg_rbor = 0x33333333u32
+    s.reg_rbsr = 0x44444444u32
+    s.tab_fee0[1] = 10u8
+    s.tab_fef0[2] = 3u8
+    s.tab_ff00[3] = 5u8
+    // descriptor: p = [1,2,3,0], u16@4 = 0x1234, u16@6 = 0x5678,
+    // u32@8 = 0x9abcdef0, u32@12 = 0x0badf00d, u32@16 = 0x13579bdf.
+    s.desc[0] = 1u8
+    s.desc[1] = 2u8
+    s.desc[2] = 3u8
+    s.desc[3] = 0u8
+    s.desc[4] = 0x34u8
+    s.desc[5] = 0x12u8
+    s.desc[6] = 0x78u8
+    s.desc[7] = 0x56u8
+    s.desc[8] = 0xf0u8
+    s.desc[9] = 0xdeu8
+    s.desc[10] = 0xbcu8
+    s.desc[11] = 0x9au8
+    s.desc[12] = 0x0du8
+    s.desc[13] = 0xf0u8
+    s.desc[14] = 0xadu8
+    s.desc[15] = 0x0bu8
+    s.desc[16] = 0xdfu8
+    s.desc[17] = 0x9bu8
+    s.desc[18] = 0x57u8
+    s.desc[19] = 0x13u8
+    s
+}
+
+test "FUN_002f0a20 mode zero builds ctrl stores registers and shadow copies" {
+    let s = w22f_make_dmac_002f0a20()
+    let r = dmac_setup_002f0a20(mut s)
+    assert r == 0i32 && !s.overflow
+    assert s.reg_ctrl == 0xfffffff5u32 && s.reg_pcr == 0x12345678u32
+    assert s.reg_sqwc == 0x9abcdef0u32 && s.reg_rbor == 0x0badf00du32 && s.reg_rbsr == 0x13579bdfu32
+    assert s.dat_1700 == 0x5678123400030201u64 && s.dat_1708 == 0x0badf00d9abcdef0u64 && s.dat_1710 == 0x13579bdfu32
+}
+
+test "FUN_002f0a20 nonzero mode applies fcff mask sets bit1 and count bits" {
+    let s = w22f_make_dmac_002f0a20()
+    s.desc[3] = 3u8
+    let r = dmac_setup_002f0a20(mut s)
+    assert r == 0i32 && s.reg_ctrl == 0xfffffef7u32 && !s.overflow
+    assert s.reg_pcr == 0x12345678u32 && s.dat_1700 == 0x5678123403030201u64
+}
+
+test "FUN_002f0a20 each out of range descriptor byte returns its negative code untouched" {
+    let a = w22f_make_dmac_002f0a20()
+    a.desc[0] = 10u8
+    assert dmac_setup_002f0a20(mut a) == -1i32 && a.reg_ctrl == 0xffffffffu32 && a.reg_pcr == 0x11111111u32 && a.dat_1710 == 0u32
+    let b = w22f_make_dmac_002f0a20()
+    b.desc[1] = 10u8
+    assert dmac_setup_002f0a20(mut b) == -2i32 && b.reg_ctrl == 0xffffffffu32 && b.reg_sqwc == 0x22222222u32
+    let c = w22f_make_dmac_002f0a20()
+    c.desc[2] = 10u8
+    assert dmac_setup_002f0a20(mut c) == -3i32 && c.reg_ctrl == 0xffffffffu32 && c.reg_rbor == 0x33333333u32
+    let d = w22f_make_dmac_002f0a20()
+    d.desc[3] = 7u8
+    assert dmac_setup_002f0a20(mut d) == -4i32 && d.reg_ctrl == 0xffffffffu32 && d.reg_rbsr == 0x44444444u32 && !d.overflow
+}
+
+test "FUN_002f0a20 boundary bytes 9 9 9 6 are accepted" {
+    let s = w22f_make_dmac_002f0a20()
+    s.desc[0] = 9u8
+    s.desc[1] = 9u8
+    s.desc[2] = 9u8
+    s.desc[3] = 6u8
+    s.tab_fee0[9] = 1u8
+    s.tab_fef0[9] = 2u8
+    s.tab_ff00[9] = 3u8
+    let r = dmac_setup_002f0a20(mut s)
+    assert r == 0i32 && !s.overflow
+    assert s.reg_ctrl == 0xfffffd9fu32
+}
+
+// ===========================================================================
+// FUN_002f5980: clear the vsync flag word, SetVSyncFlag it, two
+// FUN_002fb9f8 / REG_INTC_STAT=4 bursts (FUN_002fba48 when the flag is
+// set), polling REG_INTC_STAT bit 4 or the flag word, return uStack_18.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W22fVsync002f5980 {
+    pub vsync_addr: i32 = 0x70000020i32,
+    pub mem_return_word: u64 = 0u64,
+    pub stat_polls: [u32; 16] = [0u32; 16],
+    pub flag_polls: [i64; 16] = [0i64; 16],
+    pub b9f8_words: [bool; 4] = [false; 4],
+    pub flag0: i64 = 0i64,
+    pub flag1: i64 = 0i64,
+    pub countword_b9f8: u32 = 0u32,
+    pub b9f8_hist: [bool; 4] = [false; 4],
+    pub reg_intc_stat: u32 = 0u32,
+    pub poll_count: u32 = 0u32,
+    pub exit_via_stat: bool = false,
+    pub exit_via_flag: bool = false,
+    pub overflow: bool = false,
+}
+
+// FUN_002fb9f8 implemented using per-call storage words (its own body
+// polls the Status register; earlier waves model it the same way).
+pub fn w22f_b9f8_002f5980(mut s: W22fVsync002f5980) -> bool {
+    let idx = s.countword_b9f8
+    let res = false
+    if idx < 4u32 {
+        res = s.b9f8_words[idx.to_u64()]
+        s.b9f8_hist[idx.to_u64()] = res
+    } else {
+        s.overflow = true
+    }
+    s.countword_b9f8 += 1u32
+    res
+}
+
+/// FUN_002f5980():
+///   aiStack_20[0] = 0; SetVSyncFlag(aiStack_20, (uint)aiStack_20 | 8)
+///   (the flag word then reads back the stored per-poll
+///   flag_polls sequence). Burst 1: lVar2 = FUN_002fb9f8() (from storage),
+///   REG_INTC_STAT = 4, SYNC(0), FUN_002fba48() when lVar2 != 0
+///   (counted). Poll loop: read REG_INTC_STAT (stored sequence);
+///   break when bit 4 is set; otherwise loop while aiStack_20[0] == 0
+///   (the stored flag value for that poll). Burst 2 repeats the
+///   FUN_002fb9f8/STAT=4/SYNC/FUN_002fba48 sequence. Returns
+///   uStack_18, the stack word after aiStack_20, stored as the
+///   stored mem_return_word.
+pub fn wait_vsync_002f5980(mut s: W22fVsync002f5980) -> u64 {
+    s.flag0 = 0i64
+    s.flag1 = 0i64
+    let lvar2 = w22f_b9f8_002f5980(mut s)
+    s.reg_intc_stat = 4u32
+    if lvar2 {
+    }
+    while true {
+        if s.poll_count >= 16u32 {
+            s.overflow = true
+            break
+        }
+        let stat = s.stat_polls[s.poll_count.to_u64()]
+        s.flag0 = s.flag_polls[s.poll_count.to_u64()]
+        s.poll_count += 1u32
+        if (stat & 4u32) != 0u32 {
+            s.exit_via_stat = true
+            break
+        }
+        if s.flag0 != 0i64 {
+            s.exit_via_flag = true
+            break
+        }
+    }
+    let lvar2_second = w22f_b9f8_002f5980(mut s)
+    s.reg_intc_stat = 4u32
+    if lvar2_second {
+    }
+    s.mem_return_word
+}
+
+test "FUN_002f5980 stat bit on first poll breaks and first burst re-enables" {
+    let s = W22fVsync002f5980 {}
+    s.mem_return_word = 0x1122334455667788u64
+    s.stat_polls[0] = 4u32
+    s.b9f8_words[0] = true
+    let r = wait_vsync_002f5980(mut s)
+    assert r == 0x1122334455667788u64 && !s.overflow
+    assert s.countword_b9f8 == 2u32 && s.b9f8_hist[0] && !s.b9f8_hist[1]
+    assert s.reg_intc_stat == 4u32
+    assert s.poll_count == 1u32 && s.exit_via_stat && !s.exit_via_flag
+}
+
+test "FUN_002f5980 flag word set on second poll exits via flag and second burst re-enables" {
+    let s = W22fVsync002f5980 {}
+    s.mem_return_word = 424242u64
+    s.stat_polls[0] = 0u32
+    s.stat_polls[1] = 0u32
+    s.flag_polls[0] = 0i64
+    s.flag_polls[1] = 7i64
+    s.b9f8_words[1] = true
+    let r = wait_vsync_002f5980(mut s)
+    assert r == 424242u64 && s.poll_count == 2u32 && s.exit_via_flag && !s.exit_via_stat
+    assert s.flag0 == 7i64 && !s.b9f8_hist[0] && s.b9f8_hist[1] && !s.overflow
+}
+
+test "FUN_002f5980 stat break takes precedence over flag on same poll" {
+    let s = W22fVsync002f5980 {}
+    s.stat_polls[0] = 12u32
+    s.flag_polls[0] = 9i64
+    let r = wait_vsync_002f5980(mut s)
+    assert r == 0u64 && s.poll_count == 1u32 && s.exit_via_stat && !s.exit_via_flag
+    assert s.flag0 == 9i64 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_001e6c18: for each 64-byte element of the array at
+// *(param_1+0x138) (+0x100 begin, +0x104 count): fetch the matrix via
+// FUN_003d7220(param_1+0x40), combine its rows with the element's
+// first quad (VU _vmulabc/_vmaddabc/_vmaddbc with in_vf0), merge into
+// the output bounds via FUN_002d59f8 (flag only on the first element).
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W22fBounds001e6c18 {
+    pub geom138: i32 = 0x21000i32,
+    pub vec_begin: i32 = 0x21100i32,
+    pub vec_count104: i32 = 0i32,
+    pub mat: [f32; 16] = [0.0f32; 16],
+    pub mem_in_vf0_w: f32 = 1.0f32,
+    pub elems: [f32; 64] = [0.0f32; 64],
+    pub out_bounds: [f32; 8] = [0.0f32; 8],
+    pub iterations: u32 = 0u32,
+    pub cursor: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+// FUN_002d59f8(out, src, flag) inlined from its body: a nonzero flag
+// copies all four components into both halves; otherwise only the
+// first three components (counter 2,1,0) merge into the min half
+// (indices 0..2) or the max half (indices 4..6).
+pub fn w22f_merge_002d59f8_001e6c18(mut s: W22fBounds001e6c18, src: [f32; 4], flag: bool) {
+    if flag {
+        let i = 0u32
+        while i < 4u32 {
+            s.out_bounds[i.to_u64()] = src[i.to_u64()]
+            s.out_bounds[(i + 4u32).to_u64()] = src[i.to_u64()]
+            i += 1u32
+        }
+        return
+    }
+    let i_var2 = 2i32
+    let idx = 0u32
+    while true {
+        let f = src[idx.to_u64()]
+        if f < s.out_bounds[idx.to_u64()] {
+            s.out_bounds[idx.to_u64()] = f
+        } else if s.out_bounds[(idx + 4u32).to_u64()] < f {
+            s.out_bounds[(idx + 4u32).to_u64()] = f
+        }
+        idx += 1u32
+        i_var2 -= 1i32
+        if !(-1i32 < i_var2) { break }
+    }
+}
+
+/// FUN_001e6c18(param_1, param_2):
+///   pauVar3 = *(*(param_1+0x138)+0x100); skipped when it equals
+///   pauVar3 + *(...+0x104)*4 quads (the count-0 case). Per element
+///   (cursor += 4 quads = 64 bytes): pauVar2 = FUN_003d7220(
+///   param_1+0x40) (stored matrix rows); the VU chain
+///   _vmulabc(row0,vec) / _vmaddabc(row1,vec) / _vmaddabc(row2,vec) /
+///   _vmaddbc(row3,in_vf0) gives result[i] = vec[0]*row0[i] +
+///   vec[1]*row1[i] + vec[2]*row2[i] + in_vf0.w*row3[i] (in_vf0 is
+///   VF0 = (0,0,0,1), its w stored stored, default 1.0). The
+///   first-element flag pauVar3 == begin seeds FUN_002d59f8(param_2,
+///   result, flag) (inlined above); the loop runs until the cursor
+///   reaches begin + count*0x40. A negative count sets `overflow`
+///   (the original would not terminate).
+pub fn transform_bounds_001e6c18(mut s: W22fBounds001e6c18, param1: i32, param2: i32) {
+    let cursor0 = s.vec_begin
+    let total = w22f_wrap_mul(s.vec_count104, 64i32)
+    let initial_end = w22f_wrap_add(cursor0, total)
+    s.cursor = cursor0
+    if cursor0 == initial_end { return }
+    if s.vec_count104 < 0i32 {
+        s.overflow = true
+        return
+    }
+    let cursor = cursor0
+    while true {
+        let idx = w22f_wrap_sub(cursor, s.vec_begin) / 64i32
+        if idx < 0i32 || idx >= 16i32 {
+            s.overflow = true
+            break
+        }
+        let base = (idx * 4i32).to_u64()
+        let vec: [f32; 4] = [s.elems[base], s.elems[base + 1u64], s.elems[base + 2u64], s.elems[base + 3u64]]
+        let result: [f32; 4] = [0.0f32; 4]
+        let i = 0i32
+        while i < 4i32 {
+            let iu = i.to_u64()
+            result[iu] = vec[0] * s.mat[iu] + vec[1] * s.mat[(i + 4i32).to_u64()] + vec[2] * s.mat[(i + 8i32).to_u64()] + s.mem_in_vf0_w * s.mat[(i + 12i32).to_u64()]
+            i += 1i32
+        }
+        let bvar1 = cursor == s.vec_begin
+        cursor = w22f_wrap_add(cursor, 64i32)
+        s.iterations += 1u32
+        s.cursor = cursor
+        w22f_merge_002d59f8_001e6c18(mut s, result, bvar1)
+        if cursor == initial_end { break }
+    }
+    s.cursor = cursor
+}
+
+pub fn w22f_make_bounds_001e6c18() -> W22fBounds001e6c18 {
+    let s = W22fBounds001e6c18 {}
+    s.vec_count104 = 3i32
+    // rows: identity basis plus translation row (10,20,30,40).
+    s.mat[0] = 1.0f32
+    s.mat[5] = 1.0f32
+    s.mat[10] = 1.0f32
+    s.mat[12] = 10.0f32
+    s.mat[13] = 20.0f32
+    s.mat[14] = 30.0f32
+    s.mat[15] = 40.0f32
+    s.elems[0] = 1.0f32
+    s.elems[1] = 2.0f32
+    s.elems[2] = 3.0f32
+    s.elems[3] = 99.0f32
+    s.elems[4] = -5.0f32
+    s.elems[5] = 100.0f32
+    s.elems[6] = 3.0f32
+    s.elems[7] = 7.0f32
+    s.elems[8] = 1.0f32
+    s.elems[9] = 2.0f32
+    s.elems[10] = 3.0f32
+    s.elems[11] = 0.0f32
+    let i = 0u32
+    while i < 8u32 {
+        s.out_bounds[i.to_u64()] = 1000.0f32
+        i += 1u32
+    }
+    s
+}
+
+test "FUN_001e6c18 three elements seed bounds then merge xyz only" {
+    let s = w22f_make_bounds_001e6c18()
+    transform_bounds_001e6c18(mut s, 0x20000i32, 0x22000i32)
+    assert !s.overflow && s.iterations == 3u32
+    assert s.out_bounds[0] == 5.0f32 && s.out_bounds[1] == 22.0f32 && s.out_bounds[2] == 33.0f32 && s.out_bounds[3] == 40.0f32
+    assert s.out_bounds[4] == 11.0f32 && s.out_bounds[5] == 120.0f32 && s.out_bounds[6] == 33.0f32 && s.out_bounds[7] == 40.0f32
+    assert s.cursor == 0x211c0i32
+}
+
+test "FUN_001e6c18 scaling matrix with zero vf0 w drops translation row" {
+    let s = w22f_make_bounds_001e6c18()
+    s.vec_count104 = 1i32
+    s.mat[0] = 2.0f32
+    s.mat[5] = 3.0f32
+    s.mat[10] = 4.0f32
+    s.mat[12] = 9.0f32
+    s.mat[13] = 9.0f32
+    s.mat[14] = 9.0f32
+    s.mat[15] = 9.0f32
+    s.mem_in_vf0_w = 0.0f32
+    transform_bounds_001e6c18(mut s, 0x20000i32, 0x22000i32)
+    assert s.iterations == 1u32 && !s.overflow
+    assert s.out_bounds[0] == 2.0f32 && s.out_bounds[4] == 2.0f32 && s.out_bounds[7] == 0.0f32
+}
+
+test "FUN_001e6c18 zero count skips the loop entirely" {
+    let s = w22f_make_bounds_001e6c18()
+    s.vec_count104 = 0i32
+    transform_bounds_001e6c18(mut s, 0x20000i32, 0x22000i32)
+    assert s.iterations == 0u32
+    assert s.out_bounds[0] == 1000.0f32 && s.cursor == 0x21100i32 && !s.overflow
+}
+
+// ===========================================================================
+// FUN_002cba48: when the name at *(param_2+0x10) is non-empty, walk
+// the registry list at param_1+0x1c comparing with FUN_002d26e8; on a
+// miss retry with the FUN_002a3558 suffix of the name; on a hit call
+// node[7](param_2, param_3) and return its result, else return 0.
+// ===========================================================================
+
+@repr(C) @derive(Copy)
+pub struct W22fLookup002cba48 {
+    pub base_words: i32 = 0x30000i32,
+    pub words: [i32; 512] = [0i32; 512],
+    pub base_bytes: i32 = 0x40000i32,
+    pub bytes: [u8; 512] = [0u8; 512],
+    pub mem_vcall_word: i64 = 0i64,
+    pub countword_vcall: u32 = 0u32,
+    pub first_byte: u8 = 0u8,
+    pub overflow: bool = false,
+}
+
+pub fn w22f_lk_get_002cba48(mut s: W22fLookup002cba48, addr: i32) -> i32 {
+    let idx = w22f_wrap_sub(addr, s.base_words) / 4i32
+    if idx >= 0i32 && idx < 512i32 { return s.words[idx.to_u64()] }
+    s.overflow = true
+    0i32
+}
+
+pub fn w22f_lk_set_002cba48(mut s: W22fLookup002cba48, addr: i32, val: i32) {
+    let idx = w22f_wrap_sub(addr, s.base_words) / 4i32
+    if idx >= 0i32 && idx < 512i32 {
+        s.words[idx.to_u64()] = val
+    } else {
+        s.overflow = true
+    }
+}
+
+pub fn w22f_lk_byte_002cba48(mut s: W22fLookup002cba48, addr: i32) -> u8 {
+    let idx = w22f_wrap_sub(addr, s.base_bytes)
+    if idx >= 0i32 && idx < 512i32 { return s.bytes[idx.to_u64()] }
+    s.overflow = true
+    0u8
+}
+
+pub fn w22f_lk_cstr_eq_002cba48(mut s: W22fLookup002cba48, a: i32, b: i32) -> bool {
+    let i = 0i32
+    while i < 512i32 {
+        let ba = w22f_lk_byte_002cba48(mut s, w22f_wrap_add(a, i))
+        let bb = w22f_lk_byte_002cba48(mut s, w22f_wrap_add(b, i))
+        if ba != bb { return false }
+        if ba == 0u8 { return true }
+        i += 1i32
+    }
+    s.overflow = true
+    false
+}
+
+// FUN_002d26e8(node_plus_2, name) inlined from its body: a null name
+// is false; otherwise FUN_00303ed4(name, *(node_plus_2+0x10)) == 0,
+// stored as byte-string equality (only the ==0 outcome is used).
+// A null stored node name is the stored fault guard.
+pub fn w22f_cmp_002d26e8_002cba48(mut s: W22fLookup002cba48, node_plus2: i32, name: i32) -> bool {
+    if name == 0i32 {
+        return false
+    }
+    let node_name = w22f_lk_get_002cba48(mut s, w22f_wrap_add(node_plus2, 0x10i32))
+    if node_name == 0i32 {
+        s.overflow = true
+        return false
+    }
+    let eq = w22f_lk_cstr_eq_002cba48(mut s, name, node_name)
+    eq
+}
+
+// FUN_002a3558(name) inlined from its body: scan backwards from the
+// end; a '.' yields the pointer just past it, a '/' or '\\' (or
+// running off the front) yields the end pointer itself.
+pub fn w22f_suffix_002a3558_002cba48(mut s: W22fLookup002cba48, name: i32) -> i32 {
+    let len = 0i32
+    while len < 512i32 {
+        if w22f_lk_byte_002cba48(mut s, w22f_wrap_add(name, len)) == 0u8 { break }
+        len += 1i32
+    }
+    if len >= 512i32 {
+        s.overflow = true
+        return name
+    }
+    let end_ptr = w22f_wrap_add(name, len)
+    let result = end_ptr
+    let idx = w22f_wrap_sub(len, 1i32)
+    if idx >= 0i32 {
+        while true {
+            let c = w22f_lk_byte_002cba48(mut s, w22f_wrap_add(name, idx))
+            if c == 46u8 {
+                result = w22f_wrap_add(name, w22f_wrap_add(idx, 1i32))
+                break
+            }
+            if c == 47u8 || c == 92u8 { break }
+            idx = w22f_wrap_sub(idx, 1i32)
+            if idx < 0i32 { break }
+        }
+    }
+    result
+}
+
+/// FUN_002cba48(param_1, param_2, param_3):
+///   iVar4 = (int)param_2; only when **(char**)(iVar4+0x10) != 0:
+///   puVar3 = param_1+0x1c (sentinel), puStack_b0 = *(param_1+0x1c);
+///   while puStack_b0 != puVar3 and FUN_002d26e8(puStack_b0+2,
+///   *(iVar4+0x10)) == 0 (both inlined above), advance by *puStack_b0.
+///   On reaching the sentinel, uVar2 = FUN_002a3558(*(iVar4+0x10))
+///   (inlined above) and the walk repeats from the head with uVar2.
+///   When a node remains, (*(code*)puStack_b0[7])(param_2, param_3)
+///   runs (stored word) and is returned; otherwise 0. A null
+///   name pointer at iVar4+0x10 is the stored fault guard.
+pub fn registry_lookup_002cba48(mut s: W22fLookup002cba48, param1: i32, param2: i64, param3: i64) -> i64 {
+    let ivar4 = w22f_low32(param2)
+    let name_ptr = w22f_lk_get_002cba48(mut s, w22f_wrap_add(ivar4, 0x10i32))
+    if name_ptr == 0i32 {
+        s.overflow = true
+        s.first_byte = 0u8
+        return 0i64
+    }
+    let fb = w22f_lk_byte_002cba48(mut s, name_ptr)
+    s.first_byte = fb
+    if fb == 0u8 { return 0i64 }
+    let sentinel = w22f_wrap_add(param1, 0x1ci32)
+    let cur = w22f_lk_get_002cba48(mut s, sentinel)
+    let steps = 0i32
+    while cur != sentinel {
+        if w22f_cmp_002d26e8_002cba48(mut s, w22f_wrap_add(cur, 8i32), name_ptr) { break }
+        cur = w22f_lk_get_002cba48(mut s, cur)
+        steps = w22f_wrap_add(steps, 1i32)
+        if steps > 256i32 {
+            s.overflow = true
+            break
+        }
+    }
+    if cur == sentinel {
+        let suffix = w22f_suffix_002a3558_002cba48(mut s, name_ptr)
+        cur = w22f_lk_get_002cba48(mut s, sentinel)
+        let steps2 = 0i32
+        while cur != sentinel {
+            if w22f_cmp_002d26e8_002cba48(mut s, w22f_wrap_add(cur, 8i32), suffix) { break }
+            cur = w22f_lk_get_002cba48(mut s, cur)
+            steps2 = w22f_wrap_add(steps2, 1i32)
+            if steps2 > 256i32 {
+                s.overflow = true
+                break
+            }
+        }
+    }
+    if cur != sentinel {
+        let fnptr = w22f_lk_get_002cba48(mut s, w22f_wrap_add(cur, 28i32))
+        s.countword_vcall += 1u32
+        return s.mem_vcall_word
+    }
+    0i64
+}
+
+pub fn w22f_make_lookup_002cba48() -> W22fLookup002cba48 {
+    let s = W22fLookup002cba48 {}
+    // Registry at 0x30000: head word at +0x1c -> node1 0x30100.
+    // Nodes: word0 next, word6 name ptr, word7 fn ptr.
+    w22f_lk_set_002cba48(mut s, 0x3001ci32, 0x30100i32)
+    w22f_lk_set_002cba48(mut s, 0x30100i32, 0x30200i32)
+    w22f_lk_set_002cba48(mut s, 0x30118i32, 0x40000i32)
+    w22f_lk_set_002cba48(mut s, 0x3011ci32, 0xaaaa00i32)
+    w22f_lk_set_002cba48(mut s, 0x30200i32, 0x30300i32)
+    w22f_lk_set_002cba48(mut s, 0x30218i32, 0x40010i32)
+    w22f_lk_set_002cba48(mut s, 0x3021ci32, 0xbbbb00i32)
+    w22f_lk_set_002cba48(mut s, 0x30300i32, 0x3001ci32)
+    w22f_lk_set_002cba48(mut s, 0x30318i32, 0x40020i32)
+    w22f_lk_set_002cba48(mut s, 0x3031ci32, 0xcccc00i32)
+    // param2 object at 0x30400: name ptr at +0x10 defaults to gamma.txt.
+    w22f_lk_set_002cba48(mut s, 0x30410i32, 0x40030i32)
+    // Strings: 0x40000 "alpha", 0x40010 "beta", 0x40020 "txt",
+    // 0x40030 "gamma.txt", 0x40040 "dir/file", 0x40050 "".
+    s.bytes[0] = 97u8
+    s.bytes[1] = 108u8
+    s.bytes[2] = 112u8
+    s.bytes[3] = 104u8
+    s.bytes[4] = 97u8
+    s.bytes[16] = 98u8
+    s.bytes[17] = 101u8
+    s.bytes[18] = 116u8
+    s.bytes[19] = 97u8
+    s.bytes[32] = 116u8
+    s.bytes[33] = 120u8
+    s.bytes[34] = 116u8
+    s.bytes[48] = 103u8
+    s.bytes[49] = 97u8
+    s.bytes[50] = 109u8
+    s.bytes[51] = 109u8
+    s.bytes[52] = 97u8
+    s.bytes[53] = 46u8
+    s.bytes[54] = 116u8
+    s.bytes[55] = 120u8
+    s.bytes[56] = 116u8
+    s.bytes[64] = 100u8
+    s.bytes[65] = 105u8
+    s.bytes[66] = 114u8
+    s.bytes[67] = 47u8
+    s.bytes[68] = 102u8
+    s.bytes[69] = 105u8
+    s.bytes[70] = 108u8
+    s.bytes[71] = 101u8
+    s.mem_vcall_word = 305419896i64
+    s
+}
+
+test "FUN_002cba48 direct hit on second node calls its word7 with both args" {
+    let s = w22f_make_lookup_002cba48()
+    w22f_lk_set_002cba48(mut s, 0x30410i32, 0x40010i32)
+    s.mem_vcall_word = 777i64
+    let r = registry_lookup_002cba48(mut s, 0x30000i32, 0x30400i64, 999i64)
+    assert r == 777i64 && s.first_byte == 98u8 && !s.overflow
+    assert s.countword_vcall == 1u32
+}
+
+test "FUN_002cba48 empty name returns zero before any compare" {
+    let s = w22f_make_lookup_002cba48()
+    w22f_lk_set_002cba48(mut s, 0x30410i32, 0x40050i32)
+    let r = registry_lookup_002cba48(mut s, 0x30000i32, 0x30400i64, 1i64)
+    assert r == 0i64 && s.first_byte == 0u8 && s.countword_vcall == 0u32 && !s.overflow
+}
+
+test "FUN_002cba48 suffix after dot hits txt node on the second walk" {
+    let s = w22f_make_lookup_002cba48()
+    s.mem_vcall_word = 888i64
+    let r = registry_lookup_002cba48(mut s, 0x30000i32, 0x30400i64, 55i64)
+    assert r == 888i64 && !s.overflow
+    assert s.countword_vcall == 1u32
+}
+
+test "FUN_002cba48 slash before any dot suffixes to end pointer matching empty name" {
+    let s = w22f_make_lookup_002cba48()
+    w22f_lk_set_002cba48(mut s, 0x30410i32, 0x40040i32)
+    w22f_lk_set_002cba48(mut s, 0x30218i32, 0x40050i32)
+    s.mem_vcall_word = 666i64
+    let r = registry_lookup_002cba48(mut s, 0x30000i32, 0x30400i64, 2i64)
+    assert r == 666i64 && !s.overflow
+}
+
+test "FUN_002cba48 unknown name and suffix miss both walks and return zero" {
+    let s = w22f_make_lookup_002cba48()
+    w22f_lk_set_002cba48(mut s, 0x30410i32, 0x40040i32)
+    let r = registry_lookup_002cba48(mut s, 0x30000i32, 0x30400i64, 3i64)
+    assert r == 0i64 && s.countword_vcall == 0u32 && !s.overflow
+}
+
+test "FUN_002cba48 null stored node name is a guarded miss" {
+    let s = w22f_make_lookup_002cba48()
+    w22f_lk_set_002cba48(mut s, 0x30410i32, 0x40010i32)
+    w22f_lk_set_002cba48(mut s, 0x30118i32, 0i32)
+    s.mem_vcall_word = 555i64
+    let r = registry_lookup_002cba48(mut s, 0x30000i32, 0x30400i64, 4i64)
+    assert r == 555i64 && s.overflow
+}

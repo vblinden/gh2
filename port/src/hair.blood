@@ -1,0 +1,182 @@
+namespace gh.hair
+
+// CharHair, translated from FUN_00176f88 (simulate) and FUN_00176a80
+// (reset): each strand is a chain of points that fall, keep their distance
+// to the previous point, stay out of the head and shoulders, and are pulled
+// back to the authored direction. Runs at 60 steps per second, in the
+// rig's own space (the band never tilts, so gravity is the same there).
+
+/// Points a rig may have (tools/build_char_art.py checks this).
+pub const MAX_POINTS: u32 = 12u32
+// Per point: position, force, last pull, last z axis, y axis.
+const STRIDE: u64 = 15u64
+const POS: u64 = 0u64
+const FORCE: u64 = 3u64
+const PULL: u64 = 6u64
+const Z_AXIS: u64 = 9u64
+const Y_AXIS: u64 = 12u64
+/// A longer gap than this (steps) starts the hair afresh.
+const MAX_GAP: u32 = 30u32
+
+@repr(C) @derive(Copy)
+pub struct HairState {
+    pub key: u32 = 0u32,   // which rig this is for, 0 = none
+    pub tick: u32 = 0u32,
+    pub p: [f32; 180] = [0.0f32; 180],
+}
+
+fn get(h: HairState, i: u64) -> gh.r3d.Vec3 { gh.r3d.vec3(h.p[i], h.p[i + 1u64], h.p[i + 2u64]) }
+
+fn put(mut h: HairState, i: u64, v: gh.r3d.Vec3) {
+    h.p[i] = v.x
+    h.p[i + 1u64] = v.y
+    h.p[i + 2u64] = v.z
+}
+
+fn axis(m: [f32; 12], c: u64) -> gh.r3d.Vec3 { gh.r3d.vec3(m[c * 3u64], m[c * 3u64 + 1u64], m[c * 3u64 + 2u64]) }
+
+/// a + b * k
+fn along(a: gh.r3d.Vec3, b: gh.r3d.Vec3, k: f32) -> gh.r3d.Vec3 { gh.r3d.vec3_add(a, gh.r3d.vec3_scale(b, k)) }
+
+fn world_of(worlds: [[f32; 12]], bone: i32) -> [f32; 12] {
+    if bone < 0i32 { gh.charart.mat12_identity() } else { worlds[bone.to_u64()] }
+}
+
+/// Points back to where the clip left the bones, at rest.
+fn reset(art: [u8], s: gh.charart.Strand, worlds: [[f32; 12]], mut h: HairState, base: u64) {
+    for i in 0..s.point_count.to_u64() {
+        let at = base + i * STRIDE
+        let pt = gh.charart.hair_point_in(art, s.point_start + i.to_u32())
+        let w = worlds[pt.bone.to_u64()]
+        put(mut h, at + POS, along(axis(w, 3u64), axis(w, 1u64), pt.length))
+        put(mut h, at + FORCE, gh.r3d.vec3(0.0, 0.0, 0.0))
+        put(mut h, at + PULL, gh.r3d.vec3(0.0, 0.0, 0.0))
+        put(mut h, at + Z_AXIS, axis(w, 2u64))
+        put(mut h, at + Y_AXIS, axis(w, 1u64))
+        if i > 0u64 { put(mut h, at - STRIDE + POS, axis(w, 3u64)) }
+    }
+}
+
+/// Keep `pos` clear of the point's collision shape; `z` turns to face out.
+fn collide(pt: gh.charart.HairPoint, c: [f32; 12], pos: gh.r3d.Vec3, z: gh.r3d.Vec3) -> (gh.r3d.Vec3, gh.r3d.Vec3) {
+    let d = gh.r3d.vec3_sub(pos, axis(c, 3u64))
+    let r = pt.radius
+    if pt.collide == 0u32 {
+        // Plane: the shape's y axis points out.
+        let h = gh.r3d.vec3_dot(d, axis(c, 1u64))
+        if h < r && std.f32.abs(h) > 0.0001 { return (along(pos, d, r / h - 1.0), z) }
+        return (pos, z)
+    }
+    if pt.collide == 3u32 { d = along(d, axis(c, 0u64), -gh.r3d.vec3_dot(d, axis(c, 0u64))) }
+    let len = gh.r3d.vec3_len(d)
+    if len < 0.0001 { return (pos, z) }
+    if pt.collide == 1u32 || (pt.collide == 3u32 && pt.align <= 0.0) {
+        // Outside a sphere, or a cylinder along x.
+        return (if len < r { along(pos, d, r / len - 1.0) } else { pos }, z)
+    }
+    if pt.collide == 2u32 {
+        // Inside a sphere.
+        if pt.align <= 0.0 { return (if len > r { along(pos, d, r / len - 1.0) } else { pos }, z) }
+        let inner = r - pt.align
+        if len <= inner { return (pos, z) }
+        let n = gh.r3d.vec3_scale(d, 1.0 / len)
+        if len > r { return (along(pos, n, r - len), n) }
+        return (pos, gh.r3d.vec3_lerp(z, n, (len - inner) / pt.align))
+    }
+    let outer = r + pt.align
+    if len >= outer { return (pos, z) }
+    let n = gh.r3d.vec3_scale(d, -1.0 / len)
+    if len < r { return (along(pos, n, len - r), n) }
+    (pos, gh.r3d.vec3_lerp(z, n, (outer - len) / pt.align))
+}
+
+/// One 1/60 s step of strand `s`.
+fn step(art: [u8], s: gh.charart.Strand, worlds: [[f32; 12]], mut h: HairState, base: u64) {
+    let first = gh.charart.hair_point_in(art, s.point_start)
+    let prev = axis(worlds[first.bone.to_u64()], 3u64)
+    let frame = gh.charart.mat12_mul(world_of(worlds, s.parent), s.root)
+    let y = axis(frame, 1u64)
+    let z = axis(frame, 2u64)
+    let fall = s.gravity * -9.8 / 60.0 / 2.54
+    for i in 0..s.point_count.to_u64() {
+        let at = base + i * STRIDE
+        let pt = gh.charart.hair_point_in(art, s.point_start + i.to_u32())
+        let old = get(h, at + POS)
+        let pos = gh.r3d.vec3_add(old, get(h, at + FORCE))
+        pos.z += fall
+        let d = gh.r3d.vec3_sub(pos, prev)
+        let len = std.f32.max(gh.r3d.vec3_len(d), 0.0001)
+        let k = pt.length / len - 1.0
+        if i > 0u64 {
+            let up = at - STRIDE + FORCE
+            put(mut h, up, along(get(h, up), d, -s.weight * 0.5 * k))
+        }
+        pos = along(pos, d, k)
+        let goal = along(prev, y, pt.length)
+        let zz = gh.r3d.vec3_lerp(get(h, at + Z_AXIS), z, s.torsion)
+        if pt.with >= 0i32 {
+            let (p2, z2) = collide(pt, worlds[pt.with.to_u64()], pos, zz)
+            pos = p2
+            zz = z2
+        }
+        y = gh.r3d.vec3_normalized(d)
+        let x = gh.r3d.vec3_normalized(gh.r3d.vec3_cross(y, zz))
+        z = gh.r3d.vec3_cross(x, y)
+        let pull = gh.r3d.vec3_sub(goal, pos)
+        let f = along(gh.r3d.vec3_scale(pull, s.stiffness), gh.r3d.vec3_sub(get(h, at + PULL), pull), -s.friction)
+        put(mut h, at + POS, pos)
+        put(mut h, at + FORCE, along(f, gh.r3d.vec3_sub(pos, old), s.inertia))
+        put(mut h, at + PULL, pull)
+        put(mut h, at + Z_AXIS, z)
+        put(mut h, at + Y_AXIS, y)
+        prev = pos
+    }
+}
+
+/// Swing the hair of a posed rig up to time `ms` and move its bones there.
+/// `key` names the rig (not 0). Calling it again for the same time gives
+/// the same pose, so several threads can each draw part of a frame.
+pub fn swing(art: [u8], rig: u32, mut worlds: [[f32; 12]], mut h: HairState, key: u32, ms: u32) {
+    let (first, count) = gh.charart.rig_strands_in(art, rig)
+    if count == 0u32 { return }
+    let tick = (ms.to_u64() * 60u64 / 1000u64).to_u32()
+    let fresh = h.key != key || tick < h.tick || tick - h.tick > MAX_GAP
+    let steps = if fresh { 1u32 } else { std.num.min(tick - h.tick, 4u32) }
+    h.key = key
+    h.tick = tick
+    let used = 0u32
+    for si in first..first + count {
+        let s = gh.charart.strand_in(art, si)
+        if s.point_count == 0u32 || used + s.point_count > MAX_POINTS { return }
+        let base = used.to_u64() * STRIDE
+        if fresh { reset(art, s, worlds, mut h, base) }
+        for _n in 0..steps { step(art, s, worlds, mut h, base) }
+        let from = axis(worlds[gh.charart.hair_point_in(art, s.point_start).bone.to_u64()], 3u64)
+        for i in 0..s.point_count.to_u64() {
+            let at = base + i * STRIDE
+            let y = get(h, at + Y_AXIS)
+            let z = get(h, at + Z_AXIS)
+            let x = gh.r3d.vec3_cross(y, z)
+            let bone = gh.charart.hair_point_in(art, s.point_start + i.to_u32()).bone
+            gh.charstage.carry(art, rig, mut worlds, bone, [x.x, x.y, x.z, y.x, y.y, y.z, z.x, z.y, z.z, from.x, from.y, from.z])
+            from = get(h, at + POS)
+        }
+        used += s.point_count
+    }
+}
+
+test "hair is pushed out of a head and left alone outside it" {
+    let ball = gh.charart.HairPoint { bone: 0u32, length: 5.0, collide: 1u32, with: 0i32, radius: 4.0, align: 0.0 }
+    let head = gh.charart.mat12_identity()
+    let z = gh.r3d.vec3(0.0, 0.0, 1.0)
+    let (a, _az) = collide(ball, head, gh.r3d.vec3(1.0, 0.0, 0.0), z)
+    assert std.f32.abs(a.x - 4.0) < 0.001
+    let (b, _bz) = collide(ball, head, gh.r3d.vec3(5.0, 0.0, 0.0), z)
+    assert b.x == 5.0f32
+    // A cylinder along x only pushes sideways.
+    let tube = gh.charart.HairPoint { collide: 3u32, ..ball }
+    let (c, _cz) = collide(tube, head, gh.r3d.vec3(9.0, 0.0, 2.0), z)
+    assert std.f32.abs(c.x - 9.0) < 0.001 && std.f32.abs(c.z - 4.0) < 0.001
+    let (d, _dz) = collide(gh.charart.HairPoint { collide: 2u32, ..ball }, head, gh.r3d.vec3(0.0, 8.0, 0.0), z)
+    assert std.f32.abs(d.y - 4.0) < 0.001
+}

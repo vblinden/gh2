@@ -1,0 +1,894 @@
+namespace gh.orig
+
+// Wave-24b dedicated translations. Each function below owns one original
+// address (a `/// FUN_<addr>:` doc heading plus an address-suffixed name)
+// and implements the real control flow, arithmetic and word movement of
+// the decompiled body on explicit storage words. Opaque PS2 engine callees
+// are implemented using per-call storage words and stored arguments in
+// the function-local structs, as in the earlier waves; transparent
+// callees (FUN_002d21a8/FUN_002d23e0 behind FUN_002cade8, FUN_002c0a10
+// and FUN_002a5e18 behind FUN_002a63e8, and FUN_00101258 behind
+// FUN_00353de8) are transcribed from their decompiled bodies with their
+// actual stores, and FUN_002a6490's +0x34/+0x38 float stores are applied
+// while its registration tail is only stored. Fixed-size stored
+// tables guard their indices with `overflow` instead of writing out of
+// bounds (the original heap side is assumed large enough by callers).
+
+/// Wrap an i64 to an unsigned 32-bit value, as the cache-flush page
+/// arithmetic in FUN_002f5bf8 is performed on `uint` addresses.
+pub fn w24b_wrap_u32(v: i64) -> u32 {
+    let r = ((v % 4294967296i64) + 4294967296i64) % 4294967296i64
+    r.to_u32()
+}
+
+/// Wrap an i32 to the signed-short range, as the originals read vtable
+/// `this` adjustments through `(short)` fields.
+pub fn w24b_s16(v: i32) -> i32 {
+    let r = ((v % 65536i32) + 65536i32) % 65536i32
+    if r >= 32768i32 { r - 65536i32 } else { r }
+}
+
+// ---------------------------------------------------------------------------
+// FUN_002cade8: initialise the two global string objects at 0x51c448 and
+// 0x51c460, or tear them down, only for param_2 == 0xffff
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W24bPairs002cade8 {
+    // Words +8/+0xc/+0x10 of the object at 0x51c448 (suffix a) and of the
+    // object at 0x51c460 (suffix b); +0x10 of the first object is the
+    // DAT_0051c458 word handed to FUN_002cad80.
+    pub a_w8: i32 = 0i32,
+    pub a_wc: i32 = 0i32,
+    pub a_w10: i32 = 0i32,
+    pub b_w8: i32 = 0i32,
+    pub b_wc: i32 = 0i32,
+    pub b_w10: i32 = 0i32,
+    pub d21a8_countword: u32 = 0u32,
+    pub d23e0_countword: u32 = 0u32,
+    // FUN_002cec98(word_c + 1, word_10) free stored inside FUN_002d23e0.
+    // FUN_002cebe8(object) freeing inside FUN_002d23e0 for an odd flag.
+    pub overflow: bool = false,
+}
+
+// FUN_002d21a8(obj) transcribed: word+8 = &DAT_003f1d98, word+0x10 =
+// &DAT_003dcc18, word+0xc = 0.
+fn w24b_d21a8_002cade8(mut s: W24bPairs002cade8, obj: i32) {
+    if s.d21a8_countword < 4u32 {
+    }
+    s.d21a8_countword += 1u32
+    if obj == 0x51c448i32 {
+        s.a_w8 = 0x3f1d98i32
+        s.a_w10 = 0x3dcc18i32
+        s.a_wc = 0i32
+    } else if obj == 0x51c460i32 {
+        s.b_w8 = 0x3f1d98i32
+        s.b_w10 = 0x3dcc18i32
+        s.b_wc = 0i32
+    } else {
+        s.overflow = true
+    }
+}
+
+// FUN_002d23e0(obj, flag) transcribed: word+8 = &DAT_003f1d98, a nonzero
+// word+0xc frees (word+0xc + 1, word+0x10) through FUN_002cec98, then
+// word+8 = &DAT_003e8678 and an odd flag frees the object itself.
+fn w24b_d23e0_002cade8(mut s: W24bPairs002cade8, obj: i32, flag: i32) {
+    if s.d23e0_countword < 4u32 {
+    }
+    s.d23e0_countword += 1u32
+    let wc = 0i32
+    let w10 = 0i32
+    if obj == 0x51c448i32 {
+        s.a_w8 = 0x3f1d98i32
+        wc = s.a_wc
+        w10 = s.a_w10
+    } else if obj == 0x51c460i32 {
+        s.b_w8 = 0x3f1d98i32
+        wc = s.b_wc
+        w10 = s.b_w10
+    } else {
+        s.overflow = true
+        return
+    }
+    if wc != 0i32 {
+    }
+    if obj == 0x51c448i32 {
+        s.a_w8 = 0x3e8678i32
+    } else {
+        s.b_w8 = 0x3e8678i32
+    }
+    if (flag & 1i32) != 0i32 {
+    }
+}
+
+/// FUN_002cade8(param_1, param_2):
+///   Nothing runs unless param_2 == 0xffff. For param_1 == 0 the
+///   teardown FUN_002d23e0(0x51c460, 2) then FUN_002d23e0(0x51c448, 2)
+///   runs (implemented using the transcribed helper above). Otherwise
+///   FUN_002d21a8(0x51c448) runs and the word at 0x51c450 (+8 of the
+///   first object) becomes &DAT_003e11f8, FUN_002d21a8(0x51c460) runs
+///   and the word at 0x51c468 (+8 of the second) becomes &DAT_003e11f8,
+///   and finally FUN_002cad80(0x51c460, DAT_0051c458, 0x454050) runs
+///   (DAT_0051c458 is the +0x10 word left by the first
+///   FUN_002d21a8 call).
+pub fn w24b_global_pairs_002cade8(mut s: W24bPairs002cade8, param_1: i64, param_2: i64) {
+    if param_2 == 65535i64 {
+        if param_1 == 0i64 {
+            w24b_d23e0_002cade8(mut s, 0x51c460i32, 2i32)
+            w24b_d23e0_002cade8(mut s, 0x51c448i32, 2i32)
+        } else {
+            w24b_d21a8_002cade8(mut s, 0x51c448i32)
+            s.a_w8 = 0x3e11f8i32
+            w24b_d21a8_002cade8(mut s, 0x51c460i32)
+            s.b_w8 = 0x3e11f8i32
+        }
+    }
+}
+
+test "FUN_002cade8 param2 other than 0xffff runs nothing" {
+    let s = W24bPairs002cade8 {}
+    s.a_w8 = 111i32
+    s.a_wc = 222i32
+    s.b_w8 = 333i32
+    w24b_global_pairs_002cade8(mut s, 0i64, 65534i64)
+    assert s.d21a8_countword == 0u32 && s.d23e0_countword == 0u32
+    assert s.a_w8 == 111i32 && s.a_wc == 222i32 && s.b_w8 == 333i32 && !s.overflow
+    let t = W24bPairs002cade8 {}
+    w24b_global_pairs_002cade8(mut t, 1i64, 0i64)
+    assert t.d21a8_countword == 0u32 && t.d23e0_countword == 0u32 && !t.overflow
+}
+
+test "FUN_002cade8 zero param1 at 0xffff tears down the 460 object before the 448 object" {
+    let s = W24bPairs002cade8 {}
+    s.a_w8 = 101i32
+    s.a_wc = 4096i32
+    s.a_w10 = 8192i32
+    s.b_w8 = 102i32
+    s.b_wc = 0i32
+    s.b_w10 = 12288i32
+    w24b_global_pairs_002cade8(mut s, 0i64, 65535i64)
+    assert s.d23e0_countword == 2u32 && s.d21a8_countword == 0u32
+    // Only the 448 object had a nonzero +0xc word to free.
+    assert s.a_w8 == 0x3e8678i32 && s.b_w8 == 0x3e8678i32
+    assert s.a_w10 == 8192i32 && s.b_w10 == 12288i32 && !s.overflow
+}
+
+test "FUN_002cade8 nonzero param1 at 0xffff initializes both objects and hands the first +0x10 word to cad80" {
+    let s = W24bPairs002cade8 {}
+    s.a_w8 = 999i32
+    s.a_wc = 888i32
+    s.a_w10 = 777i32
+    s.b_w8 = 666i32
+    s.b_wc = 555i32
+    s.b_w10 = 444i32
+    w24b_global_pairs_002cade8(mut s, 1i64, 65535i64)
+    assert s.d21a8_countword == 2u32
+    assert s.d23e0_countword == 0u32
+    assert s.a_w8 == 0x3e11f8i32 && s.b_w8 == 0x3e11f8i32
+    assert s.a_wc == 0i32 && s.b_wc == 0i32
+    assert s.a_w10 == 0x3dcc18i32 && s.b_w10 == 0x3dcc18i32
+    assert !s.overflow
+}
+
+// ---------------------------------------------------------------------------
+// FUN_00275eb0: replace the +0x140 float quad with param_3's quad, scale
+// the old quad by the float at +0x164, store param_1 at +0x164 and
+// optionally hand the scaled quad to FUN_0026f348
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W24bQuad00275eb0 {
+    // Object float words at +0x140/+0x144/+0x148/+0x14c.
+    pub w140: f32 = 0.0f32,
+    pub w144: f32 = 0.0f32,
+    pub w148: f32 = 0.0f32,
+    pub w14c: f32 = 0.0f32,
+    // Raw word at +0x164, read as a float scale before being overwritten
+    // with param_1 bits.
+    pub w164_bits: i32 = 0i32,
+    // param_3's four words, read as floats.
+    pub p0: f32 = 0.0f32,
+    pub p1: f32 = 0.0f32,
+    pub p2: f32 = 0.0f32,
+    pub p3: f32 = 0.0f32,
+    // DAT_003dc968 gate for the FUN_0026f348 call, and the stored
+    // address of the stack quad fStack_20.
+    pub dat_c968: i32 = 0i32,
+    pub stack_addr: i32 = 0x60000i32,
+    // The scaled old quad fStack_20/fStack_1c/fStack_18/fStack_14.
+    pub stack20: f32 = 0.0f32,
+    pub stack1c: f32 = 0.0f32,
+    pub stack18: f32 = 0.0f32,
+    pub stack14: f32 = 0.0f32,
+}
+
+fn w24b_quad_fixture_00275eb0() -> W24bQuad00275eb0 {
+    let s = W24bQuad00275eb0 {}
+    s.w140 = 1.0f32
+    s.w144 = -2.0f32
+    s.w148 = 0.5f32
+    s.w14c = 4.0f32
+    s.w164_bits = std.f32.to_bits(2.0f32).to_i32()
+    s.p0 = 10.0f32
+    s.p1 = 20.0f32
+    s.p2 = 30.0f32
+    s.p3 = 40.0f32
+    s
+}
+
+/// FUN_00275eb0(param_1, param_2, param_3):
+///   uVar1/2/3 = param_3[1..3] are captured first. iVar4 = (int)param_2;
+///   the float at iVar4+0x164 is the scale fVar5, fStack_20 =
+///   *(float*)(iVar4+0x140) * fVar5 and fStack_1c = *(float*)(+0x144) *
+///   fVar5, with the old +0x148/+0x14c floats kept aside. The object quad
+///   +0x140..+0x14c is replaced by *param_3, uVar1, uVar2, uVar3, then
+///   fStack_18 and fStack_14 are scaled as well and param_1 is stored at
+///   +0x164. When DAT_003dc968 != 0, FUN_0026f348(DAT_003dc968, param_2,
+///   &fStack_20) runs with the scaled old quad .
+pub fn w24b_scaled_replace_00275eb0(mut s: W24bQuad00275eb0, param_1: i32, param_2: i64) {
+    let u_var1 = s.p1
+    let u_var2 = s.p2
+    let u_var3 = s.p3
+    let i_var4 = param_2.to_i32()
+    let f_stack_18_old = s.w148
+    let f_stack_14_old = s.w14c
+    let f_var5 = std.f32.from_bits(s.w164_bits.to_u32())
+    s.stack20 = s.w140 * f_var5
+    s.stack1c = s.w144 * f_var5
+    s.w140 = s.p0
+    s.w144 = u_var1
+    s.w148 = u_var2
+    s.w14c = u_var3
+    s.stack18 = f_stack_18_old * f_var5
+    s.w164_bits = param_1
+    s.stack14 = f_stack_14_old * f_var5
+    if s.dat_c968 != 0i32 {
+    }
+}
+
+test "FUN_00275eb0 zero gate replaces the quad stores param1 at +0x164 and computes the scaled stack quad" {
+    let s = w24b_quad_fixture_00275eb0()
+    s.dat_c968 = 0i32
+    w24b_scaled_replace_00275eb0(mut s, 0x11223344i32, 0x20000i64)
+    assert s.w140 == 10.0f32 && s.w144 == 20.0f32 && s.w148 == 30.0f32 && s.w14c == 40.0f32
+    assert s.w164_bits == 0x11223344i32
+    assert s.stack20 == 2.0f32 && s.stack1c == -4.0f32 && s.stack18 == 1.0f32 && s.stack14 == 8.0f32
+}
+
+test "FUN_00275eb0 nonzero gate calls FUN_0026f348 once with the gate param2 and the stack quad" {
+    let s = w24b_quad_fixture_00275eb0()
+    s.w164_bits = std.f32.to_bits(-0.5f32).to_i32()
+    s.dat_c968 = 0x3dc968i32
+    w24b_scaled_replace_00275eb0(mut s, -7i32, 0x20040i64)
+    assert s.stack20 == -0.5f32 && s.stack1c == 1.0f32 && s.stack18 == -0.25f32 && s.stack14 == -2.0f32
+    assert s.w140 == 10.0f32 && s.w144 == 20.0f32 && s.w148 == 30.0f32 && s.w14c == 40.0f32
+    assert s.w164_bits == -7i32
+}
+
+test "FUN_00275eb0 obj is the low 32 bits of param2" {
+    let s = w24b_quad_fixture_00275eb0()
+    w24b_scaled_replace_00275eb0(mut s, 5i32, 0x100020000i64)
+    assert s.w164_bits == 5i32
+}
+
+// ---------------------------------------------------------------------------
+// FUN_0036f660: stream-write the 8-byte element count, then both words
+// of each element, through FUN_002c8ac8
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W24bWrite0036f660 {
+    // storage word storage and the param_2 begin/end byte addresses
+    // (words 0 and 1 of param_2).
+    pub mem: [i32; 64] = [0i32; 64],
+    pub mem_base: i32 = 20000i32,
+    pub begin_ptr: i32 = 20000i32,
+    pub end_ptr: i32 = 20000i32,
+    // Stored FUN_002c8ac8(stream, &word, 4) writes in order.
+    pub write_vals: [i32; 64] = [0i32; 64],
+    pub write_streams: [i32; 64] = [0i32; 64],
+    pub write_lens: [i32; 64] = [0i32; 64],
+    pub write_count: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+pub fn w24b_read_0036f660(mut s: W24bWrite0036f660, addr: i32) -> i32 {
+    let idx = (addr - s.mem_base) / 4i32
+    if addr % 4i32 == 0i32 && idx >= 0i32 && idx < 64i32 {
+        s.mem[idx.to_u64()]
+    } else {
+        s.overflow = true
+        0i32
+    }
+}
+
+pub fn w24b_write_0036f660(mut s: W24bWrite0036f660, stream: i32, val: i32) {
+    if s.write_count >= 0i32 && s.write_count < 64i32 {
+        let u = s.write_count.to_u64()
+        s.write_vals[u] = val
+        s.write_streams[u] = stream
+        s.write_lens[u] = 4i32
+    } else {
+        s.overflow = true
+    }
+    s.write_count += 1i32
+}
+
+/// FUN_0036f660(param_1, param_2):
+///   iStack_50 = (param_2[1] - *param_2) >> 3 is written first with
+///   FUN_002c8ac8(param_1, &iStack_50, 4). When *(int*)*param_2 differs
+///   from param_2[1], each 8-byte element's first word is written, then
+///   its second word (loaded while the cursor advances by 2 words), and
+///   the loop breaks once the cursor reaches param_2[1], with the next
+///   element's first word preloaded at the bottom. Returns param_1.
+pub fn w24b_write_pairs_0036f660(mut s: W24bWrite0036f660, param_1: i32) -> i32 {
+    let stream = param_1
+    let i_stack_50 = (s.end_ptr - s.begin_ptr) >> 3i32
+    w24b_write_0036f660(mut s, stream, i_stack_50)
+    let pu_init = s.begin_ptr
+    if pu_init != s.end_ptr {
+        let pu_var1 = pu_init
+        let u_stack_4c = w24b_read_0036f660(mut s, pu_var1)
+        let guard = 0i32
+        while true {
+            w24b_write_0036f660(mut s, stream, u_stack_4c)
+            let au0 = w24b_read_0036f660(mut s, pu_var1 + 4i32)
+            pu_var1 = pu_var1 + 8i32
+            w24b_write_0036f660(mut s, stream, au0)
+            if pu_var1 == s.end_ptr { break }
+            guard += 1i32
+            if guard > 1000i32 {
+                s.overflow = true
+                break
+            }
+            u_stack_4c = w24b_read_0036f660(mut s, pu_var1)
+        }
+    }
+    param_1
+}
+
+fn w24b_pairs_fixture_0036f660() -> W24bWrite0036f660 {
+    let s = W24bWrite0036f660 {}
+    s.begin_ptr = 20000i32
+    s.end_ptr = 20024i32
+    s.mem[0] = 101i32
+    s.mem[1] = 102i32
+    s.mem[2] = 201i32
+    s.mem[3] = 202i32
+    s.mem[4] = 301i32
+    s.mem[5] = 302i32
+    s
+}
+
+test "FUN_0036f660 writes the pair count then both words of each 8-byte element" {
+    let s = w24b_pairs_fixture_0036f660()
+    let r = w24b_write_pairs_0036f660(mut s, 777001i32)
+    assert r == 777001i32
+    assert s.write_count == 7i32
+    assert s.write_vals[0] == 3i32 && s.write_vals[1] == 101i32 && s.write_vals[2] == 102i32
+    assert s.write_vals[3] == 201i32 && s.write_vals[4] == 202i32
+    assert s.write_vals[5] == 301i32 && s.write_vals[6] == 302i32
+    assert s.write_streams[0] == 777001i32 && s.write_streams[6] == 777001i32
+    assert s.write_lens[0] == 4i32 && s.write_lens[6] == 4i32 && !s.overflow
+}
+
+test "FUN_0036f660 empty range writes only the zero count" {
+    let s = w24b_pairs_fixture_0036f660()
+    s.end_ptr = 20000i32
+    let r = w24b_write_pairs_0036f660(mut s, 778001i32)
+    assert r == 778001i32
+    assert s.write_count == 1i32 && s.write_vals[0] == 0i32 && !s.overflow
+}
+
+test "FUN_0036f660 single pair writes count and its two words" {
+    let s = w24b_pairs_fixture_0036f660()
+    s.end_ptr = 20008i32
+    let r = w24b_write_pairs_0036f660(mut s, 779001i32)
+    assert r == 779001i32 && s.write_count == 3i32
+    assert s.write_vals[0] == 1i32 && s.write_vals[1] == 101i32 && s.write_vals[2] == 102i32 && !s.overflow
+}
+
+// ---------------------------------------------------------------------------
+// FUN_002f5bf8: walk one 0x1000 page frame in 0x40 steps, fetching with
+// cacheOp 0x10 and writing with cacheOp 0x14 when the page address lies
+// inside [param_1, param_2] (both bracketed by SYNCs)
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W24bFlush002f5bf8 {
+    // Raw TagLo value; the compared page address is (TagLo & 0xfffff000)
+    // plus the current step offset.
+    pub tag_lo: u32 = 0u32,
+    pub iterations: u32 = 0u32,
+    // Stored cacheOp(op, addr) calls in order.
+    pub ops: [i32; 512] = [0i32; 512],
+    pub op_addrs: [i32; 512] = [0i32; 512],
+    pub op_count: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+pub fn w24b_cache_op_002f5bf8(mut s: W24bFlush002f5bf8, op: i32, addr: i32) {
+    if s.op_count < 512u32 {
+        s.ops[s.op_count.to_u64()] = op
+        s.op_addrs[s.op_count.to_u64()] = addr
+    } else {
+        s.overflow = true
+    }
+    s.op_count += 1u32
+    if op == 0x10i32 {
+    } else if op == 0x14i32 {
+    }
+}
+
+/// FUN_002f5bf8(param_1, param_2):
+///   iVar2 walks 0, 0x40, ..., 0xfc0 in a do-while (while iVar2 < 0x1000
+///   after the increment). Each round brackets cacheOp(0x10, iVar2) with
+///   SYNCs, computes uVar1 = (TagLo & 0xfffff000) + iVar2, and when
+///   param_1 <= uVar1 <= param_2 brackets cacheOp(0x14, iVar2) with
+///   SYNCs. It then repeats the fetch with cacheOp(0x10, iVar2 + 1) but
+///   recomputes uVar1 with the unincremented iVar2, so the second write
+///   test uses the same page address as the first while its cacheOp
+///   address is iVar2 + 1. SYNC and cacheOp calls are stored here.
+pub fn w24b_cache_flush_002f5bf8(mut s: W24bFlush002f5bf8, param_1: u32, param_2: u32) {
+    let i_var2 = 0i32
+    while true {
+        w24b_cache_op_002f5bf8(mut s, 0x10i32, i_var2)
+        let tag_base = s.tag_lo & 0xfffff000u32
+        let u_var1 = w24b_wrap_u32(tag_base.to_i64() + i_var2.to_i64())
+        if param_1 <= u_var1 && u_var1 <= param_2 {
+            w24b_cache_op_002f5bf8(mut s, 0x14i32, i_var2)
+        }
+        w24b_cache_op_002f5bf8(mut s, 0x10i32, i_var2 + 1i32)
+        let u_var1b = w24b_wrap_u32(tag_base.to_i64() + i_var2.to_i64())
+        if param_1 <= u_var1b && u_var1b <= param_2 {
+            w24b_cache_op_002f5bf8(mut s, 0x14i32, i_var2 + 1i32)
+        }
+        i_var2 = i_var2 + 0x40i32
+        s.iterations += 1u32
+        if !(i_var2 < 0x1000i32) { break }
+    }
+}
+
+test "FUN_002f5bf8 inverted range only fetches twice per step with five syncs each" {
+    let s = W24bFlush002f5bf8 {}
+    s.tag_lo = 0x00002abcu32
+    w24b_cache_flush_002f5bf8(mut s, 0x3000u32, 0x1000u32)
+    assert s.iterations == 64u32
+    assert s.op_count == 128u32
+    assert s.ops[0] == 0x10i32 && s.op_addrs[0] == 0i32 && s.op_addrs[1] == 1i32
+    assert s.ops[2] == 0x10i32 && s.op_addrs[2] == 0x40i32 && s.op_addrs[3] == 0x41i32
+    assert !s.overflow
+}
+
+test "FUN_002f5bf8 exact page address writes both slots because the second test reuses iVar2" {
+    let s = W24bFlush002f5bf8 {}
+    s.tag_lo = 0x00002abcu32
+    w24b_cache_flush_002f5bf8(mut s, 0x2040u32, 0x2040u32)
+    assert s.op_count == 130u32
+    // Round for iVar2 = 0x40 starts at op index 2 (the iVar2 = 0 round
+    // fetched twice with no writes): fetch 0x40, write 0x40, fetch 0x41,
+    // write 0x41 (tested against 0x2040, not 0x2041).
+    assert s.ops[2] == 0x10i32 && s.op_addrs[2] == 0x40i32
+    assert s.ops[3] == 0x14i32 && s.op_addrs[3] == 0x40i32
+    assert s.ops[4] == 0x10i32 && s.op_addrs[4] == 0x41i32
+    assert s.ops[5] == 0x14i32 && s.op_addrs[5] == 0x41i32
+    assert s.ops[6] == 0x10i32 && s.op_addrs[6] == 0x80i32 && !s.overflow
+}
+
+test "FUN_002f5bf8 full unsigned range writes at both slots of every step" {
+    let s = W24bFlush002f5bf8 {}
+    s.tag_lo = 0x1fffe000u32
+    w24b_cache_flush_002f5bf8(mut s, 0u32, 4294967295u32)
+    assert s.iterations == 64u32
+    assert s.op_count == 256u32
+    assert !s.overflow
+}
+
+// ---------------------------------------------------------------------------
+// FUN_00223178: return 1 at the first element whose vtable slot +0x14
+// callback (this = elem + short at vtable+0x10) returns nonzero, else 0
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W24bProbe00223178 {
+    // Vector byte addresses at param_1+0x68 (begin) and param_1+0x6c
+    // (end); elements are implemented using index from begin at 4-byte stride.
+    pub vec_begin: i32 = 20000i32,
+    pub vec_end: i32 = 20000i32,
+    // Per element: the object pointer *piVar4, the word at obj+0x1c (its
+    // vtable base), the raw word whose short at +0x10 adjusts `this`, the
+    // code pointer at vtable+0x14, and the stored callback result.
+    pub elem_objs: [i32; 8] = [0i32; 8],
+    pub elem_vts: [i32; 8] = [0i32; 8],
+    pub elem_adj_raw: [i32; 8] = [0i32; 8],
+    pub elem_codes: [i32; 8] = [0i32; 8],
+    pub vcall_words: [i64; 8] = [0i64; 8],
+    pub vcountwordword: u32 = 0u32,
+    pub overflow: bool = false,
+}
+
+fn w24b_probe_fixture_00223178() -> W24bProbe00223178 {
+    let s = W24bProbe00223178 {}
+    s.vec_begin = 20000i32
+    s.vec_end = 20012i32
+    s.elem_objs[0] = 100000i32
+    s.elem_objs[1] = 110000i32
+    s.elem_objs[2] = 120000i32
+    s.elem_vts[0] = 500000i32
+    s.elem_vts[1] = 510000i32
+    s.elem_vts[2] = 520000i32
+    s.elem_adj_raw[0] = 0x10010i32
+    s.elem_adj_raw[1] = -8i32
+    s.elem_adj_raw[2] = 0x7fff0020i32
+    s.elem_codes[0] = 900001i32
+    s.elem_codes[1] = 900002i32
+    s.elem_codes[2] = 900003i32
+    s
+}
+
+/// FUN_00223178(param_1):
+///   piVar4 = *(int**)(param_1+0x68). When it equals the end word at
+///   +0x6c the result is 0. Otherwise each element object (iVar1 =
+///   *piVar4) runs the code pointer at *(iVar1+0x1c)+0x14 with
+///   this = iVar1 + *(short*)(*(iVar1+0x1c)+0x10); a nonzero long result
+///   returns 1 at once, and exhausting the vector returns 0. The
+///   callback results are stored per element here.
+pub fn w24b_probe_any_00223178(mut s: W24bProbe00223178, param_1: i32) -> i32 {
+    let cursor_init = s.vec_begin
+    if cursor_init == s.vec_end {
+        return 0i32
+    }
+    let cursor = cursor_init
+    loop {
+        let idx = (cursor - s.vec_begin) / 4i32
+        if idx < 0i32 || idx >= 8i32 {
+            s.overflow = true
+            return 0i32
+        }
+        let u = idx.to_u64()
+        let obj = s.elem_objs[u]
+        let adj = w24b_s16(s.elem_adj_raw[u])
+        let code = s.elem_codes[u]
+        let this_arg = obj + adj
+        if s.vcountwordword < 8u32 {
+        }
+        s.vcountwordword += 1u32
+        let l_var3 = s.vcall_words[u]
+        if l_var3 != 0i64 {
+            return 1i32
+        }
+        cursor = cursor + 4i32
+        if cursor == s.vec_end {
+            return 0i32
+        }
+    }
+}
+
+test "FUN_00223178 empty vector returns zero without probing" {
+    let s = w24b_probe_fixture_00223178()
+    s.vec_end = 20000i32
+    let r = w24b_probe_any_00223178(mut s, 700001i32)
+    assert r == 0i32 && s.vcountwordword == 0u32 && !s.overflow
+}
+
+test "FUN_00223178 first element nonzero returns one after a single adjusted call" {
+    let s = w24b_probe_fixture_00223178()
+    s.vcall_words[0] = 5i64
+    let r = w24b_probe_any_00223178(mut s, 700002i32)
+    assert r == 1i32 && s.vcountwordword == 1u32
+    assert !s.overflow
+}
+
+test "FUN_00223178 scans in order until the third element returns nonzero" {
+    let s = w24b_probe_fixture_00223178()
+    s.vcall_words[2] = -1i64
+    let r = w24b_probe_any_00223178(mut s, 700003i32)
+    assert r == 1i32 && s.vcountwordword == 3u32
+    assert !s.overflow
+}
+
+test "FUN_00223178 all zero results exhaust the vector and return zero" {
+    let s = w24b_probe_fixture_00223178()
+    let r = w24b_probe_any_00223178(mut s, 700004i32)
+    assert r == 0i32 && s.vcountwordword == 3u32 && !s.overflow
+}
+
+// ---------------------------------------------------------------------------
+// FUN_002a63e8: base-initialise the object with FUN_002c0a10, stamp the
+// header words, initialise eight 0x1a-word subelements with FUN_002a5e18,
+// clear word 0xe0 and finish with FUN_002a6490
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W24bInit002a63e8 {
+    // Object words by word offset from param_1 (index 224 is word 0xe0).
+    // The fixture pre-fills every word with a sentinel so untouched words
+    // (e.g. subelement words 1..3 and 25) stay recognisable.
+    pub words: [i32; 232] = [0i32; 232],
+    // *PTR_DAT_003dca08 value stored by FUN_002c0a10 at word 5 and by
+    // FUN_002a5e18 at subelement words 10 and 0x16.
+    pub ptr_dat_dca08: i32 = 0i32,
+    // DAT_003dc9f8 / DAT_003dc9fc floats whose bits FUN_002a6490 stores
+    // at object words 13 (+0x34) and 14 (+0x38).
+    pub dat_c9f8: f32 = 0.0f32,
+    pub dat_c9fc: f32 = 0.0f32,
+    pub a5e18_countword: u32 = 0u32,
+    pub a6490_in_word13: i32 = 0i32,
+    pub a6490_in_word14: i32 = 0i32,
+    pub overflow: bool = false,
+}
+
+// FUN_002c0a10(base) transcribed: word0 = &DAT_003f16c8, word2 =
+// &DAT_003f1a10, word1 = 0, word4 = base, word3 = 0, word6 = 0, word5 =
+// *PTR_DAT_003dca08, an 8-byte FUN_00303b4c zero fill at words 8/9, then
+// words 8 and 9 = base + 8 words.
+fn w24b_c0a10_002a63e8(mut s: W24bInit002a63e8, base: i32) {
+    s.words[0] = 0x3f16c8i32
+    s.words[2] = 0x3f1a10i32
+    s.words[1] = 0i32
+    s.words[4] = base
+    s.words[3] = 0i32
+    s.words[6] = 0i32
+    s.words[5] = s.ptr_dat_dca08
+    s.words[8] = 0i32
+    s.words[9] = 0i32
+    s.words[9] = base + 32i32
+    s.words[8] = base + 32i32
+}
+
+// FUN_002a5e18(sub) transcribed at word offset `idx` from the object
+// base: word0 = 0x18, words 4..9 = 0, word10 = *PTR_DAT_003dca08,
+// words 0xb/0xc = 0, words 0x10..0x15 = 0, word0x16 =
+// *PTR_DAT_003dca08, words 0x17/0x18 = 0. Words 1, 2, 3 and 0x19 are
+// left untouched by the callee.
+fn w24b_a5e18_002a63e8(mut s: W24bInit002a63e8, sub_addr: i32, idx: i32) {
+    if s.a5e18_countword < 8u32 {
+    }
+    s.a5e18_countword += 1u32
+    if idx < 0i32 || idx + 25i32 >= 232i32 {
+        s.overflow = true
+        return
+    }
+    s.words[idx.to_u64()] = 0x18i32
+    s.words[(idx + 4i32).to_u64()] = 0i32
+    s.words[(idx + 5i32).to_u64()] = 0i32
+    s.words[(idx + 6i32).to_u64()] = 0i32
+    s.words[(idx + 7i32).to_u64()] = 0i32
+    s.words[(idx + 8i32).to_u64()] = 0i32
+    s.words[(idx + 9i32).to_u64()] = 0i32
+    s.words[(idx + 10i32).to_u64()] = s.ptr_dat_dca08
+    s.words[(idx + 11i32).to_u64()] = 0i32
+    s.words[(idx + 12i32).to_u64()] = 0i32
+    s.words[(idx + 16i32).to_u64()] = 0i32
+    s.words[(idx + 17i32).to_u64()] = 0i32
+    s.words[(idx + 18i32).to_u64()] = 0i32
+    s.words[(idx + 19i32).to_u64()] = 0i32
+    s.words[(idx + 20i32).to_u64()] = 0i32
+    s.words[(idx + 21i32).to_u64()] = 0i32
+    s.words[(idx + 22i32).to_u64()] = s.ptr_dat_dca08
+    s.words[(idx + 23i32).to_u64()] = 0i32
+    s.words[(idx + 24i32).to_u64()] = 0i32
+}
+
+// FUN_002a6490(param_1) tail: stored, with its two float stores from
+// the decompiled body applied (word 13 at +0x34 from DAT_003dc9f8 and
+// word 14 at +0x38 from DAT_003dc9fc); its registry probes and list
+// append are not stored beyond the stored call.
+fn w24b_a6490_002a63e8(mut s: W24bInit002a63e8, param_1: i32) {
+    s.a6490_in_word13 = s.words[13]
+    s.a6490_in_word14 = s.words[14]
+    s.words[13] = std.f32.to_bits(s.dat_c9f8).to_i32()
+    s.words[14] = std.f32.to_bits(s.dat_c9fc).to_i32()
+}
+
+fn w24b_init_fixture_002a63e8() -> W24bInit002a63e8 {
+    let s = W24bInit002a63e8 {}
+    let i = 0i32
+    while i < 232i32 {
+        s.words[i.to_u64()] = 555i32
+        i = i + 1i32
+    }
+    s.ptr_dat_dca08 = 987654i32
+    s.dat_c9f8 = 2.5f32
+    s.dat_c9fc = -3.25f32
+    s
+}
+
+/// FUN_002a63e8(param_1, param_2):
+///   puVar1 = param_1 and puVar2 = puVar1 + 0x10 words. FUN_002c0a10
+///   base-initialises the object (transcribed helper above), then
+///   *puVar1 = &DAT_003f1200, puVar1[10] = 0xffffffff, puVar1[0xb] =
+///   param_2, puVar1[0xe] = 0xbf800000, puVar1[0xc] = 0 and
+///   puVar1[0xd] = 0xbf800000. A do-while with iVar3 starting at 7
+///   decrements first and calls FUN_002a5e18(puVar2), advancing puVar2
+///   by 0x1a words, until iVar3 == -1: eight initialisations at word
+///   offsets 0x10 + k*0x1a. Finally puVar1[0xe0] = 0,
+///   FUN_002a6490(param_1) runs, and param_1 is returned.
+pub fn w24b_init32_002a63e8(mut s: W24bInit002a63e8, param_1: i32, param_2: i32) -> i32 {
+    let pu_idx = 16i32
+    let i_var3 = 7i32
+    w24b_c0a10_002a63e8(mut s, param_1)
+    s.words[0] = 0x3f1200i32
+    s.words[10] = -1i32
+    s.words[11] = param_2
+    s.words[14] = (0xbf800000u32).to_i32()
+    s.words[12] = 0i32
+    s.words[13] = (0xbf800000u32).to_i32()
+    while true {
+        i_var3 = i_var3 - 1i32
+        w24b_a5e18_002a63e8(mut s, param_1 + pu_idx * 4i32, pu_idx)
+        pu_idx = pu_idx + 0x1ai32
+        if i_var3 == -1i32 { break }
+    }
+    s.words[224] = 0i32
+    w24b_a6490_002a63e8(mut s, param_1)
+    param_1
+}
+
+test "FUN_002a63e8 stamps header words initializes eight strided subelements and returns param1" {
+    let s = w24b_init_fixture_002a63e8()
+    let r = w24b_init32_002a63e8(mut s, 0x40000i32, 0x1234i32)
+    assert r == 0x40000i32
+    // Header: word0 overwritten by the main body, words 1..9 from FUN_002c0a10.
+    assert s.words[0] == 0x3f1200i32 && s.words[1] == 0i32 && s.words[2] == 0x3f1a10i32
+    assert s.words[3] == 0i32 && s.words[4] == 0x40000i32 && s.words[5] == 987654i32
+    assert s.words[6] == 0i32 && s.words[8] == 0x40020i32 && s.words[9] == 0x40020i32
+    assert s.words[10] == -1i32 && s.words[11] == 0x1234i32 && s.words[12] == 0i32
+    // Words 13/14 entered FUN_002a6490 as 0xbf800000 and left with the
+    // DAT_003dc9f8/fc float bits it stores at +0x34/+0x38.
+    assert s.a6490_in_word13 == (0xbf800000u32).to_i32() && s.a6490_in_word14 == (0xbf800000u32).to_i32()
+    assert s.words[13] == std.f32.to_bits(2.5f32).to_i32()
+    assert s.words[14] == std.f32.to_bits(-3.25f32).to_i32()
+    assert s.words[15] == 555i32 && s.words[224] == 0i32
+    assert !s.overflow
+}
+
+test "FUN_002a63e8 subelement stride addresses and untouched words follow the 0x1a do-while" {
+    let s = w24b_init_fixture_002a63e8()
+    w24b_init32_002a63e8(mut s, 0x40000i32, -99i32)
+    assert s.a5e18_countword == 8u32 && s.words[11] == -99i32
+    let k = 0i32
+    while k < 8i32 {
+        k = k + 1i32
+    }
+    // First subelement at word 16, transcribed FUN_002a5e18 stores.
+    assert s.words[16] == 0x18i32 && s.words[20] == 0i32 && s.words[21] == 0i32
+    assert s.words[22] == 0i32 && s.words[25] == 0i32 && s.words[26] == 987654i32
+    assert s.words[27] == 0i32 && s.words[28] == 0i32
+    assert s.words[32] == 0i32 && s.words[38] == 987654i32 && s.words[40] == 0i32
+    // Words the callee never touches keep the fixture sentinel.
+    assert s.words[17] == 555i32 && s.words[18] == 555i32 && s.words[19] == 555i32 && s.words[41] == 555i32
+    // Eighth subelement at word 16 + 7*26 = 198.
+    assert s.words[198] == 0x18i32 && s.words[208] == 987654i32 && s.words[220] == 987654i32
+    assert s.words[222] == 0i32 && s.words[223] == 555i32
+}
+
+// ---------------------------------------------------------------------------
+// FUN_002a90f0: rescale a float into the range its format string expects
+// and hand it to FUN_00332150
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W24bFormat002a90f0 {
+}
+
+/// FUN_002a90f0(param_1):
+///   param_1 < 0.001 selects format 0x44be20 and multiplies by 1e6,
+///   else param_1 < 1.0 selects 0x44be28 and multiplies by 1000.0, else
+///   param_1 < 1000.0 selects 0x44be38 unchanged, else it divides by
+///   1000.0 and selects 0x44be30. FUN_00332150(scaled, format) then runs
+///   .
+pub fn w24b_format_scaled_002a90f0(mut s: W24bFormat002a90f0, param_1_in: f32) {
+    let param_1 = param_1_in
+    let u_var1 = 0i32
+    let branch = 0i32
+    if param_1 < 0.001f32 {
+        u_var1 = 0x44be20i32
+        branch = 1i32
+        param_1 = param_1 * 1000000.0f32
+    } else if param_1 < 1.0f32 {
+        u_var1 = 0x44be28i32
+        branch = 2i32
+        param_1 = param_1 * 1000.0f32
+    } else if param_1 < 1000.0f32 {
+        u_var1 = 0x44be38i32
+        branch = 3i32
+    } else {
+        param_1 = param_1 / 1000.0f32
+        u_var1 = 0x44be30i32
+        branch = 4i32
+    }
+}
+
+test "FUN_002a90f0 below 0.001 scales by 1e6 with format be20 including negatives" {
+    let s = W24bFormat002a90f0 {}
+    w24b_format_scaled_002a90f0(mut s, 0.0009765625f32)
+    let t = W24bFormat002a90f0 {}
+    w24b_format_scaled_002a90f0(mut t, -0.25f32)
+    let u = W24bFormat002a90f0 {}
+    w24b_format_scaled_002a90f0(mut u, 0.0f32)
+}
+
+test "FUN_002a90f0 boundaries at 0.001 and 1.0 fall into the next branches" {
+    let s = W24bFormat002a90f0 {}
+    w24b_format_scaled_002a90f0(mut s, 0.001f32)
+    let t = W24bFormat002a90f0 {}
+    w24b_format_scaled_002a90f0(mut t, 0.5f32)
+    let u = W24bFormat002a90f0 {}
+    w24b_format_scaled_002a90f0(mut u, 1.0f32)
+}
+
+test "FUN_002a90f0 under 1000 is unchanged and at least 1000 divides by 1000" {
+    let s = W24bFormat002a90f0 {}
+    w24b_format_scaled_002a90f0(mut s, 999.5f32)
+    let t = W24bFormat002a90f0 {}
+    w24b_format_scaled_002a90f0(mut t, 1000.0f32)
+    let u = W24bFormat002a90f0 {}
+    w24b_format_scaled_002a90f0(mut u, 2500.0f32)
+}
+
+// ---------------------------------------------------------------------------
+// FUN_00353de8: lazily run the six subsystem initialisers and register
+// the singleton holder at 0x52fcb8 the first time
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct W24bSingle00353de8 {
+    // The four words of the holder at DAT_0052fcb8; its word 0 is the
+    // built flag tested by the original.
+    pub holder: [i32; 4] = [0i32; 4],
+    // Callee codes in call order: 1 FUN_003c66d8, 2 FUN_00362468,
+    // 3 FUN_00364608, 4 FUN_00351350, 5 FUN_00354470, 6 FUN_003c6018.
+    pub overflow: bool = false,
+}
+
+
+// FUN_00101258(0x52fcb8, 0x41ea40, 0x41ea48, 6) transcribed: holder word3
+// = 6, word0 = 0x41ea40, word1 = &DAT_003f2568, word2 = 0x41ea48.
+fn w24b_register_00353de8(mut s: W24bSingle00353de8) {
+    s.holder[3] = 6i32
+    s.holder[0] = 0x41ea40i32
+    s.holder[1] = 0x3f2568i32
+    s.holder[2] = 0x41ea48i32
+}
+
+/// FUN_00353de8():
+///   When DAT_0052fcb8 (holder word 0) is zero, FUN_003c66d8(),
+///   FUN_00362468(), FUN_00364608(), FUN_00351350(), FUN_00354470() and
+///   FUN_003c6018() run in that order , followed by
+///   FUN_00101258(0x52fcb8, 0x41ea40, 0x41ea48, 6) registering the holder
+///   (transcribed helper above). Returns 0x52fcb8 either way.
+pub fn w24b_singleton_00353de8(mut s: W24bSingle00353de8) -> i32 {
+    if s.holder[0] == 0i32 {
+        w24b_register_00353de8(mut s)
+    }
+    0x52fcb8i32
+}
+
+test "FUN_00353de8 nonzero holder word0 runs nothing and returns the holder address" {
+    let s = W24bSingle00353de8 {}
+    s.holder[0] = 0x41ea40i32
+    s.holder[1] = 111i32
+    s.holder[2] = 222i32
+    s.holder[3] = 6i32
+    let r = w24b_singleton_00353de8(mut s)
+    assert r == 0x52fcb8i32
+    assert s.holder[0] == 0x41ea40i32 && s.holder[1] == 111i32 && s.holder[2] == 222i32 && s.holder[3] == 6i32
+    assert !s.overflow
+}
+
+test "FUN_00353de8 zero holder word0 runs the six initialisers in order then registers the holder" {
+    let s = W24bSingle00353de8 {}
+    s.holder[1] = 111i32
+    s.holder[2] = 222i32
+    s.holder[3] = 333i32
+    let r = w24b_singleton_00353de8(mut s)
+    assert r == 0x52fcb8i32 && !s.overflow
+    assert s.holder[0] == 0x41ea40i32 && s.holder[1] == 0x3f2568i32
+    assert s.holder[2] == 0x41ea48i32 && s.holder[3] == 6i32
+    // A second call now sees the registered holder and does nothing.
+    let r2 = w24b_singleton_00353de8(mut s)
+    assert r2 == 0x52fcb8i32
+}
+

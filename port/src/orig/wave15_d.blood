@@ -1,0 +1,1654 @@
+namespace gh.orig
+
+pub fn w15d_i16(v: i32) -> i32 {
+    let m = ((v % 65536i32) + 65536i32) % 65536i32
+    if m >= 32768i32 { m - 65536i32 } else { m }
+}
+
+pub fn w15d_clamp64(v: i32) -> i32 {
+    if v >= 0i32 && v < 64i32 { v } else { 0i32 }
+}
+
+// ================= FUN_0019fc28 =================
+
+@repr(C) @derive(Copy)
+pub struct W15dPack0019fc28 {
+    pub f38: i32 = 0i32,
+    pub f48: i32 = 0i32,
+    pub f70: u64 = 0u64,
+    pub f80: u64 = 0u64,
+    pub f88: u64 = 0u64,
+    pub begin: i32 = 0i32,
+    pub end: i32 = 0i32,
+    pub mask_a4: u32 = 0u32,
+    pub entries_lo: [i32; 32] = [0i32; 32],
+    pub entries_word1: [i32; 32] = [0i32; 32],
+    pub blk_keys: [i32; 32] = [0i32; 32],
+    pub blk_bases: [i32; 32] = [0i32; 32],
+    pub blk_count: u32 = 0u32,
+    pub fb_keys: [i32; 32] = [0i32; 32],
+    pub fb_vals: [i32; 32] = [0i32; 32],
+    pub fb_count: u32 = 0u32,
+}
+
+/// FUN_0019fc28: walk the 8-byte ushort entries at +0x90..+0x94
+/// (begin/end are the entry indices; each entry is a low word whose
+/// low ushort is *entry and a second word written at puVar5+2).  The
+/// slot counter starts at 0, or at (*(int*)(+0x48) != 2) when
+/// *(int*)(+0x38) is 0.  A nonzero first ushort skips straight to the
+/// default tail.  Otherwise FUN_0019f560(entry) searches the block
+/// table by the entry's word1 block index: a hit rebases the
+/// entry's low ushort to that block's base; on a miss FUN_0019fa58
+/// searches the fallback table by the same index and writes its
+/// value back.  Bit (slot & 31) is
+/// then set in the word
+/// at +0xa4 and the entry's low 14 bits are packed into the u64 fields
+/// at +0x70/+0x80/+0x88 by slot: 0 -> +0x70<<37, 1 -> +0x70, 2 -> +0x80,
+/// 3 -> +0x80<<20, 4 -> +0x80<<40, 5 -> +0x88, 6 -> +0x88<<20,
+/// 7 -> +0x88<<40 (each clearing its 14-bit field first); other slots
+/// pack nothing.  Every entry, skipped or not, gets DAT_003d8880
+/// written at +4 and advances both the entry and the slot.
+fn w15d_pack_find_blk(s: W15dPack0019fc28, key: i32) -> i32 {
+    let cap = if s.blk_count > 32u32 { 32u32 } else { s.blk_count }
+    let i = 0u32
+    while i < cap {
+        if s.blk_keys[i.to_u64()] == key { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+fn w15d_pack_find_fb(s: W15dPack0019fc28, key: i32) -> i32 {
+    let cap = if s.fb_count > 32u32 { 32u32 } else { s.fb_count }
+    let i = 0u32
+    while i < cap {
+        if s.fb_keys[i.to_u64()] == key { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+pub fn w15d_pack_0019fc28(mut s: W15dPack0019fc28) {
+    let slot = 0i32
+    if s.f38 == 0i32 {
+        slot = if s.f48 != 2i32 { 1i32 } else { 0i32 }
+    }
+    let idx = s.begin
+    while idx != s.end {
+        if idx < 0i32 || idx >= 32i32 { break }
+        let skipped = (s.entries_lo[idx.to_u64()] & 65535i32) != 0i32
+        if !skipped {
+            let entry_key = s.entries_word1[idx.to_u64()]
+            let bi = w15d_pack_find_blk(s, entry_key)
+            let ret = if bi >= 0i32 {
+                s.entries_lo[idx.to_u64()] = (s.entries_lo[idx.to_u64()] & -65536i32) | (s.blk_bases[bi.to_u64()] & 65535i32)
+                1i32
+            } else {
+                0i32
+            }
+            if ret == 0i32 {
+                let fi = w15d_pack_find_fb(s, entry_key)
+                if fi >= 0i32 {
+                    s.entries_lo[idx.to_u64()] = (s.entries_lo[idx.to_u64()] & -65536i32) | (s.fb_vals[fi.to_u64()] & 65535i32)
+                }
+            }
+            s.mask_a4 = s.mask_a4 | (1u32 << (slot & 31i32).to_u8())
+            let val = s.entries_lo[idx.to_u64()].to_u64() & 16383u64
+            if slot == 0i32 {
+                s.f70 = (s.f70 & 0xfff8001fffffffffu64) | (val << 37u32)
+            } else if slot == 1i32 {
+                s.f70 = (s.f70 & 0xffffffffffffc000u64) | val
+            } else if slot == 2i32 {
+                s.f80 = (s.f80 & 0xffffffffffffc000u64) | val
+            } else if slot == 3i32 {
+                s.f80 = (s.f80 & 0xfffffffc000fffffu64) | (val << 20u32)
+            } else if slot == 4i32 {
+                s.f80 = (s.f80 & 0xffc000ffffffffffu64) | (val << 40u32)
+            } else if slot == 5i32 {
+                s.f88 = (s.f88 & 0xffffffffffffc000u64) | val
+            } else if slot == 6i32 {
+                s.f88 = (s.f88 & 0xfffffffc000fffffu64) | (val << 20u32)
+            } else if slot == 7i32 {
+                s.f88 = (s.f88 & 0xffc000ffffffffffu64) | (val << 40u32)
+            }
+        }
+        s.entries_word1[idx.to_u64()] = 0x3d8880i32
+        idx = idx + 1i32
+        slot = slot + 1i32
+    }
+}
+
+test "wave15d FUN_0019fc28 skip, pack slots and fallback" {
+    let s = W15dPack0019fc28 {}
+    s.f38 = 99i32
+    s.begin = 0i32
+    s.end = 3i32
+    s.entries_lo[0] = 32773i32
+    s.entries_word1[1] = 11i32
+    s.blk_keys[0] = 11i32
+    s.blk_bases[0] = 32767i32
+    s.blk_count = 1u32
+    s.entries_word1[2] = 22i32
+    s.fb_keys[0] = 22i32
+    s.fb_vals[0] = 4660i32
+    s.fb_count = 1u32
+    w15d_pack_0019fc28(mut s)
+    assert s.mask_a4 == 6u32
+    assert s.entries_lo[1] == 32767i32 && s.entries_lo[2] == 4660i32
+    assert s.f70 == 16383u64 && s.f80 == 4660u64 && s.f88 == 0u64
+    assert s.entries_word1[0] == 0x3d8880i32 && s.entries_word1[2] == 0x3d8880i32
+    let t = W15dPack0019fc28 {}
+    t.f38 = 0i32
+    t.f48 = 5i32
+    t.begin = 0i32
+    t.end = 8i32
+    t.f70 = 0x8000000000004000u64
+    t.f80 = 0x8000000000004000u64
+    t.f88 = 0x8000000000004000u64
+    let i = 0i32
+    t.blk_count = 8u32
+    while i < 8i32 {
+        t.entries_word1[i.to_u64()] = 100i32 + i
+        t.blk_keys[i.to_u64()] = 100i32 + i
+        t.blk_bases[i.to_u64()] = i + 1i32
+        i = i + 1i32
+    }
+    w15d_pack_0019fc28(mut t)
+    assert t.mask_a4 == 510u32 && t.fb_count == 0u32
+    assert t.f70 == ((0x8000000000004000u64 & 0xffffffffffffc000u64) | 1u64)
+    assert t.f80 == (((0x8000000000004000u64 & 0xffffffffffffc000u64) | 2u64) | (3u64 << 20u32)) | (4u64 << 40u32)
+    assert t.f88 == (((0x8000000000004000u64 & 0xffffffffffffc000u64) | 5u64) | (6u64 << 20u32)) | (7u64 << 40u32)
+    let u = W15dPack0019fc28 {}
+    u.f38 = 0i32
+    u.f48 = 2i32
+    u.end = 1i32
+    u.entries_word1[0] = 77i32
+    u.blk_keys[0] = 77i32
+    u.blk_bases[0] = 11243i32
+    u.blk_count = 1u32
+    w15d_pack_0019fc28(mut u)
+    assert u.mask_a4 == 1u32 && u.f70 == ((11243i32.to_u64() & 16383u64) << 37u32)
+}
+
+// ================= FUN_002a43d8 =================
+
+@repr(C) @derive(Copy)
+pub struct W15dAnim002a43d8 {
+    pub count_now: u32 = 0u32,
+    pub prev_count: u32 = 0u32,
+    pub accum: u64 = 0u64,
+    pub f04: i32 = 0i32,
+    pub buf_begin: i32 = 0i32,
+    pub buf_end: i32 = 0i32,
+    pub budget_global: i32 = 0i32,
+    pub budget_final: i32 = 0i32,
+    pub entries: [i32; 64] = [0i32; 64],
+    pub node_flag30: [i32; 64] = [0i32; 64],
+    pub node_ptr18: [i32; 64] = [0i32; 64],
+    pub node_f10: [i32; 64] = [0i32; 64],
+    pub node_f14: [i32; 64] = [0i32; 64],
+    pub node_f1c: [i32; 64] = [0i32; 64],
+    pub obj_adj68: [i32; 64] = [0i32; 64],
+    pub obj_adj08: [i32; 64] = [0i32; 64],
+    pub obj_adj18: [i32; 64] = [0i32; 64],
+    pub obj_ready_word: [i32; 64] = [0i32; 64],
+    pub obj_destroyed: [bool; 64] = [false; 64],
+    pub obj_word14: [i32; 64] = [0i32; 64],
+    pub obj_word1c: [i32; 64] = [0i32; 64],
+    pub pool_keys: [i32; 16] = [0i32; 16],
+    pub pool_objs: [i32; 16] = [0i32; 16],
+    pub pool_count: u32 = 0u32,
+    pub next_obj_id: i32 = 64i32,
+}
+
+/// FUN_002a43d8: animation/stream housekeeping tick.  The global
+/// Count delta is accumulated (wrapping u32 subtraction, added to the
+/// u64 DAT_00494758, DAT_00494750 := Count); a nonzero word at +4
+/// first runs FUN_002a4208(param,0), which evicts entries while the
+/// summed node +0x1c words exceed the budget.  The entry
+/// array at +8..+0xc (byte offsets, count = (end-begin)>>2) is walked
+/// with a local budget copied from DAT_003dc9d0: for each entry whose
+/// node flag at +0x30 is 0 and whose object at +0x18 is present, the
+/// +0x6c vtable slot (this adjusted by the short at vtable+0x68) is
+/// called into a stack buffer; the slot returns the object's ready
+/// word at its index, and a nonzero result re-reads the object,
+/// calls its +0xc slot (adjusted by the short at +8) with argument 3
+/// (marking it destroyed), then clears +0x18 and sets +0x30.  After
+/// each entry the budget drops by one if +0x18 is still nonzero.  A
+/// second walk, only while the count is nonzero and the budget is
+/// still nonzero, fills each flag-0/no-object entry (budget
+/// decremented first) through FUN_002a2ac8(*(node+0x10), 0x20001),
+/// which looks the node's +0x10 key up in the object pool (bump-
+/// allocating a fresh object id on a miss), and the new object's
+/// +0x1c slot (adjusted by the short at +0x18) writes the node's
+/// +0x14/+0x1c words into the new object's fields, stopping after
+/// the entry that brings the count down or the budget to zero.  The
+/// final local budget is exposed in budget_final (the original
+/// never writes it back to the global).
+/// FUN_002a4208(param, budget): sum the +0x1c words of the entry
+/// nodes; while the sum exceeds the budget, evict the entry with
+/// the largest +0x1c word (destroying its +0x18 object through slot
+/// +0xc, clearing the node, and removing the entry by shifting the
+/// array and shrinking buf_end by 4).
+pub fn w15d_purge_002a43d8(mut s: W15dAnim002a43d8) {
+    let count = (s.buf_end - s.buf_begin) >> 2i32
+    let total = 0i32
+    let i = 0i32
+    while i < count && i < 64i32 {
+        let node = w15d_clamp64(s.entries[i.to_u64()])
+        total += s.node_f1c[node.to_u64()]
+        i = i + 1i32
+    }
+    while 0i32 < total && 0i32 < count {
+        let worst = -1i32
+        let worst_val = -1i32
+        let j = 0i32
+        while j < count && j < 64i32 {
+            let jnode = w15d_clamp64(s.entries[j.to_u64()])
+            let jval = s.node_f1c[jnode.to_u64()]
+            if worst_val < jval {
+                worst = j
+                worst_val = jval
+            }
+            j = j + 1i32
+        }
+        if worst < 0i32 { break }
+        let wnode = w15d_clamp64(s.entries[worst.to_u64()])
+        let wobj = s.node_ptr18[wnode.to_u64()]
+        if wobj != 0i32 {
+            let oi = w15d_clamp64(wobj)
+            let _slot_this = wobj + s.obj_adj08[oi.to_u64()]
+            s.obj_destroyed[oi.to_u64()] = true
+        }
+        s.node_ptr18[wnode.to_u64()] = 0i32
+        total -= worst_val
+        let shift = worst
+        while shift + 1i32 < count && shift + 1i32 < 64i32 {
+            s.entries[shift.to_u64()] = s.entries[(shift + 1i32).to_u64()]
+            shift = shift + 1i32
+        }
+        count -= 1i32
+        s.buf_end -= 4i32
+    }
+}
+
+pub fn w15d_tick_002a43d8(mut s: W15dAnim002a43d8) {
+    let diff = (s.count_now.to_u64() + 4294967296u64 - s.prev_count.to_u64()) & 4294967295u64
+    s.prev_count = s.count_now
+    s.accum = s.accum + diff
+    if s.f04 != 0i32 {
+        w15d_purge_002a43d8(mut s)
+    }
+    let budget = s.budget_global
+    let pos = 0i32
+    if ((s.buf_end - s.buf_begin) >> 2i32) != 0i32 {
+        while true {
+            let node = w15d_clamp64(s.entries[pos.to_u64()])
+            if s.node_flag30[node.to_u64()] == 0i32 {
+                let obj = s.node_ptr18[node.to_u64()]
+                if obj != 0i32 {
+                    let oi = w15d_clamp64(obj)
+                    let _vt6c_this = obj + s.obj_adj68[oi.to_u64()]
+                    if s.obj_ready_word[oi.to_u64()] != 0i32 {
+                        let obj2 = s.node_ptr18[node.to_u64()]
+                        if obj2 != 0i32 {
+                            let oi2 = w15d_clamp64(obj2)
+                            let _vt0c_this = obj2 + s.obj_adj08[oi2.to_u64()]
+                            s.obj_destroyed[oi2.to_u64()] = true
+                        }
+                        s.node_ptr18[node.to_u64()] = 0i32
+                        s.node_flag30[node.to_u64()] = 1i32
+                    }
+                }
+            }
+            pos = pos + 1i32
+            if s.node_ptr18[node.to_u64()] != 0i32 {
+                budget = budget - 1i32
+            }
+            if !(pos < ((s.buf_end - s.buf_begin) >> 2i32)) { break }
+        }
+    }
+    let pos2 = 0i32
+    if ((s.buf_end - s.buf_begin) >> 2i32) != 0i32 && budget != 0i32 {
+        while true {
+            let node2 = w15d_clamp64(s.entries[pos2.to_u64()])
+            if s.node_flag30[node2.to_u64()] == 0i32 {
+                if s.node_ptr18[node2.to_u64()] == 0i32 {
+                    budget = budget - 1i32
+                    let key = s.node_f10[node2.to_u64()]
+                    let newobj = 0i32
+                    let pi = 0u32
+                    let found = false
+                    while pi < s.pool_count && pi < 16u32 {
+                        if s.pool_keys[pi.to_u64()] == key {
+                            newobj = s.pool_objs[pi.to_u64()]
+                            found = true
+                            break
+                        }
+                        pi += 1u32
+                    }
+                    if !found {
+                        newobj = s.next_obj_id
+                        s.next_obj_id += 1i32
+                        if s.pool_count < 16u32 {
+                            s.pool_keys[s.pool_count.to_u64()] = key
+                            s.pool_objs[s.pool_count.to_u64()] = newobj
+                            s.pool_count += 1u32
+                        }
+                    }
+                    s.node_ptr18[node2.to_u64()] = newobj
+                    let ni = w15d_clamp64(newobj)
+                    let _vt1c_this = newobj + s.obj_adj18[ni.to_u64()]
+                    s.obj_word14[ni.to_u64()] = s.node_f14[node2.to_u64()]
+                    s.obj_word1c[ni.to_u64()] = s.node_f1c[node2.to_u64()]
+                }
+            }
+            pos2 = pos2 + 1i32
+            if ((s.buf_end - s.buf_begin) >> 2i32) <= pos2 || budget == 0i32 { break }
+        }
+    }
+    s.budget_final = budget
+}
+
+test "wave15d FUN_002a43d8 release path, budget drain and alloc refill" {
+    let s = W15dAnim002a43d8 {}
+    s.count_now = 100u32
+    s.prev_count = 90u32
+    s.accum = 1000u64
+    s.f04 = 1i32
+    s.buf_end = 12i32
+    s.budget_global = 2i32
+    s.entries[0] = 10i32
+    s.entries[1] = 11i32
+    s.entries[2] = 12i32
+    s.node_ptr18[10] = 5i32
+    s.node_ptr18[11] = 6i32
+    s.node_ptr18[12] = 7i32
+    s.node_flag30[12] = 1i32
+    s.obj_adj68[5] = 100i32
+    s.obj_adj08[5] = 8i32
+    s.obj_ready_word[5] = 1i32
+    w15d_tick_002a43d8(mut s)
+    assert s.prev_count == 100u32 && s.accum == 1010u64 && s.f04 == 1i32
+    assert s.obj_destroyed[5] == true && s.obj_destroyed[6] == false
+    assert s.node_ptr18[10] == 0i32 && s.node_flag30[10] == 1i32 && s.node_ptr18[11] == 6i32 && s.node_flag30[11] == 0i32
+    assert s.budget_final == 0i32 && s.pool_count == 0u32
+    let t = W15dAnim002a43d8 {}
+    t.count_now = 5u32
+    t.prev_count = 10u32
+    t.buf_end = 12i32
+    t.budget_global = 3i32
+    t.entries[0] = 20i32
+    t.entries[1] = 21i32
+    t.entries[2] = 22i32
+    t.node_flag30[22] = 1i32
+    t.node_f10[20] = 4242i32
+    t.node_f14[20] = 31i32
+    t.node_f1c[20] = 32i32
+    t.pool_keys[0] = 4242i32
+    t.pool_objs[0] = 9i32
+    t.pool_count = 1u32
+    t.obj_adj18[9] = 24i32
+    t.node_ptr18[21] = 4i32
+    t.obj_ready_word[4] = 1i32
+    w15d_tick_002a43d8(mut t)
+    assert t.accum == 4294967291u64 && t.pool_count == 1u32 && t.next_obj_id == 64i32
+    assert t.node_ptr18[20] == 9i32 && t.obj_word14[9] == 31i32 && t.obj_word1c[9] == 32i32
+    assert t.obj_destroyed[4] == true
+    assert t.node_ptr18[21] == 0i32 && t.node_flag30[21] == 1i32 && t.budget_final == 2i32
+    let u = W15dAnim002a43d8 {}
+    u.count_now = 7u32
+    u.budget_global = 5i32
+    w15d_tick_002a43d8(mut u)
+    assert u.budget_final == 5i32 && u.pool_count == 0u32 && u.accum == 7u64
+}
+
+// ================= FUN_0020c9a8 =================
+
+pub fn w15d_word_idx(base: i32, addr: i32) -> i32 {
+    (addr - base) / 4i32
+}
+
+@repr(C) @derive(Copy)
+pub struct W15dCtor0020c9a8 {
+    pub words: [i32; 128] = [0i32; 128],
+    pub base: i32 = 65536i32,
+    pub table15: [i32; 32] = [0i32; 32],
+    pub table8828: [i32; 32] = [0i32; 32],
+    pub tablea6a8: [i32; 32] = [0i32; 32],
+    pub stack240: [i32; 32] = [0i32; 32],
+    pub stack1c0: [i32; 32] = [0i32; 32],
+    pub stack140: [i32; 32] = [0i32; 32],
+    pub t15b8: i32 = 0i32,
+    pub adj15b8: i32 = 0i32,
+    pub stack240_addr: i32 = 2000000i32,
+    pub stack1c0_addr: i32 = 2100000i32,
+    pub stack140_addr: i32 = 2200000i32,
+    pub stackc0_addr: i32 = 2300000i32,
+}
+
+/// FUN_0020c9a8: constructor (param_2 nonzero = inplace subobject).
+/// Words are u32 cells at base+index*4.  Inplace: word1/word0x11 take
+/// base+0x5a*4, words 0x40/0x10/word0x5a/word0 take base+0x50*4,
+/// FUN_002c0a10(that) initialises the object at base+80 (vtable
+/// DAT_003f16c8, self links, DAT_003f1a10, PTR_DAT_003dca08 and the
+/// zeroed +8 word pair pointing at itself+8), the DAT_003e15b0 table
+/// (0x80 bytes) is copied to a stack local whose address replaces
+/// the table pointer through the word stored at word0x5a, the
+/// DAT_003e15b8 short is rebased by (short)word0x5a_addr -
+/// ((short)stack_addr - 8), and word0x5b takes DAT_003e1598.
+/// FUN_001b54d0(param,0) then sets word2=1, word8=0, word0xc=0 (its
+/// table installs are overwritten by the installs below), and
+/// FUN_001dcbc8(param+0x10,0) writes the +0x10 subobject fields
+/// below (words 18-26, 28-50 and 0x38-0x3e).
+/// The DAT_003e8828 table (0x80 bytes) is copied to a stack local and
+/// installed through the pointer in word0x40, word0x41 takes
+/// DAT_003e87f8, *word0 takes DAT_003ea6a8 and *(word1+4) takes
+/// DAT_003ea690.  When not inplace the DAT_003ea6a8 table (0x80
+/// bytes) is copied to a stack local installed through *word0, and
+/// *(word1+4) takes the auStack_c0 address.  Tail assignments (in
+/// order, later ones overwriting): word0x3e=DAT_003ea600,
+/// word0x41=DAT_003ea5d0, word0x45=DAT_003ea750, word0xd=DAT_003ea618,
+/// word0x44=0, word0x46=*word0, word0x47=0, word0x48=DAT_003ea750,
+/// word0x45=DAT_003ea728, word0x49=*word0, word0x4a=0,
+/// word0x48=DAT_003ea728, words 0x4b..0x4d=0.  Returns param_1 (base).
+pub fn w15d_construct_0020c9a8(mut s: W15dCtor0020c9a8, inplace: bool) -> i32 {
+    let base = s.base
+    let addr50 = base + 80i32 * 4i32
+    let addr5a = base + 90i32 * 4i32
+    if inplace {
+        s.words[1] = addr5a
+        s.words[0x11] = addr5a
+        s.words[0x40] = addr50
+        s.words[0x10] = addr50
+        s.words[0x5a] = addr50
+        s.words[0] = addr50
+        let cidx = 80i32
+        s.words[cidx.to_u64()] = 0x3f16c8i32
+        s.words[(cidx + 2i32).to_u64()] = 0x3f1a10i32
+        s.words[(cidx + 1i32).to_u64()] = 0i32
+        s.words[(cidx + 4i32).to_u64()] = addr50
+        s.words[(cidx + 3i32).to_u64()] = 0i32
+        s.words[(cidx + 6i32).to_u64()] = 0i32
+        s.words[(cidx + 5i32).to_u64()] = 0x3dca08i32
+        s.words[(cidx + 8i32).to_u64()] = addr50 + 32i32
+        s.words[(cidx + 9i32).to_u64()] = addr50 + 32i32
+        let target = w15d_word_idx(base, s.words[0x5a])
+        if target >= 0i32 && target < 128i32 { s.words[target.to_u64()] = 0x3e15b0i32 }
+        let ci = 0i32
+        while ci < 32i32 {
+            s.stack240[ci.to_u64()] = s.table15[ci.to_u64()]
+            ci = ci + 1i32
+        }
+        if target >= 0i32 && target < 128i32 { s.words[target.to_u64()] = s.stack240_addr }
+        s.adj15b8 = s.t15b8 + (w15d_i16(addr5a) - (w15d_i16(s.stack240_addr) - 8i32))
+        if target + 1i32 >= 0i32 && target + 1i32 < 128i32 { s.words[(target + 1i32).to_u64()] = 0x3e1598i32 }
+    }
+    // FUN_001b54d0(param,0) surviving writes (word0xd and the table
+    // installs it sets are overwritten by the installs below).
+    s.words[2] = 1i32
+    s.words[8] = 0i32
+    s.words[0xc] = 0i32
+    // FUN_001dcbc8(param+0x10,0) subobject writes at word idx 16+.
+    s.words[18] = 0x3e50c8i32
+    s.words[19] = s.words[16]
+    s.words[20] = 0i32
+    s.words[22] = base + 88i32
+    s.words[23] = base + 88i32
+    s.words[24] = 0x3f800000i32
+    s.words[26] = 0i32
+    s.words[25] = 0i32
+    s.words[28] = 0i32
+    s.words[30] = 0i32
+    s.words[29] = 0x3f800000i32
+    s.words[32] = 0i32
+    s.words[34] = 0x3f800000i32
+    s.words[33] = 0i32
+    s.words[40] = 0x3f800000i32
+    s.words[42] = 0i32
+    s.words[41] = 0i32
+    s.words[44] = 0i32
+    s.words[46] = 0i32
+    s.words[45] = 0x3f800000i32
+    s.words[48] = 0i32
+    s.words[50] = 0x3f800000i32
+    s.words[49] = 0i32
+    s.words[0x3e] = 0x3e8e10i32
+    s.words[0x3b] = 0x3e3b70i32
+    s.words[0x38] = 1i32
+    s.words[0x39] = 0i32
+    s.words[0x3a] = 0i32
+    s.words[0x3c] = s.words[16]
+    s.words[0x3d] = 0i32
+    let t40 = w15d_word_idx(base, s.words[0x40])
+    if t40 >= 0i32 && t40 < 128i32 { s.words[t40.to_u64()] = 0x3e8828i32 }
+    let cj = 0i32
+    while cj < 32i32 {
+        s.stack1c0[cj.to_u64()] = s.table8828[cj.to_u64()]
+        cj = cj + 1i32
+    }
+    if t40 >= 0i32 && t40 < 128i32 { s.words[t40.to_u64()] = s.stack1c0_addr }
+    s.words[0x41] = 0x3e87f8i32
+    let t0 = w15d_word_idx(base, s.words[0])
+    if t0 >= 0i32 && t0 < 128i32 { s.words[t0.to_u64()] = 0x3ea6a8i32 }
+    let t1p1 = w15d_word_idx(base, s.words[1]) + 1i32
+    if t1p1 >= 0i32 && t1p1 < 128i32 { s.words[t1p1.to_u64()] = 0x3ea690i32 }
+    if !inplace {
+        let ck = 0i32
+        while ck < 32i32 {
+            s.stack140[ck.to_u64()] = s.tablea6a8[ck.to_u64()]
+            ck = ck + 1i32
+        }
+        let t0b = w15d_word_idx(base, s.words[0])
+        if t0b >= 0i32 && t0b < 128i32 { s.words[t0b.to_u64()] = s.stack140_addr }
+        let t1b = w15d_word_idx(base, s.words[1]) + 1i32
+        if t1b >= 0i32 && t1b < 128i32 { s.words[t1b.to_u64()] = s.stackc0_addr }
+    }
+    s.words[0x3e] = 0x3ea600i32
+    s.words[0x41] = 0x3ea5d0i32
+    s.words[0x45] = 0x3ea750i32
+    s.words[0xd] = 0x3ea618i32
+    s.words[0x44] = 0i32
+    s.words[0x46] = s.words[0]
+    s.words[0x47] = 0i32
+    s.words[0x48] = 0x3ea750i32
+    s.words[0x45] = 0x3ea728i32
+    s.words[0x49] = s.words[0]
+    s.words[0x4a] = 0i32
+    s.words[0x48] = 0x3ea728i32
+    s.words[0x4b] = 0i32
+    s.words[0x4c] = 0i32
+    s.words[0x4d] = 0i32
+    base
+}
+
+test "wave15d FUN_0020c9a8 inplace and stack-table branches" {
+    let s = W15dCtor0020c9a8 {}
+    let base = 65536i32
+    let i = 0i32
+    while i < 32i32 {
+        s.table15[i.to_u64()] = 3000i32 + i
+        s.table8828[i.to_u64()] = 5000i32 + i
+        i = i + 1i32
+    }
+    s.t15b8 = 1000i32
+    s.stack240_addr = 70000i32
+    let r = w15d_construct_0020c9a8(mut s, true)
+    assert r == base && s.words[82] == 0x3f1a10i32 && s.words[85] == 0x3dca08i32 && s.words[84] == base + 320i32
+    assert s.words[2] == 1i32 && s.words[18] == 0x3e50c8i32 && s.words[0x38] == 1i32 && s.words[24] == 0x3f800000i32 && s.words[0x3b] == 0x3e3b70i32
+    assert s.words[1] == base + 360i32 && s.words[0x11] == base + 360i32 && s.words[0x40] == base + 320i32
+    assert s.words[0x10] == base + 320i32 && s.words[0x5a] == base + 320i32 && s.words[0] == base + 320i32
+    assert s.stack240[0] == 3000i32 && s.stack240[31] == 3031i32 && s.stack1c0[31] == 5031i32
+    assert s.adj15b8 == -3096i32
+    assert s.words[0x50] == 0x3ea6a8i32 && s.words[0x5b] == 0x3ea690i32
+    assert s.words[0x3e] == 0x3ea600i32 && s.words[0x41] == 0x3ea5d0i32 && s.words[0x45] == 0x3ea728i32
+    assert s.words[0xd] == 0x3ea618i32 && s.words[0x44] == 0i32 && s.words[0x48] == 0x3ea728i32
+    assert s.words[0x46] == base + 320i32 && s.words[0x49] == base + 320i32 && s.words[0x4b] == 0i32 && s.words[0x4d] == 0i32
+    let t = W15dCtor0020c9a8 {}
+    t.words[0] = base + 128i32
+    t.words[1] = base + 192i32
+    t.words[0x40] = base + 320i32
+    let j = 0i32
+    while j < 32i32 {
+        t.tablea6a8[j.to_u64()] = 7000i32 + j
+        j = j + 1i32
+    }
+    let r2 = w15d_construct_0020c9a8(mut t, false)
+    assert r2 == base && t.words[82] == 0i32 && t.stack140[0] == 7000i32 && t.stack140[31] == 7031i32
+    assert t.words[0x50] == t.stack1c0_addr && t.words[0x20] == t.stack140_addr && t.words[0x31] == t.stackc0_addr
+    assert t.words[0x41] == 0x3ea5d0i32 && t.words[0x46] == base + 128i32 && t.words[0x49] == base + 128i32
+    assert t.words[0x3e] == 0x3ea600i32 && t.words[0x48] == 0x3ea728i32
+}
+
+// ================= FUN_002fa098 =================
+
+@repr(C) @derive(Copy)
+pub struct W15dLseek002fa098 {
+    pub global_enabled: bool = false,
+    pub job_present: bool = false,
+    pub job_addr: i32 = 0x52aa80i32,
+    pub job_w0: i32 = 0i32,
+    pub job_flags: i32 = 0i32,
+    pub reg_slots: [i32; 32] = [-1i32; 32],
+    pub sema_base: i32 = 77i32,
+    pub lock_held: bool = false,
+    pub lock_code: i32 = 0i32,
+    pub reg_lock_held: bool = false,
+    pub reg_signaled: bool = false,
+    pub sema_limit: i32 = 8i32,
+    pub sema_used: i32 = 0i32,
+    pub sema_live: [bool; 8] = [false; 8],
+    pub sema_signaled: [bool; 8] = [false; 8],
+    pub server_rc_by_code: [i32; 32] = [0i32; 32],
+    pub server_result_by_code: [i32; 32] = [0i32; 32],
+    pub server_suppress_flag_by_code: [bool; 32] = [false; 32],
+    pub result_word: i32 = 0i32,
+    pub result_flag: i32 = 0i32,
+    pub req_w0: i32 = 0i32,
+    pub req_off: i32 = 0i32,
+    pub req_cc: i32 = 0i32,
+    pub req_name: i32 = 0i32,
+    pub req_p2: i32 = 0i32,
+    pub req_p3: i32 = 0i32,
+    pub req_result_ptr: i32 = 0i32,
+    pub req_size: i32 = 0i32,
+    pub req_sema: i32 = 0i32,
+    pub req_sema_stored: i32 = 0i32,
+    pub reg_slot: i32 = -1i32,
+}
+
+/// FUN_002fa098: SceStdioLseekSema submit.  FUN_002f94b8() yields a
+/// job slot (job_present/job_addr/job_w0/job_flags) and FUN_002f9938(4)
+/// takes the global lock (lock_held/lock_code, released on every exit
+/// below).  Disabled global (DAT_003dee8c), no job, or job flags==0
+/// all return -9 (0xfffffff7).  Otherwise the request block at
+/// 0x529580 is filled (job word0 at +0xc, job offset
+/// (job_addr-0x52a280)>>4 at +0x18, cc=1 at the stack descriptor,
+/// "SceStdioLseekSema", params at +0x10/+0x14), a semaphore is
+/// bump-allocated from the sema table (result size 4), and when
+/// flags&0x8000 (async) the sema id is registered into the first
+/// free slot of the 32-entry DAT_003dee08 table under its lock
+/// (slot 0 handled separately, then slots 1..31 by the original
+/// do-while; stored negated in the block).  FUN_002f93c8 submits
+/// (0x52ac80, 4, 0, 0x529580, 0x1c, 0x52a1c0, 4, 0) to the server
+/// slot for code 4, which writes the result word and (unless its
+/// slot suppresses it) the result-flag word; submit < 0 or a still
+/// zero result-flag deletes the sema and returns -11
+/// (0xfffffff5).  Synchronous: wait (signal the sema), delete,
+/// return the read result word.  Async: delete and return 0.
+pub fn w15d_lseek_002fa098(mut s: W15dLseek002fa098, param2: i32, param3: i32) -> i32 {
+    s.lock_held = true
+    s.lock_code = 4i32
+    if s.global_enabled && s.job_present {
+        if s.job_flags != 0i32 {
+            s.req_w0 = s.job_w0
+            s.req_off = (s.job_addr - 0x52a280i32) >> 4i32
+            s.req_cc = 1i32
+            s.req_name = 0x4608f0i32
+            s.req_p2 = param2
+            s.req_p3 = param3
+            s.req_result_ptr = 0x52a1c0i32
+            s.req_size = 4i32
+            let sid = -1i32
+            if s.sema_used < s.sema_limit {
+                sid = s.sema_base + s.sema_used
+                if s.sema_used >= 0i32 && s.sema_used < 8i32 { s.sema_live[s.sema_used.to_u64()] = true }
+                s.sema_used += 1i32
+            }
+            s.req_sema = sid
+            s.req_sema_stored = s.req_sema
+            let async_bit = (s.job_flags & 0x8000i32) != 0i32
+            if async_bit {
+                s.reg_lock_held = true
+                if s.reg_slots[0] == -1i32 {
+                    s.reg_slots[0] = s.req_sema
+                    s.req_sema_stored = -s.req_sema
+                    s.reg_slot = 0i32
+                } else {
+                    let i = 1i32
+                    while i <= 31i32 {
+                        let cur = s.reg_slots[i.to_u64()]
+                        i = i + 1i32
+                        if cur == -1i32 {
+                            s.reg_slots[(i - 1i32).to_u64()] = s.req_sema
+                            s.req_sema_stored = -s.req_sema
+                            s.reg_slot = i - 1i32
+                            break
+                        }
+                    }
+                }
+                s.reg_lock_held = false
+                s.reg_signaled = true
+            }
+            let src = s.server_rc_by_code[4]
+            if src >= 0i32 {
+                s.result_word = s.server_result_by_code[4]
+                if !s.server_suppress_flag_by_code[4] { s.result_flag = 1i32 }
+            } else {
+                s.result_flag = 0i32
+            }
+            if src < 0i32 {
+                let dslot = s.req_sema - s.sema_base
+                if dslot >= 0i32 && dslot < 8i32 { s.sema_live[dslot.to_u64()] = false }
+                s.lock_held = false
+                return -11i32
+            }
+            s.lock_held = false
+            if s.result_flag == 0i32 {
+                let dslot = s.req_sema - s.sema_base
+                if dslot >= 0i32 && dslot < 8i32 { s.sema_live[dslot.to_u64()] = false }
+                return -11i32
+            }
+            if !async_bit {
+                let wslot = s.req_sema - s.sema_base
+                if wslot >= 0i32 && wslot < 8i32 {
+                    s.sema_signaled[wslot.to_u64()] = true
+                    s.sema_live[wslot.to_u64()] = false
+                }
+                return s.result_word
+            }
+            let dslot = s.req_sema - s.sema_base
+            if dslot >= 0i32 && dslot < 8i32 { s.sema_live[dslot.to_u64()] = false }
+            return 0i32
+        }
+    }
+    s.lock_held = false
+    -9i32
+}
+
+test "wave15d FUN_002fa098 sync, async registration and failures" {
+    let s = W15dLseek002fa098 {}
+    let r0 = w15d_lseek_002fa098(mut s, 111i32, 222i32)
+    assert r0 == -9i32 && s.lock_code == 4i32 && s.lock_held == false && s.sema_used == 0i32
+    let t = W15dLseek002fa098 {}
+    t.global_enabled = true
+    t.job_present = true
+    let r1 = w15d_lseek_002fa098(mut t, 111i32, 222i32)
+    assert r1 == -9i32 && t.lock_held == false && t.sema_used == 0i32
+    let u = W15dLseek002fa098 {}
+    u.global_enabled = true
+    u.job_present = true
+    u.job_addr = 0x52aa80i32 + 48i32
+    u.job_w0 = 44i32
+    u.job_flags = 1i32
+    u.server_result_by_code[4] = 1234i32
+    let r2 = w15d_lseek_002fa098(mut u, 8192i32, 256i32)
+    assert r2 == 1234i32 && u.req_w0 == 44i32 && u.req_off == 131i32 && u.req_cc == 1i32 && u.req_name == 0x4608f0i32
+    assert u.req_p2 == 8192i32 && u.req_p3 == 256i32 && u.req_size == 4i32 && u.req_sema == 77i32
+    assert u.result_flag == 1i32 && u.result_word == 1234i32 && u.lock_held == false
+    assert u.sema_used == 1i32 && u.sema_live[0] == false && u.sema_signaled[0] == true && u.reg_slot == -1i32
+    let v = W15dLseek002fa098 {}
+    v.global_enabled = true
+    v.job_present = true
+    v.job_flags = 0x8000i32
+    v.reg_slots[0] = 555i32
+    let r3 = w15d_lseek_002fa098(mut v, 1i32, 2i32)
+    assert r3 == 0i32 && v.reg_slot == 1i32 && v.reg_slots[1] == 77i32 && v.req_sema_stored == -77i32
+    assert v.reg_signaled == true && v.reg_lock_held == false && v.sema_signaled[0] == false && v.sema_live[0] == false
+    let w = W15dLseek002fa098 {}
+    w.global_enabled = true
+    w.job_present = true
+    w.job_flags = 1i32
+    w.server_rc_by_code[4] = -1i32
+    let r4 = w15d_lseek_002fa098(mut w, 1i32, 2i32)
+    assert r4 == -11i32 && w.sema_live[0] == false && w.lock_held == false && w.result_flag == 0i32
+    let x = W15dLseek002fa098 {}
+    x.global_enabled = true
+    x.job_present = true
+    x.job_flags = 1i32
+    x.server_suppress_flag_by_code[4] = true
+    let r5 = w15d_lseek_002fa098(mut x, 1i32, 2i32)
+    assert r5 == -11i32 && x.sema_live[0] == false && x.lock_held == false
+    let y = W15dLseek002fa098 {}
+    y.global_enabled = true
+    y.job_present = true
+    y.job_flags = 0x8000i32
+    let zi = 0i32
+    while zi < 32i32 {
+        y.reg_slots[zi.to_u64()] = 1000i32 + zi
+        zi = zi + 1i32
+    }
+    let r6 = w15d_lseek_002fa098(mut y, 1i32, 2i32)
+    assert r6 == 0i32 && y.reg_slot == -1i32 && y.reg_signaled == true && y.req_sema_stored == 77i32
+}
+
+// ================= FUN_002faf50 =================
+
+@repr(C) @derive(Copy)
+pub struct W15dLseek64_002faf50 {
+    pub global_enabled: bool = false,
+    pub job_present: bool = false,
+    pub job_addr: i32 = 0x52aa80i32,
+    pub job_w0: i32 = 0i32,
+    pub job_flags: i32 = 0i32,
+    pub reg_slots: [i32; 32] = [-1i32; 32],
+    pub sema_base: i32 = 88i32,
+    pub lock_held: bool = false,
+    pub lock_code: i32 = 0i32,
+    pub reg_lock_held: bool = false,
+    pub reg_signaled: bool = false,
+    pub sema_limit: i32 = 8i32,
+    pub sema_used: i32 = 0i32,
+    pub sema_live: [bool; 8] = [false; 8],
+    pub sema_signaled: [bool; 8] = [false; 8],
+    pub server_rc_by_code: [i32; 32] = [0i32; 32],
+    pub server_result_by_code: [i64; 32] = [0i64; 32],
+    pub server_suppress_flag_by_code: [bool; 32] = [false; 32],
+    pub result_word: i64 = 0i64,
+    pub result_flag: i32 = 0i32,
+    pub req_w0: i32 = 0i32,
+    pub req_off: i32 = 0i32,
+    pub req_cc: i32 = 0i32,
+    pub req_name: i32 = 0i32,
+    pub req_p2: i64 = 0i64,
+    pub req_p3: i32 = 0i32,
+    pub req_result_ptr: i32 = 0i32,
+    pub req_size: i32 = 0i32,
+    pub req_sema: i32 = 0i32,
+    pub req_sema_stored: i32 = 0i32,
+    pub reg_slot: i32 = -1i32,
+}
+
+/// FUN_002faf50: SceStdioLseek64Sema submit; the 64-bit twin of
+/// FUN_002fa098.  Differences from that function: the global lock is
+/// FUN_002f9938(0x16), the semaphore name is "SceStdioLseek64Sema"
+/// (0x460a70), param_2 is an 8-byte offset stored at request+0x10
+/// (result size 8, result word 64-bit), param_3 sits at +0x18 and
+/// the job offset ((job_addr-0x52a280)>>4) at +0x1c, and the submit
+/// is FUN_002f93c8(0x52ac80, 0x16, 0, 0x529580, 0x20, 0x52a1c0, 4, 0).
+/// Disabled/no-job/zero-flags return -9 (0xfffffffffffffff7, as i64);
+/// submit failure or a zero result-flag word deletes the sema and
+/// returns -11.  Async registration into the 32-slot table (stored
+/// negated), sync wait+delete returning the 64-bit result, and async
+/// delete+0 otherwise match FUN_002fa098 exactly.
+pub fn w15d_lseek64_002faf50(mut s: W15dLseek64_002faf50, param2: i64, param3: i32) -> i64 {
+    s.lock_held = true
+    s.lock_code = 22i32
+    if s.global_enabled && s.job_present {
+        if s.job_flags != 0i32 {
+            s.req_w0 = s.job_w0
+            s.req_off = (s.job_addr - 0x52a280i32) >> 4i32
+            s.req_cc = 1i32
+            s.req_name = 0x460a70i32
+            s.req_p2 = param2
+            s.req_p3 = param3
+            s.req_result_ptr = 0x52a1c0i32
+            s.req_size = 8i32
+            let sid = -1i32
+            if s.sema_used < s.sema_limit {
+                sid = s.sema_base + s.sema_used
+                if s.sema_used >= 0i32 && s.sema_used < 8i32 { s.sema_live[s.sema_used.to_u64()] = true }
+                s.sema_used += 1i32
+            }
+            s.req_sema = sid
+            s.req_sema_stored = s.req_sema
+            let async_bit = (s.job_flags & 0x8000i32) != 0i32
+            if async_bit {
+                s.reg_lock_held = true
+                if s.reg_slots[0] == -1i32 {
+                    s.reg_slots[0] = s.req_sema
+                    s.req_sema_stored = -s.req_sema
+                    s.reg_slot = 0i32
+                } else {
+                    let i = 1i32
+                    while i <= 31i32 {
+                        let cur = s.reg_slots[i.to_u64()]
+                        i = i + 1i32
+                        if cur == -1i32 {
+                            s.reg_slots[(i - 1i32).to_u64()] = s.req_sema
+                            s.req_sema_stored = -s.req_sema
+                            s.reg_slot = i - 1i32
+                            break
+                        }
+                    }
+                }
+                s.reg_lock_held = false
+                s.reg_signaled = true
+            }
+            let src = s.server_rc_by_code[22]
+            if src >= 0i32 {
+                s.result_word = s.server_result_by_code[22]
+                if !s.server_suppress_flag_by_code[22] { s.result_flag = 1i32 }
+            } else {
+                s.result_flag = 0i32
+            }
+            if src < 0i32 {
+                let dslot = s.req_sema - s.sema_base
+                if dslot >= 0i32 && dslot < 8i32 { s.sema_live[dslot.to_u64()] = false }
+                s.lock_held = false
+                return -11i64
+            }
+            s.lock_held = false
+            if s.result_flag == 0i32 {
+                let dslot = s.req_sema - s.sema_base
+                if dslot >= 0i32 && dslot < 8i32 { s.sema_live[dslot.to_u64()] = false }
+                return -11i64
+            }
+            if !async_bit {
+                let wslot = s.req_sema - s.sema_base
+                if wslot >= 0i32 && wslot < 8i32 {
+                    s.sema_signaled[wslot.to_u64()] = true
+                    s.sema_live[wslot.to_u64()] = false
+                }
+                return s.result_word
+            }
+            let dslot = s.req_sema - s.sema_base
+            if dslot >= 0i32 && dslot < 8i32 { s.sema_live[dslot.to_u64()] = false }
+            return 0i64
+        }
+    }
+    s.lock_held = false
+    -9i64
+}
+
+test "wave15d FUN_002faf50 64-bit sync, async slot 0 and failures" {
+    let s = W15dLseek64_002faf50 {}
+    let r0 = w15d_lseek64_002faf50(mut s, 4294967301i64, 77i32)
+    assert r0 == -9i64 && s.lock_code == 22i32 && s.lock_held == false && s.sema_used == 0i32
+    let u = W15dLseek64_002faf50 {}
+    u.global_enabled = true
+    u.job_present = true
+    u.job_addr = 0x52aa80i32 + 32i32
+    u.job_w0 = 55i32
+    u.job_flags = 1i32
+    u.server_result_by_code[22] = 9876543210i64
+    let r2 = w15d_lseek64_002faf50(mut u, 4294967301i64, 256i32)
+    assert r2 == 9876543210i64 && u.req_w0 == 55i32 && u.req_off == 130i32 && u.req_cc == 1i32 && u.req_name == 0x460a70i32
+    assert u.req_p2 == 4294967301i64 && u.req_p3 == 256i32 && u.req_size == 8i32 && u.req_sema == 88i32
+    assert u.result_flag == 1i32 && u.result_word == 9876543210i64 && u.lock_held == false
+    assert u.sema_used == 1i32 && u.sema_live[0] == false && u.sema_signaled[0] == true && u.reg_slot == -1i32
+    let v = W15dLseek64_002faf50 {}
+    v.global_enabled = true
+    v.job_present = true
+    v.job_flags = 0x8001i32
+    let r3 = w15d_lseek64_002faf50(mut v, 5i64, 6i32)
+    assert r3 == 0i64 && v.reg_slot == 0i32 && v.reg_slots[0] == 88i32 && v.req_sema_stored == -88i32
+    assert v.reg_signaled == true && v.sema_signaled[0] == false && v.sema_live[0] == false
+    let w = W15dLseek64_002faf50 {}
+    w.global_enabled = true
+    w.job_present = true
+    w.job_flags = 1i32
+    w.server_rc_by_code[22] = -1i32
+    let r4 = w15d_lseek64_002faf50(mut w, 5i64, 6i32)
+    assert r4 == -11i64 && w.sema_live[0] == false && w.lock_held == false
+    let x = W15dLseek64_002faf50 {}
+    x.global_enabled = true
+    x.job_present = true
+    x.job_flags = 1i32
+    x.server_suppress_flag_by_code[22] = true
+    let r5 = w15d_lseek64_002faf50(mut x, 5i64, 6i32)
+    assert r5 == -11i64 && x.sema_live[0] == false && x.lock_held == false && x.sema_signaled[0] == false
+    let y = W15dLseek64_002faf50 {}
+    y.global_enabled = true
+    y.job_present = true
+    y.job_flags = 0i32
+    let r6 = w15d_lseek64_002faf50(mut y, 5i64, 6i32)
+    assert r6 == -9i64 && y.sema_used == 0i32 && y.lock_held == false
+}
+
+// ================= FUN_002b8010 =================
+
+@repr(C) @derive(Copy)
+pub struct W15dWriter002b8010 {
+    pub ev_kind: [i32; 64] = [0i32; 64],
+    pub ev_val: [i32; 64] = [0i32; 64],
+    pub ev_len: [i32; 64] = [0i32; 64],
+    pub ev_count: i32 = 0i32,
+    pub obj_str_ptr: [i32; 64] = [0i32; 64],
+    pub obj_word14: [i32; 64] = [0i32; 64],
+    pub obj_word0: [i32; 64] = [0i32; 64],
+    pub str_ids: [i32; 16] = [0i32; 16],
+    pub str_offs: [i32; 16] = [0i32; 16],
+    pub str_count: i32 = 0i32,
+    pub str_arena: [u8; 256] = [0u8; 256],
+    pub agg_word2: [i32; 64] = [0i32; 64],
+    pub agg_word3: [i32; 64] = [0i32; 64],
+    pub agg_short_e: [i32; 64] = [0i32; 64],
+    pub agg_entry_payload: [i32; 512] = [0i32; 512],
+    pub agg_entry_tag: [i32; 512] = [0i32; 512],
+}
+
+pub fn w15d_ev_002b8010(mut s: W15dWriter002b8010, kind: i32, val: i32, len: i32) {
+    if s.ev_count >= 0i32 && s.ev_count < 64i32 {
+        s.ev_kind[s.ev_count.to_u64()] = kind
+        s.ev_val[s.ev_count.to_u64()] = val
+        s.ev_len[s.ev_count.to_u64()] = len
+    }
+    s.ev_count = s.ev_count + 1i32
+}
+
+pub fn w15d_strlen_002b8010(s: W15dWriter002b8010, val: i32) -> i32 {
+    let i = 0i32
+    while i < s.str_count {
+        if s.str_ids[i.to_u64()] == val {
+            let off = s.str_offs[i.to_u64()]
+            let len = 0i32
+            let pos = off
+            while pos >= 0i32 && pos < 256i32 && s.str_arena[pos.to_u64()] != 0u8 {
+                len = len + 1i32
+                pos = pos + 1i32
+            }
+            return len
+        }
+        i = i + 1i32
+    }
+    0i32
+}
+
+pub fn w15d_reg_str_002b8010(mut s: W15dWriter002b8010, id: i32, off: i32, bytes: [u8; 16], len: i32) {
+    let i = 0i32
+    while i < len && i < 16i32 && off + i >= 0i32 && off + i < 256i32 {
+        s.str_arena[(off + i).to_u64()] = bytes[i.to_u64()]
+        i = i + 1i32
+    }
+    if s.str_count >= 0i32 && s.str_count < 16i32 {
+        s.str_ids[s.str_count.to_u64()] = id
+        s.str_offs[s.str_count.to_u64()] = off
+        s.str_count = s.str_count + 1i32
+    }
+}
+
+pub fn w15d_c8398_002b8010(mut s: W15dWriter002b8010, val: i32) {
+    // FUN_002c8398: write the u32 strlen, then the string bytes.
+    let ln = w15d_strlen_002b8010(s, val)
+    w15d_ev_002b8010(mut s, 1i32, val, ln)
+}
+
+pub fn w15d_c8400_002b8010(mut s: W15dWriter002b8010, val: i32) {
+    // FUN_002c8400(stream, ptr): write strlen(*ptr), then *ptr.
+    let ln = w15d_strlen_002b8010(s, val)
+    w15d_ev_002b8010(mut s, 2i32, val, ln)
+}
+
+pub fn w15d_b0660_002b8010(mut s: W15dWriter002b8010, agg: i32) {
+    // FUN_002b0660 aggregate writer (the callee for tags 0x10/0x11/0x13):
+    // three raw shorts (word2, word3, short at +0xe), then recurse
+    // FUN_002b8010 on each of the (short)word2 entries at *agg.
+    let ai = w15d_clamp64(agg)
+    let w2 = s.agg_word2[ai.to_u64()]
+    let w3 = s.agg_word3[ai.to_u64()]
+    let we = s.agg_short_e[ai.to_u64()]
+    w15d_ev_002b8010(mut s, 3i32, w2 & 65535i32, 2i32)
+    w15d_ev_002b8010(mut s, 3i32, w3 & 65535i32, 2i32)
+    w15d_ev_002b8010(mut s, 3i32, we & 65535i32, 2i32)
+    let count = w15d_i16(w2)
+    if count > 0i32 {
+        let i = 0i32
+        while true {
+            let at = ai * 8i32 + i
+            let sub_payload = if at >= 0i32 && at < 512i32 { s.agg_entry_payload[at.to_u64()] } else { 0i32 }
+            let sub_tag = if at >= 0i32 && at < 512i32 { s.agg_entry_tag[at.to_u64()] } else { 0i32 }
+            w15d_write_002b8010(mut s, sub_payload, sub_tag)
+            i = i + 1i32
+            if count <= i { break }
+        }
+    }
+}
+
+/// FUN_002b8010: write one tagged value (param_1 = {payload, tag},
+/// param_2 = stream) to the stream.  The tag word is always written
+/// first as a raw 4-byte int (FUN_002c8ac8).  Tag 1 writes the payload
+/// raw; tag 2 writes FUN_002b7640(payload) as a string (FUN_002c8398:
+/// u32 strlen then bytes, the strlen computed over the string arena
+/// bytes registered for the string id); tag 3 writes
+/// FUN_002b72e8(payload) through FUN_002c8400 (same length+bytes form
+/// via a pointer); tag 4 writes the string at 0x44f420 and returns
+/// when the payload is 0, else writes *(payload+0x14) as a string;
+/// tags 5/7/0x20..0x23 write the payload itself as a string; tags
+/// 0x10/0x11/0x13 recurse through FUN_002b0660 (above, with its three
+/// header shorts and per-entry recursion); tag 0x12 writes
+/// *(payload) as a string; every other tag writes the payload raw
+/// (the default arm, stack slot at &iStack_40|0xc).  Stream writes
+/// are events in the stream buffer: kind 0 = raw 4-byte, 1 = c8398
+/// string, 2 = c8400 string, 3 = raw 2-byte short, with value and
+/// length.
+pub fn w15d_write_002b8010(mut s: W15dWriter002b8010, payload: i32, tag: i32) {
+    w15d_ev_002b8010(mut s, 0i32, tag, 4i32)
+    let pi = w15d_clamp64(payload)
+    if tag == 1i32 {
+        w15d_ev_002b8010(mut s, 0i32, payload, 4i32)
+    } else if tag == 2i32 {
+        let v = s.obj_str_ptr[pi.to_u64()]
+        w15d_c8398_002b8010(mut s, v)
+    } else if tag == 3i32 {
+        let v3 = s.obj_str_ptr[pi.to_u64()]
+        w15d_c8400_002b8010(mut s, v3)
+    } else if tag == 4i32 {
+        if payload == 0i32 {
+            w15d_c8398_002b8010(mut s, 0x44f420i32)
+            return
+        }
+        let v4 = s.obj_word14[pi.to_u64()]
+        w15d_c8398_002b8010(mut s, v4)
+    } else if tag == 5i32 || tag == 7i32 || (tag >= 0x20i32 && tag <= 0x23i32) {
+        w15d_c8398_002b8010(mut s, payload)
+    } else if tag == 0x10i32 || tag == 0x11i32 || tag == 0x13i32 {
+        w15d_b0660_002b8010(mut s, payload)
+    } else if tag == 0x12i32 {
+        let v12 = s.obj_word0[pi.to_u64()]
+        w15d_c8398_002b8010(mut s, v12)
+    } else {
+        w15d_ev_002b8010(mut s, 0i32, payload, 4i32)
+    }
+}
+
+test "wave15d FUN_002b8010 tag switch, strings and aggregate recursion" {
+    let s = W15dWriter002b8010 {}
+    w15d_reg_str_002b8010(mut s, 777i32, 0i32, [97u8, 98u8, 99u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 3i32)
+    w15d_reg_str_002b8010(mut s, 888i32, 16i32, [120u8, 121u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 2i32)
+    w15d_reg_str_002b8010(mut s, 0x44f420i32, 32i32, [97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 6i32)
+    w15d_reg_str_002b8010(mut s, 999i32, 48i32, [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 9i32)
+    w15d_reg_str_002b8010(mut s, 42i32, 64i32, [119u8, 120u8, 121u8, 122u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 4i32)
+    w15d_reg_str_002b8010(mut s, 555i32, 80i32, [118u8, 119u8, 120u8, 121u8, 122u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 5i32)
+    s.obj_str_ptr[5] = 777i32
+    s.obj_str_ptr[6] = 888i32
+    s.obj_word14[7] = 999i32
+    s.obj_word0[8] = 555i32
+    w15d_write_002b8010(mut s, 123i32, 1i32)
+    assert s.ev_count == 2i32 && s.ev_kind[0] == 0i32 && s.ev_val[0] == 1i32 && s.ev_val[1] == 123i32 && s.ev_len[1] == 4i32
+    w15d_write_002b8010(mut s, 5i32, 2i32)
+    assert s.ev_kind[3] == 1i32 && s.ev_val[3] == 777i32 && s.ev_len[3] == 3i32
+    w15d_write_002b8010(mut s, 6i32, 3i32)
+    assert s.ev_kind[5] == 2i32 && s.ev_val[5] == 888i32 && s.ev_len[5] == 2i32
+    w15d_write_002b8010(mut s, 0i32, 4i32)
+    assert s.ev_val[7] == 0x44f420i32 && s.ev_len[7] == 6i32 && s.ev_count == 8i32
+    w15d_write_002b8010(mut s, 7i32, 4i32)
+    assert s.ev_val[9] == 999i32 && s.ev_len[9] == 9i32
+    w15d_write_002b8010(mut s, 42i32, 0x21i32)
+    assert s.ev_val[11] == 42i32 && s.ev_len[11] == 4i32
+    w15d_write_002b8010(mut s, 8i32, 0x12i32)
+    assert s.ev_val[13] == 555i32 && s.ev_len[13] == 5i32
+    w15d_write_002b8010(mut s, 77i32, 6i32)
+    assert s.ev_kind[15] == 0i32 && s.ev_val[15] == 77i32 && s.ev_count == 16i32
+    let t = W15dWriter002b8010 {}
+    w15d_reg_str_002b8010(mut t, 777i32, 0i32, [97u8, 98u8, 99u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 3i32)
+    t.obj_str_ptr[21] = 777i32
+    t.agg_word2[9] = 2i32
+    t.agg_word3[9] = 0x12345678i32
+    t.agg_short_e[9] = 43981i32
+    t.agg_entry_payload[72] = 20i32
+    t.agg_entry_tag[72] = 1i32
+    t.agg_entry_payload[73] = 21i32
+    t.agg_entry_tag[73] = 2i32
+    w15d_write_002b8010(mut t, 9i32, 0x10i32)
+    assert t.ev_count == 8i32 && t.str_count == 1i32
+    assert t.ev_val[0] == 16i32 && t.ev_val[1] == 2i32 && t.ev_val[2] == 22136i32 && t.ev_val[3] == 43981i32
+    assert t.ev_kind[1] == 3i32 && t.ev_val[4] == 1i32 && t.ev_val[5] == 20i32
+    assert t.ev_val[6] == 2i32 && t.ev_kind[7] == 1i32 && t.ev_val[7] == 777i32 && t.ev_len[7] == 3i32
+}
+
+// ================= FUN_002c9e40 =================
+
+@repr(C) @derive(Copy)
+pub struct W15dPoll002c9e40 {
+    pub words: [i32; 192] = [0i32; 192],
+    pub base: i32 = 65536i32,
+    pub adj68: [i32; 64] = [0i32; 64],
+    pub adj50: [i32; 64] = [0i32; 64],
+    pub adj28: [i32; 64] = [0i32; 64],
+    pub adj18: [i32; 64] = [0i32; 64],
+    pub pkt_values: [i32; 512] = [0i32; 512],
+    pub pkt_len_by_stream: [i32; 64] = [0i32; 64],
+    pub pkt_idx_by_stream: [i32; 64] = [0i32; 64],
+    pub stream_word54: [i32; 64] = [0i32; 64],
+    pub alloc_pool_ids: [i32; 8] = [111i32, 222i32, 333i32, 444i32, 555i32, 666i32, 777i32, 888i32],
+    pub alloc_pool_next: u32 = 0u32,
+    pub stream_f14: [i32; 64] = [0i32; 64],
+    pub stream_f1c: [i32; 64] = [0i32; 64],
+    pub stream_f30: [i32; 64] = [0i32; 64],
+    pub stream_f34: [i32; 64] = [0i32; 64],
+    pub overflow: bool = false,
+}
+
+/// Stream slot +0x6c (this adjusted by the short at vtable+0x68):
+/// returns 1 and consumes one packet word while the stream's packet
+/// queue has words left, else 0.
+pub fn w15d_vt6c_002c9e40(mut s: W15dPoll002c9e40, stream: i32) -> i32 {
+    let si = w15d_clamp64(stream)
+    let _vt6c_this = stream + s.adj68[si.to_u64()]
+    let idx = s.pkt_idx_by_stream[si.to_u64()]
+    let len = s.pkt_len_by_stream[si.to_u64()]
+    if idx >= 0i32 && idx < len {
+        s.pkt_idx_by_stream[si.to_u64()] = idx + 1i32
+        let _packet = s.pkt_values[(si * 8i32 + idx).to_u64()]
+        1i32
+    } else {
+        0i32
+    }
+}
+
+/// FUN_002ce548(base, 0x453738, 0): bump-allocate the next object id
+/// from the alloc pool.
+pub fn w15d_alloc548_002c9e40(mut s: W15dPoll002c9e40, size: i32) -> i32 {
+    let _alloc_size = size
+    if s.alloc_pool_next >= 8u32 {
+        s.overflow = true
+        return 0i32
+    }
+    let id = s.alloc_pool_ids[s.alloc_pool_next.to_u64()]
+    s.alloc_pool_next += 1u32
+    id
+}
+
+pub fn w15d_c9d98_002c9e40(mut s: W15dPoll002c9e40) {
+    // FUN_002c9d98: vt1c(stream adj+0x18, range word, *(cursor+4)) with
+    // the range word at +0x240 or +0x244 (flag +0x284 selects the
+    // 4-byte offset 4 vs 0) and the mode-A arithmetic preserved.
+    let mode_a = (0xcabedeafu32).to_i32()
+    let cursor = s.words[165]
+    let cidx = (cursor - s.base) / 4i32
+    let i1 = if cidx + 1i32 >= 0i32 && cidx + 1i32 < 192i32 { s.words[(cidx + 1i32).to_u64()] } else { 0i32 }
+    let stream = s.words[3]
+    let si = w15d_clamp64(stream)
+    let _vt1c_this = stream + s.adj18[si.to_u64()]
+    s.stream_f1c[si.to_u64()] = i1
+    let arg1 = 0i32
+    if s.words[11] == mode_a {
+        let wi = if s.words[161] != 0i32 { 144i32 } else { 145i32 }
+        arg1 = s.words[wi.to_u64()]
+    } else {
+        let wi2 = if s.words[161] != 0i32 { 144i32 } else { 145i32 }
+        arg1 = (s.words[wi2.to_u64()] + s.words[143]) - i1
+    }
+    s.stream_f14[si.to_u64()] = arg1
+}
+
+pub fn w15d_ca168_002c9e40(mut s: W15dPoll002c9e40) {
+    // FUN_002ca168: when mode != A, FUN_002ca2b8 runs (mode B gets the
+    // +10/-0x12 form) and its out0 overwrites *cursor; word+0x248 then
+    // takes the flag-selected +0x240 word.
+    let mode_a = (0xcabedeafu32).to_i32()
+    let mode_b = (0xccbedeafu32).to_i32()
+    let cursor = s.words[165]
+    let cidx = (cursor - s.base) / 4i32
+    let i1 = if cidx >= 0i32 && cidx < 192i32 { s.words[cidx.to_u64()] } else { 0i32 }
+    let flag = s.words[161]
+    let wi = if flag >= 0i32 && flag < 8i32 { 144i32 + flag } else { 144i32 }
+    if s.words[11] != mode_a {
+        let ai0 = s.words[143]
+        let i2 = s.words[wi.to_u64()]
+        // FUN_002ca2b8 evaluates its expression object over
+        // (a0, a1, ai0, i2) and stores the result through the cursor
+        // pointer: out = a0 - a1 with the mode B +10/-18 offsets.
+        let out0 = 0i32
+        if s.words[11] == mode_b {
+            out0 = (((i2 + ai0) - i1) + 10i32) - (i1 - 18i32)
+        } else {
+            out0 = ((i2 + ai0) - i1) - i1
+        }
+        if cidx >= 0i32 && cidx < 192i32 { s.words[cidx.to_u64()] = out0 }
+    }
+    s.words[146] = s.words[wi.to_u64()]
+}
+
+/// FUN_002c9e40: stream poll/init (word offsets are byte offsets /4:
+/// +0xc stream, +0x2c mode, +0x30/+0x34/+0x38/+0x3c fields,
+/// +0x23c/+0x240/+0x244/+0x248 range words, +0x284..+0x298 poll
+/// state, cursor in +0x294 pointing at a word).  When pending
+/// (+0x290) is set: the stream's +0x6c slot (adj. by short at
+/// vtable+0x68) is polled and a 0 result returns 1 immediately
+/// (pending left set).  Otherwise pending clears and the mode word
+/// selects the base: modes 0xcabedeaf (A), 0xccbedeaf (B) and
+/// 0xcbbedeaf (C) take the base from +0x38; any other mode sets
+/// +0x34=1, mode=A, +0x30=0, samples the stream's +0x54 slot
+/// (adj. +0x50) into both +0x38 and +0x3c, and re-reads +0x38.  The
+/// base lands in +0x23c, plus 0x100 when the (possibly rewritten)
+/// mode is not A.  FUN_002ce548(base, 0x453738, 0) fills +0x240 when
+/// +0x34 > 1 and always fills +0x244 with a second call.  Then
+/// cursor := this+0x38, +0x28c := +0x38, end := this+0x3c + (+0x34)*4,
+/// +0x284 := 0, the stream's +0x2c slot (adj. +0x28) runs with
+/// (+0x30, 0), and FUN_002c9d98 runs.  Tail (also reached directly
+/// when not pending): returns 0 while *cursor > +0x28c; when
+/// *cursor <= +0x28c it clears +0x288 and, if cursor+4 != end and
+/// the +0x6c slot (second poll) is nonzero, advances the cursor,
+/// toggles +0x284, sets +0x288=1/+0x28c=0, conditionally runs
+/// FUN_002c9d98 (unless old cursor+8 == end) and FUN_002ca168, and
+/// returns 0; every other tail outcome returns 1.  The +0x6c slot
+/// polls the stream packet queue, the +0x54 slot returns the
+/// stream's current word, FUN_002ce548 bump-allocates from the
+/// alloc pool, and FUN_002c9d98 / FUN_002ca168 run in the helpers
+/// above.
+pub fn w15d_poll_002c9e40(mut s: W15dPoll002c9e40) -> i32 {
+    let mode_a = (0xcabedeafu32).to_i32()
+    let mode_b = (0xccbedeafu32).to_i32()
+    let mode_c = (0xcbbedeafu32).to_i32()
+    if s.words[164] != 0i32 {
+        let stream = s.words[3]
+        let r = w15d_vt6c_002c9e40(mut s, stream)
+        if r == 0i32 { return 1i32 }
+        let mode = s.words[11]
+        s.words[164] = 0i32
+        let base_val = 0i32
+        if mode == mode_a || mode == mode_b || mode == mode_c {
+            base_val = s.words[14]
+        } else {
+            s.words[13] = 1i32
+            s.words[11] = mode_a
+            s.words[12] = 0i32
+            let stream2 = s.words[3]
+            let si2 = w15d_clamp64(stream2)
+            let _vt54_this = stream2 + s.adj50[si2.to_u64()]
+            let u = s.stream_word54[si2.to_u64()]
+            s.words[15] = u
+            s.words[14] = u
+            base_val = s.words[14]
+        }
+        s.words[143] = base_val
+        if s.words[11] != mode_a {
+            s.words[143] = base_val + 256i32
+        }
+        if 1i32 < s.words[13] {
+            let u1 = w15d_alloc548_002c9e40(mut s, s.words[143])
+            s.words[144] = u1
+        }
+        let u2 = w15d_alloc548_002c9e40(mut s, s.words[143])
+        s.words[165] = s.base + 56i32
+        s.words[163] = s.words[14]
+        s.words[145] = u2
+        s.words[166] = s.base + 60i32 + s.words[13] * 4i32
+        s.words[161] = 0i32
+        let stream3 = s.words[3]
+        let si3 = w15d_clamp64(stream3)
+        let _vt2c_this = stream3 + s.adj28[si3.to_u64()]
+        s.stream_f30[si3.to_u64()] = s.words[12]
+        s.stream_f34[si3.to_u64()] = 0i32
+        w15d_c9d98_002c9e40(mut s)
+    }
+    let cursor = s.words[165]
+    let cidx = (cursor - s.base) / 4i32
+    let curval = if cidx >= 0i32 && cidx < 192i32 { s.words[cidx.to_u64()] } else { 0i32 }
+    if curval <= s.words[163] {
+        s.words[162] = 0i32
+        let endaddr = s.words[166]
+        if cursor + 4i32 != endaddr {
+            let stream4 = s.words[3]
+            let r2 = w15d_vt6c_002c9e40(mut s, stream4)
+            if r2 != 0i32 {
+                let oldcursor = cursor
+                s.words[165] = oldcursor + 4i32
+                s.words[161] = if s.words[161] == 0i32 { 1i32 } else { 0i32 }
+                s.words[162] = 1i32
+                s.words[163] = 0i32
+                if oldcursor + 8i32 != endaddr {
+                    w15d_c9d98_002c9e40(mut s)
+                }
+                w15d_ca168_002c9e40(mut s)
+                return 0i32
+            }
+        }
+        return 1i32
+    }
+    0i32
+}
+
+test "wave15d FUN_002c9e40 pending modes, allocs and tail advance" {
+    let base = 65536i32
+    let mode_a = (0xcabedeafu32).to_i32()
+    let mode_b = (0xccbedeafu32).to_i32()
+    let s = W15dPoll002c9e40 {}
+    s.words[164] = 1i32
+    s.words[3] = 7i32
+    s.words[11] = mode_b
+    s.words[12] = 77i32
+    s.words[13] = 2i32
+    s.words[14] = 1000i32
+    s.words[15] = 5i32
+    s.adj68[7] = 104i32
+    s.adj28[7] = 40i32
+    s.adj18[7] = 24i32
+    s.pkt_values[56] = 1i32
+    s.pkt_len_by_stream[7] = 1i32
+    s.alloc_pool_ids[0] = 111i32
+    s.alloc_pool_ids[1] = 222i32
+    let r = w15d_poll_002c9e40(mut s)
+    assert r == 1i32 && s.pkt_idx_by_stream[7] == 1i32
+    assert s.words[164] == 0i32 && s.words[143] == 1256i32 && s.words[144] == 111i32 && s.words[145] == 222i32
+    assert s.alloc_pool_next == 2u32 && s.words[143] == 1256i32
+    assert s.words[165] == base + 56i32 && s.words[163] == 1000i32 && s.words[166] == base + 68i32 && s.words[161] == 0i32
+    assert s.stream_f30[7] == 77i32 && s.stream_f34[7] == 0i32
+    assert s.stream_f14[7] == 1473i32 && s.stream_f1c[7] == 5i32 && s.words[162] == 0i32
+    let t = W15dPoll002c9e40 {}
+    t.words[164] = 1i32
+    t.words[3] = 7i32
+    t.words[11] = mode_a
+    t.words[13] = 0i32
+    t.words[14] = 300i32
+    t.words[144] = 555i32
+    t.pkt_len_by_stream[7] = 1i32
+    t.alloc_pool_ids[0] = 999i32
+    let r2 = w15d_poll_002c9e40(mut t)
+    assert r2 == 1i32 && t.words[143] == 300i32 && t.words[144] == 555i32 && t.words[145] == 999i32
+    assert t.alloc_pool_next == 1u32 && t.stream_word54[7] == 0i32 && t.words[166] == base + 60i32
+    let u = W15dPoll002c9e40 {}
+    u.words[164] = 1i32
+    u.words[3] = 7i32
+    u.words[11] = 123i32
+    u.words[12] = 77i32
+    u.words[13] = 9i32
+    u.words[14] = 1i32
+    u.words[144] = 555i32
+    u.stream_word54[7] = 777i32
+    u.adj50[7] = 80i32
+    u.pkt_len_by_stream[7] = 1i32
+    u.alloc_pool_ids[0] = 888i32
+    let r3 = w15d_poll_002c9e40(mut u)
+    assert r3 == 1i32 && u.stream_word54[7] == 777i32 && u.pkt_idx_by_stream[7] == 1i32
+    assert u.words[13] == 1i32 && u.words[11] == mode_a && u.words[12] == 0i32
+    assert u.words[14] == 777i32 && u.words[15] == 777i32 && u.words[143] == 777i32
+    assert u.alloc_pool_next == 1u32 && u.words[144] == 555i32 && u.words[145] == 888i32
+    assert u.words[166] == base + 64i32 && u.stream_f30[7] == 0i32
+    let v = W15dPoll002c9e40 {}
+    v.words[164] = 1i32
+    v.words[3] = 7i32
+    let r4 = w15d_poll_002c9e40(mut v)
+    assert r4 == 1i32 && v.words[164] == 1i32 && v.alloc_pool_next == 0u32 && v.stream_f30[7] == 0i32 && v.stream_f14[7] == 0i32
+    let w = W15dPoll002c9e40 {}
+    w.words[11] = mode_a
+    w.words[3] = 7i32
+    w.words[14] = 100i32
+    w.words[15] = 200i32
+    w.words[16] = 300i32
+    w.words[144] = 1111i32
+    w.words[145] = 2222i32
+    w.words[163] = 200i32
+    w.words[165] = base + 56i32
+    w.words[166] = base + 200i32
+    w.adj18[7] = 24i32
+    w.pkt_len_by_stream[7] = 1i32
+    let r5 = w15d_poll_002c9e40(mut w)
+    assert r5 == 0i32 && w.pkt_idx_by_stream[7] == 1i32 && w.words[165] == base + 60i32
+    assert w.words[161] == 1i32 && w.words[162] == 1i32 && w.words[163] == 0i32
+    assert w.stream_f14[7] == 1111i32 && w.stream_f1c[7] == 300i32
+    assert w.words[146] == 2222i32
+    let x = W15dPoll002c9e40 {}
+    x.words[11] = mode_a
+    x.words[14] = 100i32
+    x.words[163] = 200i32
+    x.words[162] = 99i32
+    x.words[165] = base + 56i32
+    x.words[166] = base + 60i32
+    let r6 = w15d_poll_002c9e40(mut x)
+    assert r6 == 1i32 && x.words[162] == 0i32 && x.pkt_idx_by_stream[7] == 0i32 && x.words[146] == 0i32
+    let y = W15dPoll002c9e40 {}
+    y.words[14] = 300i32
+    y.words[163] = 200i32
+    y.words[162] = 99i32
+    y.words[165] = base + 56i32
+    y.words[166] = base + 200i32
+    let r7 = w15d_poll_002c9e40(mut y)
+    assert r7 == 0i32 && y.words[162] == 99i32 && y.pkt_idx_by_stream[7] == 0i32
+}
+
+// ================= FUN_00355ed0 =================
+
+@repr(C) @derive(Copy)
+pub struct W15dGrow00355ed0 {
+    pub words: [i32; 192] = [0i32; 192],
+    pub new_words: [i32; 192] = [0i32; 192],
+    pub buf_base: i32 = 10000i32,
+    pub begin_addr: i32 = 10000i32,
+    pub end_addr: i32 = 10000i32,
+    pub cap_addr: i32 = 10000i32,
+    pub word2: i32 = 0i32,
+    pub new_base: i32 = 50000i32,
+    pub alloc_ptr_stl: i32 = 123456i32,
+    pub init_alloc_word: i32 = 654321i32,
+    pub use_stl_alloc: bool = true,
+    pub allocator_id: i32 = 0i32,
+    pub arena_next: i32 = 50000i32,
+    pub arena_limit: i32 = 1048576i32,
+    pub freed_addrs: [i32; 16] = [0i32; 16],
+    pub freed_sizes: [i32; 16] = [0i32; 16],
+    pub freed_len: u32 = 0u32,
+}
+
+pub fn w15d_copy12_00355ed0(mut s: W15dGrow00355ed0, src0: i32, src1: i32, src2: i32, dst_addr: i32) -> i32 {
+    if dst_addr != 0i32 {
+        let di = (dst_addr - s.new_base) / 12i32
+        if di >= 0i32 && di < 64i32 {
+            s.new_words[(di * 3i32).to_u64()] = src0
+            s.new_words[(di * 3i32 + 1i32).to_u64()] = src1
+            s.new_words[(di * 3i32 + 2i32).to_u64()] = src2
+        }
+    }
+    dst_addr + 12i32
+}
+
+/// FUN_00355ed0: grow-insert for a 12-byte-element vector
+/// (param_1 = {begin, end, unused word2, capacity-end} as byte
+/// addresses; elements are three words).  The current count is
+/// (end-begin)/12 (the magic -0x55555555 divide); the new capacity
+/// is count + max(count, fill_count) (the dispatcher FUN_00356120
+/// documents this intended max; the decompiled stack slot for the
+/// fill branch is uninitialised there).  The allocator name pointer
+/// comes from the StlAlloc global when DAT_003dcb50 is 0, else from
+/// *FUN_00357170(); FUN_002cec58 bump-allocates newcap*12 bytes from
+/// the arena (exhaustion leaves the destination null).  Elements
+/// before the insert position (element index pos_elem relative to
+/// begin) are copied, then fill_count copies of *param_3 (the
+/// fill==1 arm copies once unless the destination is still null, in
+/// which case it sets the destination to 0xc and copies nothing),
+/// then -- only when param_6 == 0 -- the remaining old elements.
+/// The trailing countdown loop in the original copies nothing.  The
+/// old buffer is freed via FUN_002cec98(old_capacity_bytes, begin)
+/// (the callee ignores a null begin; here the address and size go
+/// on the freed list), and begin/end/capacity become the new
+/// buffer, the running destination pointer, and the bump allocation
+/// address + newcap*12.  Old elements live in words (three per
+/// element from begin); the new buffer lives in new_words, mapped
+/// from the allocation address against new_base.  The fill value is
+/// the value triple, or read from old element value_elem when
+/// value_elem >= 0 (aliasing the old buffer, as a *param_3 into it
+/// would).
+pub fn w15d_grow_insert_00355ed0(mut s: W15dGrow00355ed0, pos_elem: i32, value: [i32; 3], value_elem: i32, fill_count: i32, param6: i32) {
+    let old_count = (s.end_addr - s.begin_addr) / 12i32
+    let grow_by = if fill_count > old_count { fill_count } else { old_count }
+    let newcap = old_count + grow_by
+    s.allocator_id = if s.use_stl_alloc { s.alloc_ptr_stl } else { s.init_alloc_word }
+    let alloc_bytes = newcap * 12i32
+    let alloc_ok = s.arena_next + alloc_bytes <= s.arena_limit
+    let fresh = if alloc_ok { s.arena_next } else { 0i32 }
+    if alloc_ok { s.arena_next += alloc_bytes }
+    let dst = fresh
+    let i = 0i32
+    while i < pos_elem {
+        dst = w15d_copy12_00355ed0(mut s, s.words[(i * 3i32).to_u64()], s.words[(i * 3i32 + 1i32).to_u64()], s.words[(i * 3i32 + 2i32).to_u64()], dst)
+        i = i + 1i32
+    }
+    let fill_val = value
+    if value_elem >= 0i32 && value_elem < 64i32 {
+        fill_val[0] = s.words[(value_elem * 3i32).to_u64()]
+        fill_val[1] = s.words[(value_elem * 3i32 + 1i32).to_u64()]
+        fill_val[2] = s.words[(value_elem * 3i32 + 2i32).to_u64()]
+    }
+    if fill_count == 1i32 {
+        if dst == 0i32 {
+            dst = 12i32
+        } else {
+            dst = w15d_copy12_00355ed0(mut s, fill_val[0], fill_val[1], fill_val[2], dst)
+        }
+    } else {
+        let k = 0i32
+        while k < fill_count {
+            dst = w15d_copy12_00355ed0(mut s, fill_val[0], fill_val[1], fill_val[2], dst)
+            k = k + 1i32
+        }
+    }
+    if param6 == 0i32 {
+        let j = pos_elem
+        while j < old_count {
+            dst = w15d_copy12_00355ed0(mut s, s.words[(j * 3i32).to_u64()], s.words[(j * 3i32 + 1i32).to_u64()], s.words[(j * 3i32 + 2i32).to_u64()], dst)
+            j = j + 1i32
+        }
+    }
+    let down = old_count
+    while down > 0i32 {
+        down = down - 1i32
+    }
+    let oldcap_elems = (s.cap_addr - s.begin_addr) / 12i32
+    if s.begin_addr != 0i32 && s.freed_len < 16u32 {
+        s.freed_addrs[s.freed_len.to_u64()] = s.begin_addr
+        s.freed_sizes[s.freed_len.to_u64()] = oldcap_elems * 12i32
+        s.freed_len += 1u32
+    }
+    s.begin_addr = fresh
+    s.end_addr = dst
+    s.cap_addr = newcap * 12i32 + fresh
+}
+
+test "wave15d FUN_00355ed0 grow insert, fill arms and null alloc" {
+    let val99: [i32; 3] = [99i32, 98i32, 97i32]
+    let s = W15dGrow00355ed0 {}
+    s.end_addr = 10000i32 + 48i32
+    s.cap_addr = 10000i32 + 72i32
+    s.words[0] = 10i32
+    s.words[1] = 1001i32
+    s.words[2] = 101i32
+    s.words[3] = 11i32
+    s.words[6] = 12i32
+    s.words[9] = 13i32
+    w15d_grow_insert_00355ed0(mut s, 1i32, val99, -1i32, 2i32, 0i32)
+    assert s.cap_addr - s.begin_addr == 96i32 && s.arena_next == 50096i32 && s.allocator_id == 123456i32
+    assert s.begin_addr == 50000i32 && s.end_addr == 50000i32 + 72i32 && s.cap_addr == 50000i32 + 96i32
+    assert s.new_words[0] == 10i32 && s.new_words[1] == 1001i32
+    assert s.new_words[3] == 99i32 && s.new_words[4] == 98i32 && s.new_words[5] == 97i32 && s.new_words[6] == 99i32
+    assert s.new_words[9] == 11i32 && s.new_words[12] == 12i32 && s.new_words[15] == 13i32
+    assert s.freed_len == 1u32 && s.freed_addrs[0] == 10000i32 && s.freed_sizes[0] == 72i32
+    let t = W15dGrow00355ed0 {}
+    t.end_addr = 10000i32 + 24i32
+    t.cap_addr = 10000i32 + 24i32
+    t.words[0] = 20i32
+    t.words[3] = 21i32
+    t.use_stl_alloc = false
+    w15d_grow_insert_00355ed0(mut t, 0i32, val99, -1i32, 5i32, 0i32)
+    assert t.cap_addr - t.begin_addr == 84i32 && t.allocator_id == 654321i32 && t.arena_next == 50084i32
+    assert t.end_addr == 50000i32 + 84i32 && t.new_words[12] == 99i32 && t.new_words[15] == 20i32 && t.new_words[18] == 21i32
+    assert t.freed_sizes[0] == 24i32
+    let u = W15dGrow00355ed0 {}
+    u.end_addr = 10000i32 + 36i32
+    u.cap_addr = 10000i32 + 36i32
+    u.words[0] = 30i32
+    u.words[3] = 31i32
+    u.words[6] = 32i32
+    w15d_grow_insert_00355ed0(mut u, 3i32, val99, -1i32, 1i32, 0i32)
+    assert u.cap_addr - u.begin_addr == 72i32 && u.end_addr == 50000i32 + 48i32 && u.new_words[9] == 99i32 && u.new_words[0] == 30i32
+    let v = W15dGrow00355ed0 {}
+    v.end_addr = 10000i32 + 48i32
+    v.cap_addr = 10000i32 + 48i32
+    v.words[0] = 40i32
+    v.words[3] = 41i32
+    v.words[6] = 42i32
+    v.words[9] = 43i32
+    w15d_grow_insert_00355ed0(mut v, 1i32, val99, -1i32, 2i32, 1i32)
+    assert v.cap_addr - v.begin_addr == 96i32 && v.end_addr == 50000i32 + 36i32
+    assert v.new_words[0] == 40i32 && v.new_words[3] == 99i32 && v.new_words[6] == 99i32 && v.new_words[9] == 0i32
+    let w = W15dGrow00355ed0 {}
+    w.end_addr = 10000i32 + 24i32
+    w.cap_addr = 10000i32 + 60i32
+    w.words[0] = 50i32
+    w.words[3] = 51i32
+    w15d_grow_insert_00355ed0(mut w, 1i32, val99, -1i32, 0i32, 0i32)
+    assert w.cap_addr - w.begin_addr == 48i32 && w.arena_next == 50048i32 && w.end_addr == 50000i32 + 24i32
+    assert w.new_words[3] == 51i32 && w.freed_sizes[0] == 60i32
+    let a = W15dGrow00355ed0 {}
+    a.end_addr = 10000i32 + 36i32
+    a.cap_addr = 10000i32 + 36i32
+    a.words[3] = 77i32
+    a.words[4] = 76i32
+    a.words[5] = 75i32
+    let zero3: [i32; 3] = [0i32, 0i32, 0i32]
+    w15d_grow_insert_00355ed0(mut a, 0i32, zero3, 1i32, 1i32, 1i32)
+    assert a.new_words[0] == 77i32 && a.new_words[1] == 76i32 && a.new_words[2] == 75i32 && a.end_addr == 50000i32 + 12i32
+    let n = W15dGrow00355ed0 {}
+    n.arena_limit = n.arena_next
+    w15d_grow_insert_00355ed0(mut n, 0i32, val99, -1i32, 1i32, 1i32)
+    assert n.arena_next == 50000i32 && n.begin_addr == 0i32 && n.end_addr == 12i32 && n.cap_addr == 12i32
+    assert n.new_words[0] == 0i32 && n.freed_len == 1u32 && n.freed_sizes[0] == 0i32
+    let m = W15dGrow00355ed0 {}
+    m.end_addr = 10000i32 + 12i32
+    m.cap_addr = 10000i32 + 12i32
+    m.words[0] = 60i32
+    m.arena_limit = m.arena_next
+    w15d_grow_insert_00355ed0(mut m, 1i32, val99, -1i32, 1i32, 1i32)
+    assert m.end_addr == 24i32 && m.begin_addr == 0i32 && m.cap_addr == 24i32 && m.new_words[0] == 0i32
+}

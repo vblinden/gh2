@@ -1,0 +1,374 @@
+namespace gh.ui_store
+
+// The Store screen (career.dtb store_panel / store.milo): first the shop
+// front with its six category buttons (GUITARS / FINISHES / SONGS /
+// CHARACTERS / OUTFITS / VIDEOS), then one item at a time on a poster
+// with its preview, price and st_sold tag, the st_cash wallet and a
+// confirm step (st_question). Catalog data + purchase rules live in gh.career_state
+// (exact store.dtb ids/prices); this file owns screen state + drawing.
+// Reachable from the career hub STORE button on Medium/Hard/Expert;
+// Easy keeps the hub notice (cm_store disabled on Easy, career.dtb).
+// Reward guitars (indices 16..23) follow the original store_panel
+// rules: not in stock until their tour requirement is met
+// (gh.career_state.reward_available), shown locked as ??? / $??? with
+// the locale *_locked_desc text, then buyable at their store.dtb
+// price. Guitar/skin detail art is the baked zgtr_* thumbnail render
+// of the char/og/guitars model (fallback: category poster).
+//
+// Controls: UP/DOWN pick a category, then an item (LEFT/RIGHT switch
+// category at either level); ENTER/click opens a category, arms the
+// confirm and buys; ESC/BACK cancels, returns to the categories, then
+// leaves to the career hub.
+
+/// store_confirm bits: a purchase waits for confirmation / an item is on
+/// show (otherwise the category menu is up).
+pub const CONFIRM: u8 = 1u8
+pub const BROWSE: u8 = 2u8
+
+// store.milo's six category buttons down the plank column.
+pub const CAT_CX: i32 = 660
+pub const CAT_CY: [i32; 6] = [140, 193, 261, 321, 392, 461]
+pub const CAT_W: i32 = 230
+pub const CAT_H: i32 = 46
+
+// Controls on the item poster (the port's own; the original is pad only).
+pub const PREV_Y: i32 = 140
+pub const NEXT_Y: i32 = 388
+pub const BUY_CX: i32 = 660
+pub const BUY_Y: i32 = 410
+pub const BUY_W: i32 = 200
+pub const BUY_H: i32 = 36
+pub const BACK_CX: i32 = 660
+pub const BACK_CY: i32 = 464
+
+pub fn category_at(mx: i32, my: i32) -> i32 {
+    let c = 0u32
+    while c < gh.career_state.CAT_COUNT {
+        if gh.ui_flow.button_hit(mx, my, CAT_CX, CAT_CY[c.to_u64()], CAT_W, CAT_H) { return c.to_i32() }
+        c += 1u32
+    }
+    -1i32
+}
+
+pub fn prev_hit(mx: i32, my: i32) -> bool { gh.ui_flow.button_hit(mx, my, CAT_CX, PREV_Y, 120, 34) }
+pub fn next_hit(mx: i32, my: i32) -> bool { gh.ui_flow.button_hit(mx, my, CAT_CX, NEXT_Y, 120, 34) }
+pub fn back_hit(mx: i32, my: i32) -> bool { gh.ui_flow.button_hit(mx, my, BACK_CX, BACK_CY, 120, 30) }
+
+pub fn buy_button_hit(mx: i32, my: i32) -> bool {
+    gh.ui_flow.button_hit(mx, my, BUY_CX, BUY_Y + BUY_H / 2, BUY_W, BUY_H)
+}
+
+/// Category wrap for LEFT/RIGHT (delta -1/+1).
+pub fn wrap_cat(cat: u32, delta: i32) -> u32 {
+    gh.ui_flow.move_focus(cat, gh.career_state.CAT_COUNT, delta)
+}
+
+/// Item wrap for UP/DOWN inside a category.
+pub fn wrap_item(idx: u32, count: u32, delta: i32) -> u32 {
+    gh.ui_flow.move_focus(idx, count, delta)
+}
+
+fn do_buy(mut g: gh.Game) {
+    let cat = g.career.store_cat.to_u32()
+    let idx = g.career.store_idx.to_u32()
+    let r = gh.career_state.buy(mut g.career, cat, idx)
+    g.career.store_confirm = g.career.store_confirm & BROWSE
+    if r == gh.career_state.BUY_OK {
+        g.career.store_msg = 1u8
+        gh.ui_progress.request_autosave(mut g)
+    } else if r == gh.career_state.BUY_POOR {
+        g.career.store_msg = 2u8
+    } else if r == gh.career_state.BUY_LOCKED {
+        g.career.store_msg = 5u8
+    } else {
+        g.career.store_msg = 3u8
+    }
+}
+
+fn activate(mut g: gh.Game) {
+    let cat = g.career.store_cat.to_u32()
+    let idx = g.career.store_idx.to_u32()
+    if gh.career_state.is_owned(g.career, cat, idx) {
+        // Re-selecting an owned equippable item equips it (guitar /
+        // outfit / character / skin); songs and videos just report owned.
+        if gh.career_state.equip(mut g.career, cat, idx) {
+            g.career.store_msg = 4u8
+            gh.ui_progress.request_autosave(mut g)
+            gh.ui_flow.sfx_confirm(mut g)
+        } else {
+            g.career.store_msg = 3u8
+        }
+        g.career.store_confirm = g.career.store_confirm & BROWSE
+        return
+    }
+    // Reward guitar not yet in stock: the locked ??? entry refuses
+    // the purchase (store_panel can_buy_item / is_item_in_stock).
+    if cat == gh.career_state.CAT_GUITAR && gh.career_state.reward_is_reward_guitar(idx) && !gh.career_state.reward_available(g.career, idx) {
+        g.career.store_msg = 5u8
+        g.career.store_confirm = g.career.store_confirm & BROWSE
+        gh.ui_flow.sfx_error(mut g)
+        return
+    }
+    if g.career.cash < gh.career_state.item_price(cat, idx) {
+        g.career.store_msg = 2u8
+        g.career.store_confirm = g.career.store_confirm & BROWSE
+        return
+    }
+    g.career.store_confirm = g.career.store_confirm | CONFIRM
+    g.career.store_msg = 0u8
+}
+
+fn show_category(mut g: gh.Game, cat: u32) {
+    g.career.store_cat = cat.to_u8()
+    g.career.store_idx = 0u8
+    g.career.store_confirm = g.career.store_confirm & BROWSE
+    g.career.store_msg = 0u8
+}
+
+fn step_item(mut g: gh.Game, delta: i32) {
+    let count = gh.career_state.cat_count(g.career.store_cat.to_u32())
+    g.career.store_idx = wrap_item(g.career.store_idx.to_u32(), count, delta).to_u8()
+    g.career.store_confirm = BROWSE
+    g.career.store_msg = 0u8
+    gh.ui_flow.sfx_move(mut g)
+}
+
+fn open_category(mut g: gh.Game, cat: u32) {
+    show_category(mut g, cat)
+    g.career.store_confirm = BROWSE
+    gh.ui_flow.sfx_confirm(mut g)
+}
+
+fn buy_or_ask(mut g: gh.Game) {
+    if (g.career.store_confirm & CONFIRM) != 0u8 {
+        do_buy(mut g)
+    } else {
+        activate(mut g)
+    }
+}
+
+pub fn update_store(mut g: gh.Game, input: u32, mx: i32, my: i32) {
+    // Hard gate: the store does not exist on Easy (career.dtb cm_store
+    // disabled; the hub notice explains). Guard here too so no stale
+    // screen state can enter it.
+    if g.diff == 0u8 {
+        g.menu_focus = 3u8
+        g.menu_screen = gh.ui_flow.SCREEN_HUB
+        return
+    }
+    let cat = g.career.store_cat.to_u32()
+    let browsing = (g.career.store_confirm & BROWSE) != 0u8
+    let clicked = (input & gh.ui_flow.IN_CLICK) != 0u32
+    if clicked {
+        if !browsing {
+            let c = category_at(mx, my)
+            if c >= 0i32 { open_category(mut g, c.to_u32()) }
+        } else if prev_hit(mx, my) {
+            step_item(mut g, -1i32)
+        } else if next_hit(mx, my) {
+            step_item(mut g, 1i32)
+        } else if buy_button_hit(mx, my) {
+            buy_or_ask(mut g)
+        } else if back_hit(mx, my) {
+            g.career.store_confirm = 0u8
+            g.career.store_msg = 0u8
+        }
+        return
+    }
+    if (input & (gh.ui_flow.IN_LEFT | gh.ui_flow.IN_RIGHT)) != 0u32 {
+        show_category(mut g, wrap_cat(cat, if (input & gh.ui_flow.IN_LEFT) != 0u32 { -1i32 } else { 1i32 }))
+        gh.ui_flow.sfx_move(mut g)
+        return
+    }
+    let up = gh.ui_flow.want_up(input)
+    if up || gh.ui_flow.want_down(input) {
+        let delta = if up { -1i32 } else { 1i32 }
+        if browsing {
+            step_item(mut g, delta)
+        } else {
+            show_category(mut g, wrap_cat(cat, delta))
+            gh.ui_flow.sfx_move(mut g)
+        }
+        return
+    }
+    if gh.ui_flow.want_back(input) {
+        g.career.store_msg = 0u8
+        if (g.career.store_confirm & CONFIRM) != 0u8 {
+            g.career.store_confirm = BROWSE
+        } else if browsing {
+            g.career.store_confirm = 0u8
+        } else {
+            g.menu_focus = 3u8 // back to the hub STORE button
+            g.menu_screen = gh.ui_flow.SCREEN_HUB
+        }
+        return
+    }
+    if gh.ui_flow.want_continue(input) {
+        if browsing {
+            buy_or_ask(mut g)
+        } else {
+            open_category(mut g, cat)
+        }
+    }
+}
+
+fn msg_text(c: gh.career_state.CareerState) -> str {
+    if c.store_msg == 1u8 { return "PURCHASED!" }
+    if c.store_msg == 2u8 { return "NOT ENOUGH CASH" }
+    if c.store_msg == 3u8 { return "ALREADY OWNED" }
+    if c.store_msg == 4u8 { return "EQUIPPED!" }
+    if c.store_msg == 5u8 { return "LOCKED - EARN IT ON TOUR" }
+    ""
+}
+
+// ---- drawing: store.milo's shop front --------------------------------------
+
+fn tex(mut g: gh.Game, id: str, x: i32, y: i32, w: i32, h: i32) {
+    gh.miloart.draw_tex(mut g, gh.ui_flow.tex_idx(id), x, y, w, h, 255u32)
+}
+
+fn draw_shop(mut g: gh.Game, browsing: bool) {
+    if !gh.ui_flow.art_loaded(g) {
+        gh.game.draw_background(mut g, false)
+        return
+    }
+    tex(mut g, "xloc_store_us_bg", 57, -23, 885, 664)
+    tex(mut g, "xlocz_store_us_bg_amp", 358, 181, 230, 345)
+    tex(mut g, "xlocz_store_us_amps", 163, 202, 143, 288)
+    tex(mut g, "xloc_store_us_open", 382, 122, 148, 82)
+    tex(mut g, "xlocz_store_us_cash_bg1", 143, 52, 232, 195)
+    if browsing {
+        tex(mut g, "xlocz_store_us_poster", 496, 112, 316, 390)
+    } else {
+        tex(mut g, "xlocz_store_us_button_bg", 504, 48, 288, 540)
+    }
+    tex(mut g, "xlocz_store_us_bottom", 455, 483, 371, 35)
+    tex(mut g, "xlocz_store_brick", -204, -22, 360, 630)
+    tex(mut g, "xlocz_store_brick", 804, -22, 360, 630)
+    tex(mut g, "xlocz_store_us_left", 124, -26, 72, 576)
+    tex(mut g, "xlocz_store_us_right", 759, -26, 72, 576)
+    tex(mut g, "xlocz_store_us_top_3", 120, -6, 720, 144)
+}
+
+fn label(mut g: gh.Game, face: u32, text: str, x: i32, y: i32, size: i32, maxw: i32, al: u32, c: u32) {
+    gh.ui_mesh_text.label(mut g, face, text, x, y, size, maxw, al, c)
+}
+
+fn draw_preview(mut g: gh.Game, cat: u32, idx: u32) {
+    if gh.ui_flow.art_loaded(g) && cat == gh.career_state.CAT_GUITAR {
+        tex(mut g, gh.career_state.guitar_thumb_id(idx.to_i32()), 180, 232, 310, 140)
+    } else if gh.ui_flow.art_loaded(g) && cat == gh.career_state.CAT_SKIN {
+        tex(mut g, gh.career_state.skin_thumb_id(idx), 180, 232, 310, 140)
+    } else if cat == gh.career_state.CAT_SONG {
+        // The band logo (song_logos.pic), or store_cd.milo's generic one.
+        let sid = gh.career_state.STORE_SONG_GLOBAL[idx.to_u64()]
+        let logo = songs.LOGO_OF[sid.to_u64()]
+        gh.draw.fill_rect(mut g, 252, 220, 168, 168, gh.draw.rgb(12u32, 8u32, 12u32))
+        if logo < 65535u16 {
+            gh.draw.draw_logo(mut g, logo.to_u32(), 256, 224, 160, 160, 255u32)
+        } else if gh.ui_flow.art_loaded(g) {
+            tex(mut g, "xlocz_store_cd_us_logo_generic_keep", 256, 224, 160, 160)
+        }
+        label(mut g, gh.font_art.FACE_HELVETICA_BLACK_CONDENSED, songs.ARTISTS[sid.to_u64()], 336, 410, 24, 290, gh.ui_mesh_text.AL_CENTRE, gh.draw.rgb(245u32, 238u32, 228u32))
+    } else {
+        gh.draw.draw_poster(mut g, gh.career_state.cat_poster(cat), 240, 208, 192, 192, 255u32)
+    }
+}
+
+pub fn draw_store(mut g: gh.Game, mx: i32, my: i32) {
+    let cat = g.career.store_cat.to_u32()
+    let count = gh.career_state.cat_count(cat)
+    let idx = g.career.store_idx.to_u32()
+    let browsing = (g.career.store_confirm & BROWSE) != 0u8
+    let confirm = (g.career.store_confirm & CONFIRM) != 0u8
+    draw_shop(mut g, browsing)
+    let white = gh.draw.rgb(232u32, 232u32, 232u32)
+    let black = gh.draw.rgb(14u32, 12u32, 12u32)
+    let gold = gh.draw.rgb(255u32, 205u32, 70u32)
+    let red = gh.draw.rgb(150u32, 10u32, 14u32)
+    let cond = gh.font_art.FACE_HELVETICA_BLACK_CONDENSED
+    let cl = gh.font_art.FACE_CLARENDON
+    let imp = gh.font_art.FACE_IMPACTOR
+    label(mut g, cond, "CASH: $$${g.career.cash}", 320, 126, 30, 170, gh.ui_mesh_text.AL_CENTRE, black)
+    if !browsing {
+        let c = 0u32
+        while c < gh.career_state.CAT_COUNT {
+            let focused = c == cat || category_at(mx, my) == c.to_i32()
+            label(mut g, imp, gh.career_state.cat_label(c), CAT_CX, CAT_CY[c.to_u64()], if focused { 42 } else { 34 }, CAT_W, gh.ui_mesh_text.AL_CENTRE, if focused { gold } else { white })
+            c += 1u32
+        }
+        gh.draw.fill_rect_a(mut g, 210, 396, 270, 80, black, 170u32)
+        gh.ui_mesh_text.para(mut g, cond, gh.career_state.cat_blurb(cat), 345, 436, 19, 250, gh.ui_mesh_text.AL_CENTRE, white)
+        gh.ui_helpbar.draw_helpbar_mode(mut g, gh.ui_helpbar.MODE_FULL)
+        return
+    }
+    let owned = gh.career_state.is_owned(g.career, cat, idx)
+    let locked = cat == gh.career_state.CAT_GUITAR && gh.career_state.reward_is_reward_guitar(idx) && !owned && !gh.career_state.reward_available(g.career, idx)
+    draw_preview(mut g, cat, idx)
+    // st_cost beside the cash, on the orange card.
+    let price = if locked { "$$???" } else { "$$${gh.career_state.item_price(cat, idx)}" }
+    label(mut g, gh.font_art.FACE_DYINGMARKER, price, 320, 170, 30, 160, gh.ui_mesh_text.AL_CENTRE, black)
+    if owned && gh.ui_flow.art_loaded(g) {
+        tex(mut g, gh.ui_options.lang_word_art_id(g.lang.to_u32(), gh.ui_options.LANG_ART_SOLD_TAG), 229, 250, 176, 88)
+    }
+    // The item's poster: category, name, description.
+    label(mut g, imp, "^", CAT_CX, PREV_Y, 34, 120, gh.ui_mesh_text.AL_CENTRE, black)
+    label(mut g, imp, gh.career_state.cat_label(cat), CAT_CX, 174, 34, 260, gh.ui_mesh_text.AL_CENTRE, red)
+    label(mut g, cond, if locked { "???" } else { gh.career_state.item_name(cat, idx) }, CAT_CX, 211, 27, 270, gh.ui_mesh_text.AL_CENTRE, white)
+    let blurb = if locked { gh.career_state.reward_locked_desc(idx) } else { gh.career_state.cat_blurb(cat) }
+    gh.ui_mesh_text.para(mut g, cl, blurb, 530, 262, 18, 260, gh.ui_mesh_text.AL_TOP_LEFT, black)
+    label(mut g, cl, "${idx + 1u32} / ${count}", CAT_CX, 362, 18, 120, gh.ui_mesh_text.AL_CENTRE, black)
+    label(mut g, imp, "v", CAT_CX, NEXT_Y, 30, 120, gh.ui_mesh_text.AL_CENTRE, black)
+    // Prompt under the preview (st_blurb's place): messages and st_question.
+    let msg = if confirm { "BUY ${gh.career_state.item_name(cat, idx)}?" } else { msg_text(g.career) }
+    if msg.len() > 0u64 {
+        gh.draw.fill_rect_a(mut g, 190, 418, 300, 40, black, 190u32)
+        label(mut g, cond, msg, 340, 438, 24, 290, gh.ui_mesh_text.AL_CENTRE, gold)
+    }
+    let equippable = cat == gh.career_state.CAT_GUITAR || cat == gh.career_state.CAT_SKIN || cat == gh.career_state.CAT_OUTFIT || cat == gh.career_state.CAT_CHARACTER
+    let buy_label = if locked {
+        "LOCKED"
+    } else if owned && equippable {
+        "EQUIP ITEM"
+    } else if owned {
+        "SOLD"
+    } else if confirm {
+        "CONFIRM BUY"
+    } else {
+        "BUY ITEM"
+    }
+    let hot = confirm || buy_button_hit(mx, my)
+    gh.draw.fill_rect(mut g, BUY_CX - BUY_W / 2, BUY_Y, BUY_W, BUY_H, if hot { red } else { black })
+    label(mut g, cond, buy_label, BUY_CX, BUY_Y + BUY_H / 2, 28, BUY_W - 12, gh.ui_mesh_text.AL_CENTRE, white)
+    label(mut g, cond, "BACK", BACK_CX, BACK_CY, 24, 120, gh.ui_mesh_text.AL_CENTRE, if back_hit(mx, my) { red } else { black })
+    gh.ui_helpbar.draw_helpbar(mut g, "help_buyitem", "help_back", "help_updown", "")
+}
+
+test "ui_store layout helpers stay in bounds and wrap" {
+    let c = 0u32
+    while c < gh.career_state.CAT_COUNT {
+        assert category_at(CAT_CX, CAT_CY[c.to_u64()]) == c.to_i32()
+        c += 1u32
+    }
+    assert category_at(300, 300) == -1i32
+    // Wrap category and item.
+    assert wrap_cat(0u32, -1i32) == 5u32
+    assert wrap_cat(5u32, 1i32) == 0u32
+    assert wrap_item(0u32, 24u32, -1i32) == 23u32
+    assert wrap_item(23u32, 24u32, 1i32) == 0u32
+    // The poster's controls do not overlap each other.
+    assert prev_hit(CAT_CX, PREV_Y) && !next_hit(CAT_CX, PREV_Y)
+    assert next_hit(CAT_CX, NEXT_Y) && !buy_button_hit(CAT_CX, NEXT_Y)
+    assert buy_button_hit(BUY_CX, BUY_Y + BUY_H / 2) && !back_hit(BUY_CX, BUY_Y + BUY_H / 2)
+    assert back_hit(BACK_CX, BACK_CY) && !buy_button_hit(BACK_CX, BACK_CY)
+    // Full soldtag sheet + full-res generic store CD logo pack.
+    assert gh.miloart.tex_index("xlocz_soldtag_soldtag") >= 0i32
+    assert gh.miloart.tex_width(gh.miloart.tex_index("xlocz_soldtag_soldtag").to_u32()) == 512u32
+    assert gh.miloart.tex_height(gh.miloart.tex_index("xlocz_soldtag_soldtag").to_u32()) == 256u32
+    assert gh.miloart.tex_index("xlocz_store_cd_us_logo_generic_keep") >= 0i32
+    assert gh.miloart.tex_index("xlocz_store_us_gate") >= 0i32
+    let ids: [str; 8] = ["xloc_store_us_bg", "xlocz_store_us_cash_bg1", "xlocz_store_us_button_bg", "xlocz_store_us_poster", "xlocz_store_us_top_3", "xlocz_store_us_left", "xlocz_store_us_right", "xlocz_store_brick"]
+    for i in 0u32..8u32 {
+        assert gh.miloart.tex_index(ids[i.to_u64()]) >= 0i32
+    }
+}
